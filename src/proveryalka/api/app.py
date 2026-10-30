@@ -4,7 +4,7 @@ from typing import Optional, Type
 from fastapi import FastAPI, Header, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, Field, StrictStr, create_model
 from starlette.exceptions import HTTPException
 
 from ..config import Settings
@@ -15,7 +15,8 @@ from ..contracts import (
     SessionCreate, SessionDetail, Source, TextSourceCreate,
 )
 from ..services import Backend, ServiceError
-from ..storage.sqlite import SQLiteBackend, SQLiteStore
+from ..storage.sqlite import SQLiteStore
+from .backend import ApplicationBackend
 
 
 def create_app(
@@ -23,33 +24,44 @@ def create_app(
     backend: Optional[Backend] = None,
     behavioral_model: Type[BaseModel] = BehavioralModel,
     verification_result: Type[BaseModel] = VerificationResult,
+    checker=None,
+    analyst=None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     store = SQLiteStore(settings.database_path) if backend is None else None
-    adapter = backend if backend is not None else SQLiteBackend(store)
+    adapter = backend if backend is not None else ApplicationBackend(store, settings, checker, analyst)
 
     @asynccontextmanager
     async def lifespan(app):
         if store is not None:
             store.initialize()
-        yield
+            await adapter.start()
+        try:
+            yield
+        finally:
+            if store is not None:
+                await adapter.close()
 
     app = FastAPI(title="Проверялка API", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.backend = adapter
     Spec = behavioral_model
     Result = verification_result
-    VersionCreate = create_model("VersionCreate", __base__=Contract, spec=(Spec, ...))
+    VersionCreate = create_model("VersionCreate", __base__=Contract, spec=(Spec, ...), parent_id=(Optional[str], None))
     Version = create_model(
         "ModelVersion", __base__=Contract, id=(str, ...), model_id=(str, ...),
         session_id=(str, ...), number=(int, ...), parent_id=(Optional[str], None),
         spec=(Spec, ...), spec_hash=(str, ...), approved=(bool, False),
     )
+    ModelCreate = create_model("ModelCreate", __base__=Contract, name=(StrictStr, Field(min_length=1, max_length=200)))
+    Model = create_model("Model", __base__=ModelCreate, id=(str, ...), session_id=(str, ...))
+    from ..verification.contracts import CheckLimits
+    CheckRequest = create_model("CheckRequest", __base__=CheckCreate, limits=(CheckLimits, Field(default_factory=CheckLimits)))
     Check = create_model(
         "CheckRun", __base__=Contract, run=(Run, ...),
         results=(list[Result], ...),
     )
-    errors = {code: {"model": ErrorResponse} for code in (404, 409, 422, 503)}
+    errors = {code: {"model": ErrorResponse} for code in (404, 409, 422, 429, 503)}
     errors[422]["description"] = "Unprocessable Entity"
 
     @app.exception_handler(ServiceError)
@@ -76,6 +88,18 @@ def create_app(
     @app.get("/health", tags=["system"])
     def health():
         return {"status": "ok"}
+
+    @app.get("/ready", tags=["system"], responses=errors)
+    async def ready():
+        if store is None:
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "Readiness requires application backend")
+        try:
+            store.list_sessions(limit=1)
+            await adapter.checker.engine()
+        except Exception as error:
+            raise ServiceError(503, "DEPENDENCY_UNAVAILABLE", "SQLite or Java/TLC is unavailable; run python -m proveryalka.runtime") from error
+        import os
+        return {"status":"ready", "checker":"TLC", "agent_configured":bool(os.getenv("OPENAI_API_KEY") and os.getenv("OPENAI_BASE_URL"))}
 
     @app.post("/api/sessions", response_model=Session, status_code=201, responses=errors)
     def create_session(body: SessionCreate, idempotency_key: str = Header(min_length=1, max_length=128)):
@@ -113,6 +137,15 @@ def create_app(
     def events(run_id: str, last_event_id: Optional[int] = Header(None, ge=0)):
         return adapter.call("events", run_id=run_id, after=last_event_id or 0)
 
+    @app.post("/api/sessions/{session_id}/models", response_model=Model, status_code=201, responses=errors)
+    def create_model_record(session_id: str, body: ModelCreate,
+                            idempotency_key: str = Header(min_length=1, max_length=128)):
+        return adapter.call("create_model", session_id=session_id, body=body.model_dump(), key=idempotency_key)
+
+    @app.get("/api/sessions/{session_id}/models", response_model=list[Model], responses=errors)
+    def list_models(session_id: str):
+        return adapter.call("list_models", session_id=session_id)
+
     @app.get("/api/models/{model_id}/versions", response_model=list[Version], responses=errors)
     def list_versions(model_id: str):
         return adapter.call("list_versions", model_id=model_id)
@@ -131,7 +164,7 @@ def create_app(
         return adapter.call("approve_version", model_id=model_id, number=number)
 
     @app.post("/api/models/{model_id}/versions/{number}/checks", response_model=Run, status_code=202, responses=errors)
-    def create_check(model_id: str, number: int, body: CheckCreate,
+    def create_check(model_id: str, number: int, body: CheckRequest,
                      idempotency_key: str = Header(min_length=1, max_length=128)):
         return adapter.call("create_check", model_id=model_id, number=number, body=body.model_dump(), key=idempotency_key)
 
@@ -139,7 +172,11 @@ def create_app(
     def get_check(run_id: str):
         return adapter.call("get_check", run_id=run_id)
 
-    @app.get("/api/checks/{run_id}/artifacts/{name}", response_class=Response, responses=errors)
+    @app.get("/api/checks/{run_id}/artifacts", responses=errors)
+    def list_artifacts(run_id: str):
+        return adapter.call("list_artifacts", run_id=run_id)
+
+    @app.get("/api/checks/{run_id}/artifacts/{name:path}", response_class=Response, responses=errors)
     def get_artifact(run_id: str, name: str):
         return adapter.call("get_artifact", run_id=run_id, name=name)
 
