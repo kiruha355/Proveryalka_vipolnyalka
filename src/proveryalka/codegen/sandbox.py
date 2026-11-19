@@ -11,13 +11,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import tempfile
 import time
 from pathlib import Path
 from uuid import uuid4
 
-from ..processes import process_options, terminate
 from .paths import safe_path
 from .settings import IMAGE_DIR, CodegenSettings
 
@@ -39,17 +39,25 @@ async def run_tool(command, timeout=30.0, limit=1 << 20):
     try:
         process = await asyncio.create_subprocess_exec(
             *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, **process_options(),
+            stderr=asyncio.subprocess.PIPE, start_new_session=True,
         )
     except OSError as error:
         raise SandboxUnavailable(f"Docker CLI unavailable: {error.strerror or error}") from error
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError):
-        await terminate(process)
+        kill_group(process)
         await process.wait()
         raise
     return process.returncode, out[:limit].decode("utf-8", "replace"), err[:limit].decode("utf-8", "replace")
+
+
+def kill_group(process):
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 async def read_capped(stream, limit):
@@ -70,7 +78,7 @@ def write_job(directory, files):
     """Пишет проверенные файлы и снимает права записи: в контейнер монтируется копия только для чтения."""
     root = Path(directory)
     for path, content in files:
-        target = root / safe_path(path)
+        target = root / safe_path(path, snapshot=path.startswith("candidate/"))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
         target.chmod(0o444)
@@ -271,7 +279,7 @@ class DockerSandbox:
             try:
                 process = await asyncio.create_subprocess_exec(
                     *self.command(name, job, run_id), stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **process_options(),
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
                 )
             except OSError as error:
                 return self.result("engine_unavailable", "ENGINE_UNAVAILABLE", f"Docker CLI unavailable: {error}", None, None, sandbox, started, None), None
@@ -290,12 +298,12 @@ class DockerSandbox:
                     try:
                         await asyncio.wait_for(asyncio.shield(waiter), 20)
                     except asyncio.TimeoutError:
-                        await terminate(process)
+                        kill_group(process)
                         await waiter
                 (stdout, _), (stderr, truncated) = await asyncio.gather(output, errors)
             except asyncio.CancelledError:
                 await self.stop_container(name)
-                await terminate(process)
+                kill_group(process)
                 raise
             container = await self.inspect(name)
         finally:
