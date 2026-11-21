@@ -41,7 +41,6 @@ class DialogueDraft(Contract):
     questions: list[QuestionDraft] = Field(max_length=3)
     resolutions: list[Resolution]
     corrections: list[Correction]
-    # Ответ пользователю на последнее сообщение; состояние разбора остаётся в полях выше.
     reply: str | None = None
 
 
@@ -66,6 +65,7 @@ class DialogueState(Contract):
     max_rounds: int
     status: Literal["needs_clarification", "model_incomplete", "ready", "limit_reached"]
     reply: str | None = None
+    base_version_id: str | None = None
 
     @property
     def pending_questions(self) -> list[Question]:
@@ -90,15 +90,17 @@ def update_questions(questions, draft, answer, selected_id):
     return questions
 
 
-def new_questions(questions, proposals, analysis, source_id):
+def new_questions(questions, proposals, analysis, source_id, previous_image_sources=()):
     assumptions = {item.text for item in analysis.assumptions}
     for proposed in proposals:
         text = proposed.text.strip().casefold().rstrip("?. ")
         if not text:
             raise ValueError("Вопрос не должен быть пустым")
-        identifier = "q_" + uuid5(NAMESPACE_URL, f"{source_id}\0{text}").hex
-        if identifier in questions:
+        identifiers = ["q_" + uuid5(NAMESPACE_URL, f"{origin}\0{text}").hex
+                       for origin in (source_id, *previous_image_sources)]
+        if any(identifier in questions for identifier in identifiers):
             raise ValueError("Вопрос уже был задан")
+        identifier = identifiers[0]
         if (proposed.kind == "assumption") != (proposed.assumption is not None):
             raise ValueError("Для подтверждения нужно указать предположение")
         if proposed.assumption is not None and proposed.assumption not in assumptions:
@@ -107,7 +109,7 @@ def new_questions(questions, proposals, analysis, source_id):
     return list(questions.values())
 
 
-def build_requirements(facts, previous, sources, corrections):
+def build_requirements(facts, previous, sources, corrections, image_ranges):
     sources_by_id = {source.id: source for source in sources}
     answer = sources[-1]
     requirements = []
@@ -128,8 +130,16 @@ def build_requirements(facts, previous, sources, corrections):
         identifier = old.id if old and not correction else requirement_id(identity_source, fact.quote)
         if identifier in previous and fact.previous_id is None:
             raise ValueError("Для прежнего требования нужно указать previous_id")
-        refs = list(old.source_refs) if old else []
-        refs.append(reference(sources_by_id[fact.source_id], fact.quote))
+        ranges = image_ranges.get(fact.source_id)
+        refs = []
+        for ref in old.source_refs if old else []:
+            if ref.source_id in image_ranges:
+                try:
+                    ref = reference(sources_by_id[ref.source_id], ref.quote, image_ranges[ref.source_id])
+                except ValueError:
+                    continue
+            refs.append(ref)
+        refs.append(reference(sources_by_id[fact.source_id], fact.quote, ranges))
         if correction:
             refs.append(reference(answer, correction.quote))
         unique_refs = {(ref.source_id, ref.start, ref.end): ref for ref in refs}
@@ -157,6 +167,8 @@ def resolve_properties(draft, previous, questions, answer):
                 raise ValueError("Исходное свойство не должно содержать предположение")
             continue
         matching = [q for q in questions if q.kind == "assumption" and q.assumption == prop.assumption]
+        if not matching and prop.id in approvals:
+            continue
         if not prop.assumption or len(matching) != 1 or matching[0].status == "rejected":
             raise ValueError("Предложенное свойство требует отдельного согласования")
         question = matching[0]
@@ -179,6 +191,8 @@ def build_state(
     previous: DialogueState | None,
     question_id: str | None,
     max_rounds: int,
+    image_ranges: dict[str, list[tuple[int, int]]] | None = None,
+    image_question_source: str | None = None,
 ) -> DialogueState:
     validate_quotes(draft.analysis, sources)
     answer = sources[-1]
@@ -188,9 +202,11 @@ def build_state(
         raise ValueError("Исправляется неизвестное или повторное требование")
     for correction in corrections.values():
         reference(answer, correction.quote)
-    requirements = build_requirements(draft.analysis.requirements, old_requirements, sources, corrections)
+    requirements = build_requirements(draft.analysis.requirements, old_requirements, sources, corrections, image_ranges or {})
     questions = update_questions(previous.questions if previous else [], draft, answer, question_id)
-    questions = new_questions(questions, draft.questions, draft.analysis, sources[0].id)
+    previous_image_sources = () if image_question_source else (image_ranges or {})
+    questions = new_questions(questions, draft.questions, draft.analysis, image_question_source or sources[0].id,
+                              previous_image_sources)
     pending = [question for question in questions if question.status == "open"]
     approvals, dismissed = resolve_properties(draft, previous, questions, answer)
     analysis = assemble_analysis(
@@ -208,6 +224,7 @@ def build_state(
         status = "limit_reached" if round_number >= max_rounds else "needs_clarification"
     return DialogueState(
         sources=sources,
+        base_version_id=previous.base_version_id if previous else None,
         analysis=analysis,
         questions=questions,
         answers=previous.answers + [Answer(source_id=answer.id, question_id=question_id)] if previous else [],

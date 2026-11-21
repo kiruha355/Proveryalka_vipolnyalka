@@ -3,10 +3,15 @@ import type { WorkspaceViewProps } from "../../app/extensions";
 import type { DialogueState, ExtractedRequirement, Question, Source } from "../../api/types";
 import { highlightSpans, indexRequirements, refMatches } from "../../domain/requirements";
 import { describeError } from "../../api/errors";
+import { ImageQuote, ImageSourceLink } from "../images/ImageCitation";
+
+import { RepositoryQuote, repositoryCommit } from "../repositories/RepositoryCitation";
 
 export function sourceLabel(source: Source, index: number, documents: { id: string; filename: string }[]): string {
   const document = documents.find((d) => d.id === source.id);
   if (document) return `Документ ${document.filename}`;
+  const commit = repositoryCommit(source.text);
+  if (commit) return `Репозиторий · ${commit.slice(0, 12)}`;
   if (source.id.startsWith("answer_")) return "Ответ на уточнение";
   return index === 0 ? "Описание пользователя" : "Сообщение пользователя";
 }
@@ -26,7 +31,7 @@ function SourceText({ source, label, requirements, onPick, active }: {
   const index = indexRequirements(requirements, []);
   return (
     <figure className="source">
-      <figcaption className="source__label">{label}</figcaption>
+      <figcaption className="source__label"><ImageSourceLink sourceId={source.id} fallback={label} /></figcaption>
       <p className="source__text">
         {spans.map((span) => {
           const text = Array.from(source.text).slice(span.start, span.end).join("");
@@ -110,7 +115,7 @@ export function RequirementsView({ context }: WorkspaceViewProps) {
                       const ok = source ? refMatches(source, ref) : false;
                       return (
                         <li key={`${ref.source_id}:${ref.start}`}>
-                          <q>{ref.quote}</q>
+                          <ImageQuote citation={ref} fallback={<RepositoryQuote citation={ref} source={source} />} />
                           {!ok && <span className="warn-text small"> цитата не совпадает с источником</span>}
                         </li>
                       );

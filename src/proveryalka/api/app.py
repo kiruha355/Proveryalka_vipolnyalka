@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from typing import Optional, Type
 
 from fastapi import FastAPI, Header, Query, Request
@@ -14,7 +15,7 @@ from ..behavior import BehavioralModel
 from ..verification import VerificationResult
 from ..contracts import (
     AgentRunTracePage, CheckCreate, Contract, DialogueView, DocumentUpload, ErrorResponse, Event, ExplanationView,
-    MessageCreate, Run, Session, SessionCreate, SessionDetail, Source, TextSourceCreate,
+    MessageCreate, Run, Session, SessionCreate, SessionDetail, SessionDocumentUpload, Source, TextSourceCreate,
 )
 from ..services import Backend, ServiceError
 from ..storage.sqlite import SQLiteStore
@@ -37,6 +38,8 @@ def create_app(
     repository_host_policy=None,
     repository_credential_provider=None,
     mcp_policy=None,
+    auth_settings=None,
+    auth_delivery=None,
     codegen_planner=None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
@@ -61,12 +64,34 @@ def create_app(
                 await adapter.close()
 
     app = FastAPI(title="Проверялка API", version="0.1.0", lifespan=lifespan)
+    from ..auth.config import AuthSettings
+    from ..auth.service import AuthService
+    from ..auth.router import create_auth_router
+    auth_settings = auth_settings or AuthSettings.from_env()
+    if auth_settings.enabled and store is None:
+        raise ValueError("User authentication requires the persistent application backend")
+    app.state.auth = AuthService(store, auth_settings, auth_delivery) if auth_settings.enabled else None
+    if app.state.auth is not None:
+        from fastapi import Depends
+        from ..auth.middleware import authorize_resource
+        app.router.dependencies.append(Depends(authorize_resource))
+        app.include_router(create_auth_router(app.state.auth))
+        from ..auth.middleware import OwnershipMiddleware
+        from ..auth.tokens import create_token_router
+        app.include_router(create_token_router(app.state.auth))
+        from ..auth.connections import ConnectionService, create_connections_router
+        app.state.connections = ConnectionService(store)
+        app.include_router(create_connections_router(app.state.connections))
+        repositories.credential_provider = app.state.connections
+        app.add_middleware(OwnershipMiddleware, auth=app.state.auth)
     app.state.settings = settings
     app.state.backend = adapter
     app.state.repositories = repositories
     if repositories is not None:
         from .repositories import create_repository_router
+        from .reviews import create_reviews_router
         app.include_router(create_repository_router(repositories, adapter))
+        app.include_router(create_reviews_router(store, repositories, adapter))
     Spec = behavioral_model
     Result = verification_result
     VersionCreate = create_model("VersionCreate", __base__=Contract, spec=(Spec, ...), parent_id=(Optional[str], None))
@@ -146,15 +171,23 @@ def create_app(
                       idempotency_key: str = Header(min_length=1, max_length=128)):
         return adapter.call("create_source", session_id=session_id, body=body.model_dump(), key=idempotency_key)
 
-    document_body = {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
-        "type": "object", "required": ["file"],
-        "properties": {"file": {"type": "string", "format": "binary", "description": ".txt, .md (UTF-8) или .docx"}},
-    }}}}}
+    if repositories is not None:
+        @app.get("/api/sessions/{session_id}/sources/{source_id}/provenance", responses=errors)
+        def source_provenance(session_id: str, source_id: str, start: int = Query(ge=0), end: int = Query(gt=0)):
+            source = store.get_source(session_id, source_id)
+            if not 0 <= start < end <= len(source["text"]):
+                raise ServiceError(422, "INVALID_REQUEST", "Границы цитаты недействительны")
+            if repositories.repositories.has_context(session_id, source_id):
+                return {"kind": "repository", **repositories.locate_reference(session_id, source_id, start, end)}
+            return app.state.images.store.provenance(session_id, source_id)
 
-    @app.post("/api/sessions/{session_id}/documents", response_model=DocumentUpload, status_code=201,
-              responses=document_errors, openapi_extra=document_body)
-    async def upload_document(session_id: str, request: Request,
-                              idempotency_key: str = Header(min_length=1, max_length=128)):
+    def document_body(**fields):
+        properties = {"file": {"type": "string", "format": "binary", "description": ".txt, .md (UTF-8) или .docx"}, **fields}
+        return {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+            "type": "object", "required": list(properties), "properties": properties,
+        }}}}}
+
+    async def read_document(request: Request, *, require_title: bool = False):
         # Размер проверяется до разбора multipart, чтобы большой файл не попадал во временное хранилище.
         length = request.headers.get("content-length", "")
         if not length.isdigit():
@@ -168,8 +201,25 @@ def create_app(
                 raise ServiceError(422, "INVALID_REQUEST", "Multipart field 'file' is required")
             data = await upload.read(settings.max_document_bytes + 1)
             filename = upload.filename
+            title = form.get("title")
+            if require_title and (not isinstance(title, str) or not 1 <= len(title) <= 200):
+                raise ServiceError(422, "INVALID_REQUEST", "Multipart field 'title' must contain 1–200 characters")
         finally:
             await form.close()
+        return filename, data, title
+
+    @app.post("/api/sessions/from-document", response_model=SessionDocumentUpload, status_code=201,
+              responses=document_errors, openapi_extra=document_body(title={"type": "string", "minLength": 1, "maxLength": 200}))
+    async def create_session_from_document(request: Request, idempotency_key: str = Header(min_length=1, max_length=128)):
+        filename, data, title = await read_document(request, require_title=True)
+        return await run_in_threadpool(adapter.call, "create_session_from_document", title=title,
+                                       filename=filename, data=data, key=idempotency_key)
+
+    @app.post("/api/sessions/{session_id}/documents", response_model=DocumentUpload, status_code=201,
+              responses=document_errors, openapi_extra=document_body())
+    async def upload_document(session_id: str, request: Request,
+                              idempotency_key: str = Header(min_length=1, max_length=128)):
+        filename, data, _ = await read_document(request)
         return await run_in_threadpool(adapter.call, "create_document", session_id=session_id,
                                        filename=filename, data=data, key=idempotency_key)
 
@@ -234,6 +284,10 @@ def create_app(
     def approve_version(model_id: str, number: int):
         return adapter.call("approve_version", model_id=model_id, number=number)
 
+    @app.get("/api/models/{model_id}/versions/{number}/checks", response_model=list[Run], responses=errors)
+    def list_checks(model_id: str, number: int):
+        return adapter.call("list_checks", model_id=model_id, number=number)
+
     @app.post("/api/models/{model_id}/versions/{number}/checks", response_model=Run, status_code=202, responses=errors)
     def create_check(model_id: str, number: int, body: CheckRequest,
                      idempotency_key: str = Header(min_length=1, max_length=128)):
@@ -242,6 +296,10 @@ def create_app(
     @app.get("/api/checks/{run_id}", response_model=Check, responses=errors)
     def get_check(run_id: str):
         return adapter.call("get_check", run_id=run_id)
+
+    @app.get("/api/sessions/{session_id}/versions/{version_id}/checks", response_model=list[str], responses=errors)
+    def version_checks(session_id: str, version_id: str):
+        return adapter.call("version_checks", session_id=session_id, version_id=version_id)
 
     @app.post("/api/checks/{run_id}/explanation", response_model=Run, status_code=202, responses=errors)
     def create_explanation(run_id: str, idempotency_key: str = Header(min_length=1, max_length=128)):
@@ -259,6 +317,12 @@ def create_app(
 
     def openapi():
         schema = original_openapi()
+        for operations in schema["paths"].values():
+            for operation in operations.values():
+                for code, description in (("413", "Request Entity Too Large"), ("422", "Unprocessable Entity")):
+                    response = operation.get("responses", {}).get(code)
+                    if response and response.get("description") == HTTPStatus(int(code)).phrase:
+                        response["description"] = description
         schema["components"]["schemas"]["Event"] = Event.model_json_schema()
         schema["info"]["description"] = (
             "Analyst dialogue, versioned models, TLC checks and explanations of saved reports. "

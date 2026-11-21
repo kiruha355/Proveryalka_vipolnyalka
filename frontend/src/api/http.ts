@@ -1,10 +1,12 @@
-import type { ApiCapabilities, MessageBody, ProveryalkaApi } from "./api";
-import { ApiError } from "./errors";
+import type { ApiCapabilities, CheckVersion, MessageBody, ProveryalkaApi } from "./api";
+import { ApiError, requiresSignIn } from "./errors";
 import {
   expect, expectList, isAgentRunTracePage, isDialogueView, isDocumentUpload, isArtifactEntry, isCheckRun, isModel, isModelVersion, isRun, isRunEvent, isSession, isSessionDetail,
 } from "./guards";
 import { readSse } from "./sse";
-import type { CheckRequest, ReadyInfo, RunEvent } from "./types";
+import { gitConnectionsHttp, repositoryHttp } from "./repositories";
+import { isImageAnalysis, isImageAnalysisRecord, isImageProvenance, isImageSource, type ImageRegion } from "./images";
+import type { CheckRequest, ReadyInfo, RunEvent, SourceRef } from "./types";
 
 type FetchLike = typeof fetch;
 
@@ -16,17 +18,128 @@ interface RequestOptions {
 }
 
 const segment = encodeURIComponent;
+const imagesPath = (sessionId: string) => `/api/sessions/${segment(sessionId)}/images`;
+const imagePath = (sessionId: string, sourceId: string) => `${imagesPath(sessionId)}/${segment(sourceId)}`;
+
+export interface AuthUser {
+  id: string;
+  email: string;
+}
+
+export interface AuthSession {
+  user: AuthUser;
+  csrf_token: string;
+}
+
+function authSession(value: unknown): AuthSession {
+  const result = value as Partial<AuthSession> | null;
+  if (!result?.user || typeof result.user.id !== "string" || !result.user.id
+    || typeof result.user.email !== "string" || typeof result.csrf_token !== "string" || !result.csrf_token) {
+    throw new ApiError("malformed", "Сервер вернул неполные данные о входе");
+  }
+  return { user: result.user, csrf_token: result.csrf_token };
+}
+
+interface AccountTransport {
+  ownerId: string;
+  csrfToken: string;
+  onAuthError(error: ApiError): void;
+}
 
 export class HttpApi implements ProveryalkaApi {
   readonly id: string;
+  readonly ownerId?: string;
   private readonly base: string;
   private readonly fetcher: FetchLike;
+  private readonly onAuthError?: AccountTransport["onAuthError"];
+  private csrfToken: string | null;
+  private authEpoch = 0;
   private capabilitiesPromise: Promise<ApiCapabilities> | null = null;
 
-  constructor(baseUrl = "", fetcher?: FetchLike) {
+  readonly repositories = repositoryHttp((method, path, options) => this.request(method, path, options));
+  readonly gitConnections = gitConnectionsHttp(
+    (method, path, options) => this.request(method, path, options),
+    async (path, signal) => {
+      const response = await this.send("DELETE", path, { signal });
+      if (!response.ok) throw await errorFrom(response);
+    },
+  );
+
+  constructor(baseUrl = "", fetcher?: FetchLike, account?: AccountTransport) {
     this.base = baseUrl.replace(/\/+$/, "");
     this.fetcher = fetcher ?? ((input, init) => fetch(input, init));
     this.id = `http:${this.base || "same-origin"}`;
+    this.ownerId = account?.ownerId;
+    this.csrfToken = account?.csrfToken ?? null;
+    this.onAuthError = account?.onAuthError;
+  }
+
+  suspendAccount() {
+    this.csrfToken = null;
+    this.authEpoch++;
+  }
+
+  resumeAccount(session: AuthSession) {
+    if (this.ownerId !== session.user.id) throw new Error("Workspace account mismatch");
+    this.csrfToken = session.csrf_token;
+  }
+
+  /** Also used by optional file extensions, so downloads share account state. */
+  readonly fetchWithSession: FetchLike = async (input, init) => {
+    const epoch = this.authEpoch;
+    const signal = init?.signal;
+    const signedOut = () => new ApiError("http", "Требуется вход", { status: 401, code: "AUTH_REQUIRED" });
+    if (this.ownerId && !this.csrfToken) {
+      throw signedOut();
+    }
+    let headers = init?.headers;
+    if (this.csrfToken) {
+      headers = new Headers(headers);
+      headers.set("X-CSRF-Token", this.csrfToken);
+    }
+    const response = await this.fetcher(input, { ...init, headers, credentials: "include" });
+    const checkLifetime = () => {
+      if (signal?.aborted) throw new ApiError("aborted", "Запрос отменён");
+      if (epoch !== this.authEpoch) throw signedOut();
+    };
+    checkLifetime();
+    if (this.onAuthError && (response.status === 401 || response.status === 403)) {
+      const error = await errorFrom(response.clone());
+      checkLifetime();
+      if (requiresSignIn(error)) {
+        this.suspendAccount();
+        this.onAuthError(error);
+      }
+    }
+    return response;
+  };
+
+  async me(signal?: AbortSignal): Promise<AuthSession> {
+    return authSession(await this.request("GET", "/api/auth/me", { signal }));
+  }
+
+  async login(email: string, password: string) {
+    return authSession(await this.request("POST", "/api/auth/login", { body: { email, password } }));
+  }
+
+  async register(email: string, password: string) {
+    await this.request("POST", "/api/auth/register", { body: { email, password } });
+  }
+
+  async requestPasswordReset(email: string) {
+    await this.request("POST", "/api/auth/password/reset-request", { body: { email } });
+  }
+
+  async resetPassword(token: string, password: string) {
+    await this.request("POST", "/api/auth/password/reset", { body: { token, password } });
+  }
+
+  async changePassword(current: string, next: string) {
+    await this.request("POST", "/api/auth/password", { body: { current_password: current, new_password: next } });
+  }
+
+  async logout(all: boolean) {
+    await this.request(all ? "DELETE" : "POST", all ? "/api/auth/sessions" : "/api/auth/logout");
   }
 
   // Read-only capability discovery is shared across consumers. Do not bind its
@@ -45,8 +158,17 @@ export class HttpApi implements ProveryalkaApi {
 
   async ready(signal?: AbortSignal): Promise<ReadyInfo> {
     const value = await this.request("GET", "/ready", { signal });
-    if (typeof value !== "object" || value === null) throw new ApiError("malformed", "Ответ /ready не является объектом");
-    return value as ReadyInfo;
+    if (typeof value !== "object" || value === null) {
+      throw new ApiError("malformed", "Ответ /ready не подтверждает готовность сервера");
+    }
+    const info = value as ReadyInfo;
+    if (info.status !== "ready"
+      || (info.checker !== undefined && typeof info.checker !== "string")
+      || (info.llm_provider != null && typeof info.llm_provider !== "string")
+      || (info.agent_configured !== undefined && typeof info.agent_configured !== "boolean")) {
+      throw new ApiError("malformed", "Ответ /ready не подтверждает готовность сервера");
+    }
+    return info;
   }
 
   async listSessions(signal?: AbortSignal) {
@@ -88,8 +210,55 @@ export class HttpApi implements ProveryalkaApi {
       text: data.source.text, error: null};
   }
 
+  async createSessionFromDocument(title: string, file: File, key: string, signal?: AbortSignal) {
+    const body = new FormData();
+    body.append("title", title);
+    body.append("file", file);
+    const data = await this.request("POST", "/api/sessions/from-document", { body, key, signal });
+    return expect((data as { session?: unknown } | null)?.session, isSession, "Сессия с документом");
+  }
+
   async getRun(runId: string, signal?: AbortSignal) {
     return expect(await this.request("GET", `/api/runs/${segment(runId)}`, { signal }), isRun, "Запуск");
+  }
+
+  async uploadImage(sessionId: string, file: File, key: string, signal?: AbortSignal) {
+    const body = new FormData();
+    body.append("file", file);
+    return expect(await this.request("POST", imagesPath(sessionId), { body, key, signal }), isImageSource, "Загруженное изображение");
+  }
+
+  async listImages(sessionId: string, signal?: AbortSignal) {
+    return expectList(await this.request("GET", imagesPath(sessionId), { signal }), isImageSource, "Изображения");
+  }
+
+  getImageContentUrl(sessionId: string, sourceId: string) {
+    return `${this.base}${imagePath(sessionId, sourceId)}/content`;
+  }
+
+  async analyzeImage(sessionId: string, sourceId: string, region: ImageRegion | null, key: string, signal?: AbortSignal) {
+    return expect(await this.request("POST", `${imagePath(sessionId, sourceId)}/analysis`, { body: { region }, key, signal }),
+      isImageAnalysis, "Разбор изображения");
+  }
+
+  async listImageAnalyses(sessionId: string, sourceId: string, signal?: AbortSignal) {
+    return expectList(await this.request("GET", `${imagePath(sessionId, sourceId)}/analyses`, { signal }),
+      isImageAnalysisRecord, "Сохранённые разборы изображения");
+  }
+
+  async useImageAnalysisInDialogue(sessionId: string, sourceId: string, analysisId: string, key: string, signal?: AbortSignal) {
+    const source = await this.request("POST", `${imagePath(sessionId, sourceId)}/analyses/${segment(analysisId)}/source`, { signal });
+    if (typeof source !== "object" || source === null || !("id" in source) || typeof source.id !== "string") {
+      throw new ApiError("malformed", "Текстовый источник разбора");
+    }
+    return this.sendMessage(sessionId, { source_id: source.id }, key, signal);
+  }
+
+  async getImageProvenance(sessionId: string, ref: Pick<SourceRef, "source_id" | "start" | "end">, signal?: AbortSignal) {
+    const params = new URLSearchParams({ start: String(ref.start), end: String(ref.end) });
+    const value = await this.request("GET", `/api/sessions/${segment(sessionId)}/sources/${segment(ref.source_id)}/provenance?${params}`, { signal });
+    if (value === null || (typeof value === "object" && value !== null && "kind" in value && value.kind === "repository")) return null;
+    return expect(value, isImageProvenance, "Ссылка на область изображения");
   }
 
   async listAgentRuns(sessionId: string, before?: number | null, signal?: AbortSignal) {
@@ -130,6 +299,15 @@ export class HttpApi implements ProveryalkaApi {
     return expectList(await this.request("GET", `/api/models/${segment(modelId)}/versions`, { signal }), isModelVersion, "Список версий");
   }
 
+  async listCheckRuns(version: CheckVersion, signal?: AbortSignal) {
+    const runs = expectList(
+      await this.request("GET", `/api/models/${segment(version.model_id)}/versions/${version.number}/checks`, { signal }),
+      isRun,
+      "Список проверок версии",
+    );
+    return runs.map((r) => r.run_id);
+  }
+
   async createVersion(modelId: string, body: {spec: import("./types").BehavioralModel; parent_id?: string | null}, key: string, signal?: AbortSignal) {
     return expect(await this.request("POST", `/api/models/${segment(modelId)}/versions`, {body, key, signal}), isModelVersion, "Новая версия модели");
   }
@@ -159,19 +337,28 @@ export class HttpApi implements ProveryalkaApi {
     return `${this.base}/api/checks/${segment(runId)}/artifacts/${path}`;
   }
 
+  async downloadArtifact(runId: string, name: string, signal?: AbortSignal) {
+    const response = await this.send("GET", this.artifactUrl(runId, name).slice(this.base.length), { signal });
+    if (!response.ok) throw await errorFrom(response);
+    return response.blob();
+  }
+
   private async send(method: string, path: string, options: RequestOptions): Promise<Response> {
     const headers: Record<string, string> = { ...(options.headers ?? {}) };
     if (options.body !== undefined && !(options.body instanceof FormData)) headers["Content-Type"] = "application/json";
     if (options.key) headers["Idempotency-Key"] = options.key;
     try {
-      return await this.fetcher(`${this.base}${path}`, {
+      const send = path.startsWith("/api/") ? this.fetchWithSession : this.fetcher;
+      return await send(`${this.base}${path}`, {
         method,
         headers,
+        credentials: "include",
         body: options.body === undefined ? undefined : options.body instanceof FormData ? options.body : JSON.stringify(options.body),
         signal: options.signal,
       });
     } catch (error) {
       if (options.signal?.aborted) throw new ApiError("aborted", "Запрос отменён");
+      if (error instanceof ApiError) throw error;
       throw new ApiError("network", error instanceof Error ? error.message : "Сетевая ошибка");
     }
   }
@@ -179,6 +366,7 @@ export class HttpApi implements ProveryalkaApi {
   private async request(method: string, path: string, options: RequestOptions = {}): Promise<unknown> {
     const response = await this.send(method, path, options);
     if (!response.ok) throw await errorFrom(response);
+    if (response.status === 204) return;
     try {
       return await response.json();
     } catch {
@@ -216,6 +404,7 @@ export function detectCapabilities(doc: unknown): ApiCapabilities {
   if (typeof paths !== "object" || !("/api/sessions" in paths)) {
     throw new ApiError("malformed", "OpenAPI сервера не содержит маршрутов Проверялки");
   }
+  const checksPath = paths["/api/models/{model_id}/versions/{number}/checks"];
   return {
     adapter: "http",
     agent: "/api/sessions/{session_id}/messages" in paths,
@@ -223,10 +412,19 @@ export function detectCapabilities(doc: unknown): ApiCapabilities {
     fileDialogue: Boolean(schemas.MessageCreate?.properties && "file_context" in schemas.MessageCreate.properties),
     customLimits: true,
     artifacts: "/api/checks/{run_id}/artifacts" in paths,
-    checkDiscovery: false,
+    checkDiscovery: typeof checksPath === "object" && checksPath !== null && "get" in checksPath,
     documents: "/api/sessions/{session_id}/documents" in paths,
+    atomicDocumentUpload: "/api/sessions/from-document" in paths,
     dialogue: "/api/sessions/{session_id}/dialogue" in paths,
     explanations: "/api/checks/{run_id}/explanation" in paths,
     agentTrace: "/api/sessions/{session_id}/agent-runs" in paths,
+    repositories: "/api/sessions/{session_id}/repositories" in paths,
+    repositoryPlan: "/api/sessions/{session_id}/repositories/{snapshot_id}/selection" in paths,
+    repositoryContent: "/api/sessions/{session_id}/repositories/{snapshot_id}/files/content" in paths,
+    sourceProvenance: "/api/sessions/{session_id}/sources/{source_id}/provenance" in paths,
+    sourceAttachments: Boolean(schemas.MessageCreate?.properties && "base_version_id" in schemas.MessageCreate.properties),
+    gitConnections: "/api/connections" in paths,
+    images: "/api/sessions/{session_id}/images/{source_id}/analyses/{analysis_id}/source" in paths &&
+      "/api/sessions/{session_id}/sources/{source_id}/provenance" in paths,
   };
 }

@@ -39,6 +39,7 @@ export interface SessionDetail extends Session {
   sources: Source[];
   requirements: SessionRequirement[];
   documents?: DocumentInfo[];
+  linked_source_ids?: string[];
 }
 
 export type RunState = "queued" | "running" | "cancelling" | "cancelled" | "completed" | "failed";
@@ -379,6 +380,7 @@ export interface DocumentSource {
 export interface ReadyInfo {
   status: string;
   checker?: string;
+  llm_provider?: string | null;
   agent_configured?: boolean;
 }
 

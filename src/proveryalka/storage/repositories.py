@@ -58,6 +58,32 @@ class RepositoryStore:
 
             return self.store._idempotent(connection, f"repository:import:{session_id}", key, request, action)
 
+    def read_file(self, session_id, snapshot_id, path):
+        with self.store.transaction() as connection:
+            self.store._session(connection, session_id)
+            snapshot = self._get(connection, session_id, snapshot_id)
+            item = next((file for file in snapshot["files"] if file["path"] == path), None)
+            row = connection.execute(
+                "SELECT content FROM repository_files WHERE snapshot_id=? AND path=?", (snapshot_id, path),
+            ).fetchone()
+            if item is None or row is None:
+                raise ServiceError(404, "NOT_FOUND", "Repository file not found in snapshot")
+            return snapshot, item, row["content"]
+
+    def latest_context(self, session_id, snapshot_id):
+        with self.store.transaction() as connection:
+            self.store._session(connection, session_id)
+            self._get(connection, session_id, snapshot_id)
+            row = connection.execute("""
+                SELECT c.source_id, c.selection_json, length(CAST(s.text AS BLOB)) AS size_bytes
+                FROM repository_source_contexts c JOIN sources s ON s.id=c.source_id AND s.session_id=c.session_id
+                WHERE c.session_id=? AND c.snapshot_id=? ORDER BY c.rowid DESC LIMIT 1
+            """, (session_id, snapshot_id)).fetchone()
+            if row is None:
+                return None
+            return {"source_id": row["source_id"], "size_bytes": row["size_bytes"],
+                    "ranges": json.loads(row["selection_json"])["files"]}
+
     def read_contents(self, session_id, snapshot_id):
         with self.store.transaction() as connection:
             snapshot = self._get(connection, session_id, snapshot_id)
@@ -87,3 +113,16 @@ class RepositoryStore:
             if row is None:
                 raise ServiceError(404, "NOT_FOUND", "Repository source context not found")
             return dict(row)
+
+    def has_context(self, session_id, source_id):
+        with self.store.transaction() as connection:
+            return connection.execute("SELECT 1 FROM repository_source_contexts WHERE source_id=? AND session_id=?",
+                                      (source_id, session_id)).fetchone() is not None
+
+    def selected_paths(self, session_id, snapshot_id, source_ids):
+        with self.store.transaction() as db:
+            return {item[0] for item in db.execute("""
+                SELECT json_extract(file.value, '$.path') FROM repository_source_contexts c,
+                    json_each(c.selection_json, '$.files') file
+                WHERE c.session_id=? AND c.snapshot_id=? AND c.source_id IN (SELECT value FROM json_each(?))
+            """, (session_id, snapshot_id, encode(source_ids)))}

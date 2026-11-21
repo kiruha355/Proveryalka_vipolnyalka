@@ -166,6 +166,9 @@ export function DiagramView({ context }: HostViewProps) {
   );
 
   const port = useMemo(() => hostVersionsPort(context), [context]);
+  const draftStorageKey = version
+    ? JSON.stringify([context.api.id, context.session?.id ?? version.session_id, version.id, version.spec_hash])
+    : null;
   if (!version) return null;
   return (
     <StateGraphWorkspace
@@ -178,6 +181,7 @@ export function DiagramView({ context }: HostViewProps) {
         latest && context.focusTrace({ checkRunId: latest.runId, propertyId })
       }
       versionsPort={port}
+      draftStorageKey={draftStorageKey}
       readOnlyReason="Создание версий не подключено в этом клиенте"
       onVersionCreated={(created) => {
         // context.createVersion обновляет список и выбирает версию сам; api.createVersion — нет.
@@ -213,6 +217,7 @@ export function FilesView({ context }: HostViewProps) {
       provider={source.provider}
       currentVersion={context.version}
       focus={focus}
+      onFocusChange={setProjectFocus}
       onAskFile={context.discussFile ? (generation, entry)=>context.discussFile!({generation_id:generation.generation_id,version_id:generation.version_id,version_number:generation.version_number,path:entry.path,sha256:entry.sha256}) : undefined}
       onRuleSelect={(ref) => {
         context.select(ruleToElement(ref));
@@ -359,6 +364,7 @@ export function ImplementationSection({ context }: HostViewProps) {
                 path: link.path,
                 lines: link.lines,
                 generationId: manifest.generation_id,
+                versionId: manifest.version_id,
               });
               context.openView(FILES_VIEW_ID);
             }}

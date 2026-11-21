@@ -15,7 +15,7 @@ from proveryalka.sources.repositories import RepositoryHost, RepositoryLimits, R
 from proveryalka.sources.repositories.index import digest
 from proveryalka.sources.repositories.policy import public_address, remote_parts
 from proveryalka.sources.repositories.transport import (
-    Deadline, GitHubArchiveTransport, RepositoryArchive, SafeHTTPS, resolve_public,
+    ArchiveTransport, Deadline, RepositoryArchive, SafeHTTPS, resolve_public,
 )
 from proveryalka.storage.sqlite import SQLiteStore
 
@@ -190,8 +190,12 @@ def test_filters_do_not_execute_hooks_filters_symlinks_or_submodules(service, re
     repository.write("binary.py", b"\x00binary\xff")
     repository.write("image.png", b"\x89PNG\x00")
     repository.write("lfs.txt", "version https://git-lfs.github.com/spec/v1\noid sha256:abcdef\nsize 5\n")
-    (repository.path / "link.txt").symlink_to("/private/secret")
+    # Build a real git symlink entry without requiring Windows symlink privileges.
+    repository.write("link.txt", "/private/secret")
     repository.commit()
+    blob = repository.git("hash-object", "-w", "link.txt").decode().strip()
+    repository.git("update-index", "--add", "--cacheinfo", f"120000,{blob},link.txt")
+    repository.git("commit", "-qm", "git symlink fixture")
     snapshot = imported(service)
     names = {item["path"] for item in snapshot["files"]}
     assert {"README.md", "script.py", "src/app.py"} <= names
@@ -327,7 +331,7 @@ def test_stored_content_and_source_tamper_rejected(service):
 
 
 def test_credentials_not_configured_or_unknown_are_honest_errors():
-    transport = GitHubArchiveTransport()
+    transport = ArchiveTransport()
     assert_error("REPOSITORY_CREDENTIAL_UNAVAILABLE", transport.fetch, REMOTE, "HEAD", "private-reference", RepositoryLimits(), Deadline(1))
 
     class Provider:
@@ -335,12 +339,12 @@ def test_credentials_not_configured_or_unknown_are_honest_errors():
             assert reference == "unknown"
             return None
 
-    transport = GitHubArchiveTransport(credential_provider=Provider())
+    transport = ArchiveTransport(credential_provider=Provider())
     assert_error("REPOSITORY_CREDENTIAL_UNAVAILABLE", transport.fetch, REMOTE, "HEAD", "unknown", RepositoryLimits(), Deadline(1))
 
 
 def test_github_transport_pins_archive_to_resolved_commit(monkeypatch):
-    transport = GitHubArchiveTransport()
+    transport = ArchiveTransport()
     calls = []
 
     def get(url, deadline, max_bytes, authorization=None):

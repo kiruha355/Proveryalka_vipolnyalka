@@ -12,9 +12,10 @@ import { boundResults } from "../views/CheckView";
 import { QuestionStatusTag } from "../views/RequirementsView";
 import { Expr, Val } from "../Expr";
 import { StatusBadge } from "../StatusBadge";
+import { ErrorNotice } from "../Notice";
 import { Doc, Shield, Stop } from "../icons";
 
-export function UserBubble({ text, time, children }: { text: string; time?: string | null; children?: ReactNode }) {
+export function UserBubble({ text, time, children }: { text: ReactNode; time?: string | null; children?: ReactNode }) {
   return (
     <li className="msg msg--user">
       <div className="msg__bubble">
@@ -55,7 +56,8 @@ interface QuestionProps {
 export function QuestionCard({ question, active, canAnswer, onAnswer }: QuestionProps) {
   const open = question.status === "open";
   return (
-    <div className={`question question--${question.kind}${active ? " is-active" : ""}`}>
+    <div className={`question question--${question.kind}${active ? " is-active" : ""}`}
+      data-question-open={open ? "true" : undefined}>
       <p className="question__text">{question.text}</p>
       <p className="question__reason">{question.reason}</p>
       {question.kind === "assumption" && question.assumption && (
@@ -110,7 +112,18 @@ export function AnalysisEntry({ state, isLatest, time, versions, context, replyQ
       )}
       <div className="msg__links">
         {version ? (
-          <button type="button" className="text-link" onClick={() => { context.selectVersion(version.id); context.openView("model"); }}>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => context.openLocation({
+              modelId: version.model_id,
+              version: version.number,
+              view: "model",
+              ...(version.id !== context.version?.id
+                ? { check: undefined, property: undefined, step: undefined }
+                : {}),
+            })}
+          >
             Открыть модель · версия {version.number}
           </button>
         ) : model && isLatest ? (
@@ -138,9 +151,14 @@ export function CheckCard({ check, version, modelName, context, onCancel }: Chec
   const summary = summarizeResults(results);
   const violated = results.find((r) => r.status === "PROPERTY_VIOLATED" && r.trace.length > 0);
   const show = (propertyId: string) => {
-    if (version) context.selectVersion(version.id);
-    context.focusTrace({ checkRunId: check.runId, propertyId });
-    context.openView("check");
+    context.openLocation({
+      modelId: version?.model_id,
+      version: version?.number,
+      check: check.runId,
+      property: propertyId,
+      step: undefined,
+      view: "check",
+    });
   };
 
   let scenario: ReactNode = null;
@@ -184,6 +202,7 @@ export function CheckCard({ check, version, modelName, context, onCancel }: Chec
           )}
         </p>
       )}
+      {running && check.cancelError != null && <ErrorNotice error={check.cancelError} title="Не удалось остановить проверку" />}
       {check.failure && <p className="small">{check.failure.code === "CANCELLED" ? "Остановлено, результата нет." : `Не выполнена: ${check.failure.code}`}</p>}
       {scenario}
       {!violated && results.length > 0 && (

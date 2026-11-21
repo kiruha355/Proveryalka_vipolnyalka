@@ -42,6 +42,15 @@ export interface TraceFocus {
   focus: number | null;
 }
 
+export interface WorkspaceLocation {
+  modelId?: string;
+  version?: number;
+  view?: string;
+  check?: string;
+  property?: string;
+  step?: number;
+}
+
 export interface WorkspaceContextValue {
   api: ProveryalkaApi;
   capabilities: ApiCapabilities;
@@ -56,13 +65,14 @@ export interface WorkspaceContextValue {
   trace: TraceFocus | null;
   selection: WorkspaceSelection;
   select(element: ElementRef | null): void;
-  focusTrace(target: Omit<TraceTarget, "step"> & { step?: number } | null): void;
+  focusTrace(target: Omit<TraceTarget, "step"> & { step?: number } | null, options?: { preservePane?: boolean }): void;
   setTraceStep(step: number): void;
   createVersion?(modelId: string, body: {spec: ModelVersion["spec"]; parent_id?: string | null}, key: string): Promise<ModelVersion>;
   selectVersion(versionId: string): void;
   discussFile?(ref: FileContextRef): void;
   openGeneratedFile?(ref: FileContextRef): void;
   openView(viewId: string): void;
+  openLocation(target: WorkspaceLocation): void;
 }
 
 export const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);

@@ -1,7 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCore } from "../../app/core";
 import type { WorkspaceViewProps } from "../../app/extensions";
-import { describeCode, describeError } from "../../api/errors";
+import type { ProveryalkaApi } from "../../api/api";
+import { describeCode, describeError, isAbort } from "../../api/errors";
 import { isTerminal, type VerificationResult } from "../../api/types";
 import { discussionPrompt } from "../../domain/discussion";
 import { RUN_STATE, statusInfo, summarizeResults } from "../../domain/status";
@@ -10,6 +11,48 @@ import { findNarrative, ResultDetail } from "../check/ResultDetail";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { StatusBadge } from "../StatusBadge";
 import { Download, Play, Stop } from "../icons";
+
+function ArtifactDownload({ api, runId, name }: { api: ProveryalkaApi; runId: string; name: string }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const fileName = name.split("/").pop();
+
+  if (!api.downloadArtifact) return <a href={api.artifactUrl(runId, name)} download={fileName}><Download size={14} /> {name}</a>;
+
+  const download = async () => {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setError(null);
+    try {
+      const blob = await api.downloadArtifact!(runId, name, controller.signal);
+      if (controller.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName ?? name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (failure) {
+      if (!controller.signal.aborted && !isAbort(failure)) setError(failure);
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  };
+
+  return <div className="artifact-download">
+    <button type="button" className="text-link" onClick={() => void download()} disabled={busy}>
+      {busy ? <span className="spinner" aria-hidden="true" /> : <Download size={14} />} {name}
+    </button>
+    {error !== null && <p className="warn-text small" role="alert">{describeError(error)}</p>}
+  </div>;
+}
 
 function when(check: CheckRunView, demo: boolean): string {
   const limits = check.results?.[0]?.limits;
@@ -35,7 +78,11 @@ export function CheckView({ context }: WorkspaceViewProps) {
   const core = useCore();
   const { version, checks, selection, trace } = context;
   const demo = context.capabilities.adapter === "demo";
-  const selected = checks.find((c) => c.runId === selection.trace?.checkRunId) ?? checks[0] ?? null;
+  const requestedId = selection.trace?.checkRunId;
+  const selected = requestedId
+    ? core.workspace.checks.find((c) => c.runId === requestedId)
+    : checks[0];
+  const matchesVersion = selected?.versionId === version?.id;
   const bound = selected && version ? boundResults(selected, version.id, version.spec_hash) : null;
   const ordered = bound ? sortForReading(bound.own) : [];
   const propertyId = selection.trace?.checkRunId === selected?.runId ? selection.trace?.propertyId : undefined;
@@ -43,14 +90,42 @@ export function CheckView({ context }: WorkspaceViewProps) {
 
   // Open the most informative result once a run has results and nothing is chosen yet.
   useEffect(() => {
-    if (selected && !result && ordered[0]) {
-      context.focusTrace({ checkRunId: selected.runId, propertyId: ordered[0].property_id });
+    if (selected && matchesVersion && !result && ordered[0]) {
+      context.focusTrace({ checkRunId: selected.runId, propertyId: ordered[0].property_id }, { preservePane: true });
     }
-  }, [selected, result, ordered, context]);
+  }, [selected, matchesVersion, result, ordered, context]);
 
-  if (!version) return null;
+  if (requestedId && (!selected || selected.versionId === null)) {
+    return (
+      <div className="view check-view">
+        {selected?.resultsError != null
+          ? <ErrorNotice error={selected.resultsError} title="Результат проверки не загружен"
+              action={<>
+                <button type="button" className="button button--small" onClick={() => core.workspace.fetchCheck(requestedId)}>Повторить</button>
+                <button type="button" className="button button--small button--ghost" onClick={() => context.focusTrace(null)}>Закрыть отчёт</button>
+              </>} />
+          : <QuietStatus busy>Загрузка результата проверки</QuietStatus>}
+      </div>
+    );
+  }
 
-  if (checks.length === 0) {
+  if (requestedId && !matchesVersion && !core.workspace.models.loading) {
+    return <div className="view check-view"><ErrorNotice title="Отчёт недоступен для выбранной версии"
+      action={<button type="button" className="button button--small" onClick={() => context.focusTrace(null)}>Закрыть отчёт</button>} /></div>;
+  }
+
+  if (!version || (requestedId && !matchesVersion)) return null;
+
+  const list = core.workspace.checkLists[version.id];
+  const listError = list?.error != null && (
+    <ErrorNotice error={list.error} title="Архив проверок не загружен"
+      action={<button type="button" className="button button--small" onClick={() => void core.workspace.discoverChecks(version)}>Повторить загрузку архива</button>} />
+  );
+  if (checks.length === 0 && !requestedId) {
+    if (listError) return <div className="view check-view">{listError}</div>;
+    if (context.capabilities.checkDiscovery && context.api.listCheckRuns && (!list || list.loading)) {
+      return <div className="view check-view"><QuietStatus busy>Загрузка архива проверок</QuietStatus></div>;
+    }
     return (
       <div className="view view--empty">
         <div className="empty">
@@ -65,10 +140,11 @@ export function CheckView({ context }: WorkspaceViewProps) {
   }
 
   const run = selected?.run ?? null;
-  const active = run ? !isTerminal(run.state) : selected !== null && selected.results === null && selected.resultsError === null;
+  const active = run ? !isTerminal(run.state) : Boolean(selected && selected.results === null && selected.resultsError === null);
 
   return (
     <div className="view check-view">
+      {listError}
       {checks.length > 1 && (
         <nav className="runs" aria-label="Проверки версии">
           {checks.map((check) => {
@@ -92,7 +168,6 @@ export function CheckView({ context }: WorkspaceViewProps) {
           <div className="run-panel__line">
             <span className="muted">{when(selected, demo)}</span>
             {run && <span className={`run-state run-state--${run.state}`}>{RUN_STATE[run.state]}</span>}
-            {active && <span className="spinner" aria-hidden="true" />}
             {active && run && (run.state === "queued" || run.state === "running") && (
               <button type="button" className="button button--small button--ghost" onClick={() => void core.workspace.cancelCheck(selected.runId)}
                 disabled={selected.cancelRequested}>
@@ -109,18 +184,22 @@ export function CheckView({ context }: WorkspaceViewProps) {
               action={<button type="button" className="button button--small" onClick={() => core.workspace.reconnect(selected.runId)}>Переподключиться</button>} />
           )}
           {selected.failure?.code === "CANCELLED" && <QuietStatus>Проверка остановлена, результата нет.</QuietStatus>}
+          {active && selected.cancelError !== null && <ErrorNotice error={selected.cancelError} title="Не удалось остановить проверку" />}
           {selected.failure && selected.failure.code !== "CANCELLED" && (
             <ErrorNotice title="Проверка не выполнена" detail={describeCode(selected.failure.code) ?? selected.failure.code}
               action={<button type="button" className="button button--small" onClick={core.runCheck}>Проверить заново</button>} />
           )}
           {selected.resultsError !== null && (
             <ErrorNotice error={selected.resultsError} title="Результат проверки не загружен"
-              action={<button type="button" className="button button--small" onClick={() => core.workspace.reconnect(selected.runId)}>Повторить</button>} />
+              action={<button type="button" className="button button--small" onClick={() => core.workspace.fetchCheck(selected.runId)}>Повторить</button>} />
+          )}
+          {((!run && active) || (!active && selected.resultsLoading && ordered.length === 0)) && (
+            <QuietStatus busy>Загрузка результата проверки</QuietStatus>
           )}
           {active && selected.results !== null && selected.results.length === 0 && (
             <QuietStatus busy>TLC проверяет версию {version.number}</QuietStatus>
           )}
-          {!active && run?.state === "completed" && selected.results?.length === 0 && (
+          {!active && run?.state === "completed" && !selected.resultsLoading && selected.resultsError === null && selected.results?.length === 0 && (
             <ErrorNotice error={new Error("Сервер завершил проверку без отчёта")} title="Нет результатов" />
           )}
           {bound && bound.foreign > 0 && (
@@ -176,10 +255,8 @@ export function CheckView({ context }: WorkspaceViewProps) {
               {selected.artifacts.data && (
                 <ul className="artifacts__list">
                   {selected.artifacts.data.map((file) => (
-                    <li key={file.name}>
-                      <a href={context.api.artifactUrl(selected.runId, file.name)} download={file.name.split("/").pop()}>
-                        <Download size={14} /> {file.name}
-                      </a>
+                    <li key={`${selected.runId}:${file.name}`}>
+                      <ArtifactDownload api={context.api} runId={selected.runId} name={file.name} />
                       <span className="muted small">{file.size.toLocaleString("ru-RU")} Б</span>
                     </li>
                   ))}

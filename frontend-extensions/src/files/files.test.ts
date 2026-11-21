@@ -228,6 +228,43 @@ describe("ZIP реального проекта", () => {
   });
 });
 describe("real HTTP adapter", () => {
+  it("передаёт технические условия и запускает сравнение с закреплёнными хешами", async () => {
+    const fetcher = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => Response.json([]));
+    const p = createCodegenProvider({ fetch: fetcher });
+    const conditions = { language: "python", platform: "fastapi", api_prefix: "", storage: "sqlite", integrations: [] };
+    await p.createGeneration(version, {
+      allowUnverified: false,
+      technicalConditions: conditions,
+      target: "python-fastapi",
+      applicationMode: "agent",
+    }, "gen-key");
+    const request = {
+      snapshot_id: "snapshot_1",
+      manifest_sha256: "a".repeat(64),
+      reference_code_hash: "b".repeat(64),
+      adapter: { kind: "fastapi-evaluate-v1" as const, module: "app.api", api_prefix: "" },
+    };
+    await p.comparisons!.listSnapshots("session#one");
+    await p.comparisons!.list("gen#one");
+    await p.comparisons!.start("gen#one", request, "compare-key");
+    expect(fetcher).toHaveBeenNthCalledWith(1,
+      `/api/models/${version.model_id}/versions/${version.number}/generations`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ target: "python-fastapi", technical_conditions: conditions, application_mode: "agent" }),
+        headers: expect.objectContaining({ "Idempotency-Key": "gen-key" }),
+      }),
+    );
+    expect(fetcher).toHaveBeenNthCalledWith(2, "/api/sessions/session%23one/repositories?limit=100&offset=0", expect.anything());
+    expect(fetcher).toHaveBeenNthCalledWith(3, "/api/generations/gen%23one/comparisons", expect.anything());
+    expect(fetcher).toHaveBeenNthCalledWith(4, "/api/generations/gen%23one/comparisons",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify(request),
+        headers: expect.objectContaining({ "Idempotency-Key": "compare-key" }),
+      }),
+    );
+  });
   it("кодирует path/id, передаёт ключи, сохраняет структурную ошибку 409", async () => {
     const calls: Array<[string, RequestInit | undefined]> = [];
     const mock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -303,4 +340,25 @@ it("filesDigest совпадает с Python ensure_ascii для Unicode paths",
     },
   ).trim();
   expect(filesDigest(files)).toBe(expected);
+});
+
+it("uses current CSRF for writes and reports authentication failures for reads and ZIP", async () => {
+  let csrf = "first";
+  const onAuthError = vi.fn();
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    if (init?.method === "POST") return new Response(JSON.stringify(g));
+    const archive = String(input).endsWith("/archive");
+    return new Response(JSON.stringify({error: {
+      code: archive ? "CSRF_INVALID" : "AUTH_REQUIRED", message: "Denied",
+    }}), {status: archive ? 403 : 401});
+  });
+  const provider = createCodegenProvider({fetch: fetcher, getCsrfToken: () => csrf, onAuthError});
+  await provider.createGeneration(version, {allowUnverified: false}, "one");
+  csrf = "second";
+  await provider.createGeneration(version, {allowUnverified: false}, "two");
+  await expect(provider.readFile(g.generation_id, "README.md")).rejects.toMatchObject({status: 401, code: "AUTH_REQUIRED"});
+  await expect(provider.downloadArchive(g.generation_id)).rejects.toMatchObject({status: 403, code: "CSRF_INVALID"});
+  expect(fetcher.mock.calls.map(([, init]) => init?.credentials)).toEqual(Array(4).fill("include"));
+  expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get("X-CSRF-Token"))).toEqual(["first", "second", null, null]);
+  expect(onAuthError.mock.calls.map(([error]) => error.status)).toEqual([401, 403]);
 });

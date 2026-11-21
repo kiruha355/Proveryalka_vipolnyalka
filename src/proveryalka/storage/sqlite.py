@@ -6,8 +6,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from ..auth.access import principal
 from ..contracts import SessionCreate, TextSourceCreate
 from ..services import ServiceError, UnavailableBackend
+
+
+MIGRATIONS = (
+    "001_sessions.sql", "002_versions.sql", "003_runs.sql", "004_events.sql",
+    "005_documents_explanations.sql", "006_codegen.sql", "007_images.sql",
+    "008_repository_snapshots.sql", "009_auth.sql", "010_ownership.sql",
+    "011_git_connections.sql", "012_candidate_comparisons.sql", "013_analysis_context.sql",
+)
 
 
 def encode(value):
@@ -46,14 +55,15 @@ class SQLiteStore(VersionStore, RunStore):
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version > 9:
+            if version > len(MIGRATIONS):
                 raise RuntimeError("Database schema is newer than this application")
-            migrations = [
-                "001_sessions.sql", "002_versions.sql", "003_runs.sql", "004_events.sql",
-                "005_documents_explanations.sql", "006_codegen.sql", "007_images.sql",
-                "008_repository_snapshots.sql", "009_candidate_comparisons.sql",
-            ]
-            for target, filename in enumerate(migrations, start=1):
+            if version == 9 and connection.execute("""
+                SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                    AND name IN ('users', 'codegen_candidate_comparisons', 'version_reviews')
+                HAVING SUM(name='users')=0 AND COUNT(*)>0
+            """).fetchone() is not None:
+                version = 8
+            for target, filename in enumerate(MIGRATIONS, 1):
                 if version >= target:
                     continue
                 migration = Path(__file__).with_name("migrations") / filename
@@ -88,7 +98,8 @@ class SQLiteStore(VersionStore, RunStore):
     @staticmethod
     def _session(connection, session_id):
         row = connection.execute("SELECT id,title,mode,created_at FROM sessions WHERE id=?", (session_id,)).fetchone()
-        if row is None:
+        user = principal.get()
+        if row is None or user is not None and connection.execute("SELECT owner_id FROM sessions WHERE id=?",(session_id,)).fetchone()[0] != user['id']:
             raise ServiceError(404, "NOT_FOUND", "Session not found")
         return dict(row)
 
@@ -108,23 +119,43 @@ class SQLiteStore(VersionStore, RunStore):
         connection.execute("INSERT INTO idempotency VALUES (?,?,?,?)", (scope, key, request, encode(result)))
         return result
 
+    @staticmethod
+    def _insert_session(connection, body, owner):
+        result = {"id": identifier("s"), **body, "created_at": now()}
+        connection.execute(
+            "INSERT INTO sessions(id,title,mode,created_at,owner_id) VALUES (:id,:title,:mode,:created_at,:owner)",
+            {**result, "owner": owner},
+        )
+        return result
+
     def create_session(self, body, key):
         body = SessionCreate.model_validate(body).model_dump()
+        user = principal.get()
+        owner = user['id'] if user else None
+        with self.transaction(write=True) as connection:
+            return self._idempotent(connection, f"session:create:{owner}" if owner else "session:create", key, body,
+                                    lambda: self._insert_session(connection, body, owner))
+
+    def create_session_from_document(self, title, document, text, key):
+        body = SessionCreate(title=title).model_dump()
+        user = principal.get()
+        owner = user['id'] if user else None
         with self.transaction(write=True) as connection:
             def action():
-                result = {"id": identifier("s"), **body, "created_at": now()}
-                connection.execute(
-                    "INSERT INTO sessions(id,title,mode,created_at) VALUES (:id,:title,:mode,:created_at)", result,
-                )
-                return result
-            return self._idempotent(connection, "session:create", key, body, action)
+                session = self._insert_session(connection, body, owner)
+                return {"session": session, **self._insert_document(connection, session["id"], document, text)}
+
+            scope = f"session:document:{owner}" if owner else "session:document"
+            return self._idempotent(connection, scope, key, {"session": body, "document": document}, action)
 
     def list_sessions(self, limit=50, offset=0):
         if not 1 <= limit <= 200 or offset < 0:
             raise ServiceError(422, "INVALID_REQUEST", "Invalid pagination")
+        user = principal.get()
+        where, params = (" WHERE owner_id=?", (user['id'],limit,offset)) if user else ("",(limit,offset))
         with self.transaction() as connection:
             return [dict(row) for row in connection.execute(
-                "SELECT id,title,mode,created_at FROM sessions ORDER BY created_at,id LIMIT ? OFFSET ?", (limit, offset),
+                "SELECT id,title,mode,created_at FROM sessions" + where + " ORDER BY created_at,id LIMIT ? OFFSET ?", params,
             )]
 
     @staticmethod
@@ -152,6 +183,10 @@ class SQLiteStore(VersionStore, RunStore):
             session["documents"] = [dict(row) for row in connection.execute(
                 "SELECT source_id,filename,format,media_type,size_bytes,sha256,characters FROM source_documents WHERE session_id=? ORDER BY created_at,source_id", (session_id,),
             )]
+            session["linked_source_ids"] = [row[0] for row in connection.execute("""
+                SELECT source_id FROM repository_source_contexts WHERE session_id=?
+                UNION SELECT source_id FROM image_source_contexts WHERE session_id=?
+            """, (session_id, session_id))]
             return session
 
     def create_source(self, session_id, body, key):
@@ -178,26 +213,27 @@ class SQLiteStore(VersionStore, RunStore):
 
             return self._idempotent(connection, f"source:create:{session_id}", key, body, action)
 
+    @staticmethod
+    def _insert_document(connection, session_id, document, text):
+        result = {"id": identifier("src"), "session_id": session_id, "kind": "text", "text": text}
+        created = now()
+        connection.execute(
+            "INSERT INTO sources(id,session_id,kind,text,created_at) VALUES (:id,:session_id,:kind,:text,:created_at)",
+            {**result, "created_at": created},
+        )
+        info = {"source_id": result["id"], **document}
+        connection.execute(
+            "INSERT INTO source_documents VALUES (:source_id,:session_id,:filename,:format,:media_type,:size_bytes,:sha256,:characters,:created_at)",
+            {**info, "session_id": session_id, "created_at": created},
+        )
+        return {"source": result, "document": info}
+
     def create_document(self, session_id, document, text, key):
         """Источник из загруженного документа: текст в sources, происхождение в source_documents."""
         with self.transaction(write=True) as connection:
             self._session(connection, session_id)
-
-            def action():
-                result = {"id": identifier("src"), "session_id": session_id, "kind": "text", "text": text}
-                created = now()
-                connection.execute(
-                    "INSERT INTO sources(id,session_id,kind,text,created_at) VALUES (:id,:session_id,:kind,:text,:created_at)",
-                    {**result, "created_at": created},
-                )
-                info = {"source_id": result["id"], **document}
-                connection.execute(
-                    "INSERT INTO source_documents VALUES (:source_id,:session_id,:filename,:format,:media_type,:size_bytes,:sha256,:characters,:created_at)",
-                    {**info, "session_id": session_id, "created_at": created},
-                )
-                return {"source": result, "document": info}
-
-            return self._idempotent(connection, f"document:create:{session_id}", key, document, action)
+            return self._idempotent(connection, f"document:create:{session_id}", key, document,
+                                    lambda: self._insert_document(connection, session_id, document, text))
 
     def get_source(self, session_id, source_id):
         with self.transaction() as connection:

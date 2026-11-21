@@ -1,6 +1,9 @@
 import type {
-  AgentRunTracePage, ArtifactEntry, FileContextRef, DocumentSource, DialogueView, CheckRequest, CheckRun, Model, ModelVersion, ReadyInfo, Run, RunEvent, Session, SessionDetail,
+  AgentRunTracePage, ArtifactEntry, FileContextRef, DocumentSource, DialogueView, CheckRequest, CheckRun, Model, ModelVersion, ReadyInfo, Run, RunEvent, Session, SessionDetail, SourceRef,
 } from "./types";
+import type { ImageAnalysis, ImageAnalysisRecord, ImageProvenance, ImageRegion, ImageSource } from "./images";
+
+import type { GitConnectionsApi, RepositoryApi } from "./repositories";
 
 export interface ApiCapabilities {
   /** "demo" data comes from recorded fixtures; never a live LLM or TLC. */
@@ -17,13 +20,23 @@ export interface ApiCapabilities {
   checkDiscovery: boolean;
   /** TXT/MD/DOCX upload with server-side text extraction. */
   documents: boolean;
+  atomicDocumentUpload?: boolean;
   dialogue?: boolean;
   explanations?: boolean;
   fileDialogue?: boolean;
   agentTrace?: boolean;
+  images?: boolean;
+  repositories?: boolean;
+  repositoryPlan?: boolean;
+  repositoryContent?: boolean;
+  sourceProvenance?: boolean;
+  sourceAttachments?: boolean;
+  gitConnections?: boolean;
 }
 
-export const DOCUMENT_TYPES = [".txt", ".md", ".docx"] as const;
+export const DOCUMENT_TYPES = [".txt", ".md", ".markdown", ".docx"] as const;
+
+export type CheckVersion = Pick<ModelVersion, "id" | "model_id" | "number">;
 
 export interface MessageBody {
   file_context?: FileContextRef;
@@ -37,13 +50,18 @@ export interface MessageBody {
  * backend; DemoApi serves recorded fixtures. Components never call fetch.
  */
 export interface ProveryalkaApi {
-  /** Namespace for client-side persistence (run ids, drafts). */
+  /** Identifies the source of workspace data. */
   readonly id: string;
+  /** Server account owning the workspace. Local and demo clients are anonymous. */
+  readonly ownerId?: string;
+  readonly repositories?: RepositoryApi;
+  readonly gitConnections?: GitConnectionsApi;
   capabilities(signal?: AbortSignal): Promise<ApiCapabilities>;
   ready(signal?: AbortSignal): Promise<ReadyInfo>;
 
   listSessions(signal?: AbortSignal): Promise<Session[]>;
   createSession(body: { title: string }, key: string, signal?: AbortSignal): Promise<Session>;
+  createSessionFromDocument?(title: string, file: File, key: string, signal?: AbortSignal): Promise<Session>;
   getSession(sessionId: string, signal?: AbortSignal): Promise<SessionDetail>;
   sendMessage(sessionId: string, body: MessageBody, key: string, signal?: AbortSignal): Promise<Run>;
 
@@ -68,10 +86,18 @@ export interface ProveryalkaApi {
   getCheck(runId: string, signal?: AbortSignal): Promise<CheckRun>;
   listArtifacts(runId: string, signal?: AbortSignal): Promise<ArtifactEntry[]>;
   artifactUrl(runId: string, name: string): string;
+  downloadArtifact?(runId: string, name: string, signal?: AbortSignal): Promise<Blob>;
   /** Only when capabilities().checkDiscovery is true. */
-  listCheckRuns?(versionId: string, signal?: AbortSignal): Promise<string[]>;
+  listCheckRuns?(version: CheckVersion, signal?: AbortSignal): Promise<string[]>;
   /** Only when capabilities().documents is true. HTTP extraction errors reject with their API code. */
   uploadDocument?(sessionId: string, file: File, key: string, signal?: AbortSignal): Promise<DocumentSource>;
+  uploadImage?(sessionId: string, file: File, key: string, signal?: AbortSignal): Promise<ImageSource>;
+  listImages?(sessionId: string, signal?: AbortSignal): Promise<ImageSource[]>;
+  getImageContentUrl?(sessionId: string, sourceId: string): string;
+  analyzeImage?(sessionId: string, sourceId: string, region: ImageRegion | null, key: string, signal?: AbortSignal): Promise<ImageAnalysis>;
+  listImageAnalyses?(sessionId: string, sourceId: string, signal?: AbortSignal): Promise<ImageAnalysisRecord[]>;
+  useImageAnalysisInDialogue?(sessionId: string, sourceId: string, analysisId: string, key: string, signal?: AbortSignal): Promise<Run>;
+  getImageProvenance?(sessionId: string, ref: Pick<SourceRef, "source_id" | "start" | "end">, signal?: AbortSignal): Promise<ImageProvenance | null>;
 }
 
 export function newKey(): string {

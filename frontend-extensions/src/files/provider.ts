@@ -1,9 +1,14 @@
 import { checkArchivePath } from "./safe-path";
-import { ApiError, readJson } from "../api/http";
+import { ApiError, readJson, type HttpOptions } from "../api/http";
+import { VERIFICATION_STATES } from "./contract";
 import type {
   CodegenStatus,
+  ComparisonRequest,
   Generation,
+  GenerationOptions,
+  RepositorySnapshot,
   TestRun,
+  VerificationState,
   VersionRef,
 } from "./contract";
 
@@ -23,6 +28,12 @@ export type ArchiveDownload = {
   codeHash: string | null;
 };
 
+export interface ComparisonProvider {
+  listSnapshots(sessionId: string, signal?: AbortSignal): Promise<RepositorySnapshot[]>;
+  list(generationId: string, signal?: AbortSignal): Promise<TestRun[]>;
+  start(generationId: string, body: ComparisonRequest, key: string): Promise<TestRun>;
+}
+
 export interface CodegenProvider {
   /** Подпись источника, если это не живой сервер (например, «Запись прогона генератора»). */
   readonly label: string | null;
@@ -30,6 +41,7 @@ export interface CodegenProvider {
   listGenerations(
     version: Pick<VersionRef, "model_id" | "number">,
     signal?: AbortSignal,
+    onVerificationState?: (state: VerificationState | null) => void,
   ): Promise<Generation[]>;
   getGeneration(
     generationId: string,
@@ -46,7 +58,7 @@ export interface CodegenProvider {
   ): Promise<ArchiveDownload>;
   createGeneration(
     version: Pick<VersionRef, "model_id" | "number">,
-    options: { allowUnverified: boolean },
+    options: GenerationOptions,
     key: string,
     signal?: AbortSignal,
   ): Promise<Generation>;
@@ -59,6 +71,7 @@ export interface CodegenProvider {
   ): Promise<TestRun>;
   cancelTestRun(testRunId: string, signal?: AbortSignal): Promise<TestRun>;
   getTestLog(testRunId: string, signal?: AbortSignal): Promise<string>;
+  readonly comparisons?: ComparisonProvider;
 }
 
 /** Кодирует каждый сегмент пути отдельно, сохраняя «/». */
@@ -86,10 +99,7 @@ export function dispositionFileName(header: string | null): string | null {
   return clean && clean !== "." && clean !== ".." ? clean : null;
 }
 
-export type CodegenHttpOptions = {
-  /** Префикс сервера; пусто — тот же origin (proxy dev-server ядра). */
-  baseUrl?: string;
-  fetch?: typeof fetch;
+export type CodegenHttpOptions = HttpOptions & {
   label?: string | null;
 };
 
@@ -102,6 +112,7 @@ export function createCodegenProvider(
     ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
   const get = (path: string, signal?: AbortSignal) =>
     doFetch(`${base}${path}`, {
+      credentials: "include",
       headers: { Accept: "application/json" },
       signal: signal ?? null,
     });
@@ -110,22 +121,27 @@ export function createCodegenProvider(
     body: unknown,
     key: string | null,
     signal?: AbortSignal,
-  ) =>
-    doFetch(`${base}${path}`, {
+  ) => {
+    const csrf = options.getCsrfToken?.();
+    return doFetch(`${base}${path}`, {
       method: "POST",
+      credentials: "include",
       headers: {
         Accept: "application/json",
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         ...(key ? { "Idempotency-Key": key } : {}),
+        ...(csrf ? { "X-CSRF-Token": csrf } : {}),
       },
       body: body === undefined ? null : JSON.stringify(body),
       signal: signal ?? null,
     });
+  };
   const version = (ref: Pick<VersionRef, "model_id" | "number">) =>
     `/api/models/${encodeURIComponent(ref.model_id)}/versions/${encodeURIComponent(String(ref.number))}/generations`;
   const generation = (id: string) =>
     `/api/generations/${encodeURIComponent(id)}`;
   const testRun = (id: string) => `/api/test-runs/${encodeURIComponent(id)}`;
+  const comparisons = (id: string) => `${generation(id)}/comparisons`;
 
   return {
     label: options.label ?? null,
@@ -146,23 +162,30 @@ export function createCodegenProvider(
       }
       return {
         available: true,
-        status: await readJson<CodegenStatus>(response),
+        status: await readJson<CodegenStatus>(response, options.onAuthError),
       };
     },
-    async listGenerations(ref, signal) {
-      return readJson<Generation[]>(await get(version(ref), signal));
+    async listGenerations(ref, signal, onVerificationState) {
+      const response = await get(version(ref), signal);
+      const generations = await readJson<Generation[]>(response, options.onAuthError);
+      const state = response.headers.get("X-TLC-Verification-State");
+      onVerificationState?.(VERIFICATION_STATES.find((candidate) => candidate === state) ?? null);
+      return generations;
     },
     async getGeneration(id, signal) {
-      return readJson<Generation>(await get(generation(id), signal));
+      return readJson<Generation>(
+        await get(generation(id), signal),
+        options.onAuthError,
+      );
     },
     async readFile(id, path, signal) {
       const checked = checkArchivePath(path);
       if (!checked.ok) throw new Error(checked.reason);
       const response = await doFetch(
         `${base}${generation(id)}/files/${encodePathSegments(path)}`,
-        { signal: signal ?? null },
+        { credentials: "include", signal: signal ?? null },
       );
-      if (!response.ok) await readJson(response);
+      if (!response.ok) await readJson(response, options.onAuthError);
       return {
         bytes: new Uint8Array(await response.arrayBuffer()),
         sha256Header: response.headers.get("X-Content-SHA256"),
@@ -170,9 +193,10 @@ export function createCodegenProvider(
     },
     async downloadArchive(id, signal) {
       const response = await doFetch(`${base}${generation(id)}/archive`, {
+        credentials: "include",
         signal: signal ?? null,
       });
-      if (!response.ok) await readJson(response);
+      if (!response.ok) await readJson(response, options.onAuthError);
       return {
         bytes: new Uint8Array(await response.arrayBuffer()),
         fileName: dispositionFileName(
@@ -181,40 +205,74 @@ export function createCodegenProvider(
         codeHash: response.headers.get("X-Code-Hash"),
       };
     },
-    async createGeneration(ref, { allowUnverified }, key, signal) {
+    async createGeneration(ref, { allowUnverified, target, technicalConditions, applicationMode }, key, signal) {
       return readJson<Generation>(
         await post(
           version(ref),
-          allowUnverified ? { allow_unverified: true } : {},
+          {
+            ...(allowUnverified ? { allow_unverified: true } : {}),
+            ...(target === undefined ? {} : { target }),
+            ...(technicalConditions === undefined ? {} : { technical_conditions: technicalConditions }),
+            ...(applicationMode === undefined ? {} : { application_mode: applicationMode }),
+          },
           key,
           signal,
         ),
+        options.onAuthError,
       );
     },
     async listTestRuns(id, signal) {
       return readJson<TestRun[]>(
         await get(`${generation(id)}/test-runs`, signal),
+        options.onAuthError,
       );
     },
     async getTestRun(id, signal) {
-      return readJson<TestRun>(await get(testRun(id), signal));
+      return readJson<TestRun>(
+        await get(testRun(id), signal),
+        options.onAuthError,
+      );
     },
     async startTestRun(id, key, signal) {
       return readJson<TestRun>(
         await post(`${generation(id)}/test-runs`, {}, key, signal),
+        options.onAuthError,
       );
     },
     async cancelTestRun(id, signal) {
       return readJson<TestRun>(
         await post(`${testRun(id)}/cancel`, undefined, null, signal),
+        options.onAuthError,
       );
     },
     async getTestLog(id, signal) {
       const response = await doFetch(`${base}${testRun(id)}/log`, {
+        credentials: "include",
         signal: signal ?? null,
       });
-      if (!response.ok) await readJson(response);
+      if (!response.ok) await readJson(response, options.onAuthError);
       return response.text();
+    },
+    comparisons: {
+      async listSnapshots(sessionId, signal) {
+        const path = `/api/sessions/${encodeURIComponent(sessionId)}/repositories`;
+        const snapshots: RepositorySnapshot[] = [];
+        const limit = 100;
+        for (let offset = 0; ; offset += limit) {
+          const page = await readJson<RepositorySnapshot[]>(
+            await get(`${path}?limit=${limit}&offset=${offset}`, signal),
+            options.onAuthError,
+          );
+          snapshots.push(...page);
+          if (page.length < limit) return snapshots;
+        }
+      },
+      async list(id, signal) {
+        return readJson<TestRun[]>(await get(comparisons(id), signal), options.onAuthError);
+      },
+      async start(id, body, key) {
+        return readJson<TestRun>(await post(comparisons(id), body, key), options.onAuthError);
+      },
     },
   };
 }
@@ -233,6 +291,16 @@ export function verificationDetails(error: unknown): Array<{
     check_run_id:
       typeof detail.check_run_id === "string" ? detail.check_run_id : null,
   }));
+}
+
+export function codegenErrorMessage(error: unknown): string {
+  if (!(error instanceof ApiError))
+    return "Нет связи с сервером генерации. Повторите попытку.";
+  const details = error.details.map(({ path, reason, message }) => {
+    const field = Array.isArray(path) ? path.join(".") : path;
+    return [field, reason ?? message].filter(Boolean).join(": ");
+  });
+  return [error.message, ...details.filter(Boolean)].join("\n");
 }
 
 /** Новый ключ идемпотентности на каждое осознанное действие (контракт генератора). */

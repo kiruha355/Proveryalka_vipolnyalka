@@ -11,12 +11,13 @@ import re
 import tempfile
 from pathlib import Path
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from .api.app import create_app
 from .config import Settings
 from .runtime import diagnose
+from .checker.runner import EngineUnavailable
 
 
 def check_frontend(directory: Path):
@@ -48,6 +49,10 @@ def create_deployment(settings=None, frontend_dist=None, **api_options):
                     "code": "DELIVERY_UNAVAILABLE", "message": "Frontend build or artifacts directory unavailable", "details": []}})
         return response
 
+    @app.get("/reset-password", include_in_schema=False)
+    async def reset_password_page():
+        return FileResponse(directory / "index.html")
+
     # API routes are registered first. StaticFiles confines paths to this build;
     # data/, .env, home and repository files are never mounted.
     app.mount("/", StaticFiles(directory=directory, html=True), name="frontend")
@@ -73,6 +78,9 @@ def main(argv=None):
         settings = Settings.from_env()
         result = asyncio.run(diagnose(settings))
         app = create_deployment(settings, args.frontend_dist)
+    except EngineUnavailable as error:
+        print(json.dumps({"status":"not_ready", "reason":str(error)},ensure_ascii=False))
+        return 1
     except Exception as error:
         # Exception messages can contain external settings; keep startup output bounded.
         print(json.dumps({"status": "not_ready", "error_type": type(error).__name__,

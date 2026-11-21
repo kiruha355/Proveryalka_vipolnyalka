@@ -13,6 +13,8 @@ import { MessageText } from "./MessageText";
 import { AgentTrace } from "./AgentTrace";
 import type { AgentRunView } from "../../state/types";
 import { DemoAnswers } from "./DemoAnswers";
+import { ImageSourceLink } from "../images/ImageCitation";
+import { SessionImages, useSessionImages } from "../images/SessionImages";
 
 interface Props {
   context: WorkspaceContextValue;
@@ -21,21 +23,39 @@ interface Props {
   replyQuestionId: string | null;
   onReply(questionId: string | null): void;
   composerRef: React.RefObject<ComposerHandle | null>;
+  repositoryAction?: ReactNode;
 }
 
-export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, onReply, composerRef }: Props) {
+export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, onReply, composerRef, repositoryAction }: Props) {
   const core = useCore();
   const { workspace, history } = core;
   const { api, capabilities, session } = context;
-  const [draft, setDraft] = useState(() => loadLocal(api.id, session.id).draft);
+  const images = useSessionImages(api, session.id, Boolean(capabilities.images));
+  const [draft, setDraft] = useState(() => loadLocal(api, session.id).draft);
+  const draftRevRef = useRef(loadLocal(api, session.id).draftRevision ?? 0);
+  const fileContextRef = useRef(fileContext);
+  fileContextRef.current = fileContext;
+  const replyQuestionIdRef = useRef(replyQuestionId);
+  replyQuestionIdRef.current = replyQuestionId;
   const list = useRef<HTMLOListElement>(null);
   const active = workspace.activeAgentRun;
   const pending = history?.pending ?? null;
   const last = workspace.lastAgentRun;
+  const allowDocuments = capabilities.documents && (capabilities.sourceAttachments || workspace.dialogue?.status === "not_started");
+  const analyzedDocuments = new Set(workspace.dialogue?.entries?.filter(entry => entry.status === "processed").map(entry => entry.source_id));
 
   const setDraftPersist = (value: string) => {
+    draftRevRef.current += 1;
     setDraft(value);
-    updateLocal(api.id, session.id, (local) => ({ ...local, draft: value }));
+    updateLocal(api, session.id, (local) => ({ ...local, draft: value, draftRevision: draftRevRef.current }));
+  };
+
+  const openQuestions = (workspace.dialogue?.questions ?? history?.dialogue?.questions ?? []).filter((q) => q.status === "open");
+  const replyQuestion = openQuestions.find((q) => q.id === replyQuestionId) ?? null;
+
+  const scrollToOpenQuestion = () => {
+    const target = list.current?.querySelector<HTMLElement>('[data-question-open="true"]');
+    target?.scrollIntoView({ block: "start" });
   };
 
   // Keep the newest entry in view while the reader is at the bottom.
@@ -46,25 +66,38 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 160) el.scrollTop = el.scrollHeight;
   }, [count]);
 
-  const openQuestions = history?.dialogue?.questions.filter((q) => q.status === "open") ?? [];
-  const replyQuestion = openQuestions.find((q) => q.id === replyQuestionId) ?? null;
-
   const answer = (question: Question, prefill: string | null) => {
     onReply(capabilities.questionId ? question.id : null);
     if (prefill !== null) composerRef.current?.prefill(prefill);
     else composerRef.current?.focus();
   };
 
-  const submit = async () => {
-    const text = draft.trim();
-    if (!text) return;
-    const ok = await workspace.sendMessage(text, fileContext ? null : replyQuestion?.id ?? null, fileContext);
-    if (ok) {
+  const sendDraft = async (send: () => Promise<boolean>, revision: number | undefined) => {
+    const sentFile = fileContext;
+    const sentReplyId = replyQuestionId;
+    if (await send() && draftRevRef.current === revision
+      && fileContextRef.current === sentFile && replyQuestionIdRef.current === sentReplyId) {
       setDraftPersist("");
       onClearFile();
       onReply(null);
     }
   };
+
+  const submit = () => {
+    const text = draft.trim();
+    const revision = draftRevRef.current;
+    if (text) void sendDraft(() => workspace.sendMessage(text, fileContext ? null : replyQuestion?.id ?? null, fileContext, revision), revision);
+  };
+
+  const retryOutbox = () => {
+    const outbox = workspace.send.outbox;
+    const fromComposer = !!outbox && !outbox.autoSend && !outbox.sourceId && !outbox.pendingRetry
+      && outbox.text === draft.trim()
+      && outbox.questionId === replyQuestionId
+      && JSON.stringify(outbox.fileContext ?? null) === JSON.stringify(fileContext);
+    void sendDraft(workspace.retryOutbox, fromComposer ? outbox.draftRevision : undefined);
+  };
+  const needsManualSend = workspace.send.outbox && !workspace.send.outbox.autoSend && !workspace.send.sending;
 
   let blocked: string | null = null;
   if (!capabilities.agent) blocked = capabilities.adapter === "demo" ? "Записанные данные: агент не вызывается." : "Агент не настроен. Проверьте подключение.";
@@ -79,16 +112,19 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     createdAt: view.trace?.created_at, finishedAt: view.trace?.finished_at,
     eventsTruncated: view.trace?.events_truncated, stream: view.stream, cancelRequested: view.cancelRequested,
   }} action={action}/>;
-  // Chronological timeline: stored history, then checks started from this browser.
+  // Chronological timeline of dialogue entries and checks.
   const items: { at: string; node: ReactNode; key: string; after?: string }[] = [];
   for (const entry of history?.entries ?? []) {
     if (entry.kind === "user") {
       const isPending = entry.status === "pending" && !active;
       const failure = isPending && last && last.text === entry.text && last.run && isTerminal(last.run.state) ? last.failure : null;
+      const content = entry.sourceId && capabilities.images
+        ? <ImageSourceLink sourceId={entry.sourceId} fallback={entry.text} />
+        : entry.text;
       items.push({
         at: entry.createdAt, key: entry.key,
         node: (
-          <UserBubble key={entry.key} text={entry.text} time={clock(entry.createdAt)}>
+          <UserBubble key={entry.key} text={content} time={clock(entry.createdAt)}>
             {fileLink(entry.fileContext)}
             {capabilities.adapter === "demo" && !session.recording_label && <p className="msg__note">Исходный текст записанного примера</p>}
             {entry.status === "discarded" && <p className="msg__note">Сообщение отменено и не разобрано</p>}
@@ -143,10 +179,11 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   }
   for (const check of [...workspace.checks].reverse()) {
     const version = context.versions.find((v) => v.id === check.versionId);
+    if (!version) continue;
     items.push({
       at: check.startedAt ?? "", key: check.runId, after: check.afterEntryId,
       node: <CheckCard key={check.runId} check={check} version={version} context={context}
-        modelName={(workspace.models.data?.length ?? 0) > 1 ? workspace.models.data?.find((g) => g.model.id === check.modelId)?.model.name : undefined}
+        modelName={(workspace.models.data?.length ?? 0) > 1 ? workspace.models.data?.find((g) => g.model.id === version.model_id)?.model.name : undefined}
         onCancel={() => void workspace.cancelCheck(check.runId)} />,
     });
   }
@@ -199,6 +236,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
                   <ErrorNotice error={active.stream.error} title="Нет связи с ходом анализа"
                     action={<button type="button" className="button button--small" onClick={() => workspace.reconnect(active.runId)}>Переподключиться</button>} />
                 )}
+                {active.cancelError != null && <ErrorNotice error={active.cancelError} title="Не удалось остановить анализ" />}
                 {active.delta && <MessageText text={active.delta}/>}
               </AgentBlock>
             </>
@@ -215,31 +253,43 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
       </div>
 
       <div className="chat__footer">
-        {workspace.send.error !== null && (
+        {(workspace.send.error !== null || needsManualSend) && (
           <ErrorNotice error={workspace.send.error} title={workspace.send.outbox ? "Сообщение не отправлено" : "Сервер не принял сообщение"}
             action={workspace.send.outbox ? (
               <>
-                <button type="button" className="button button--small" onClick={() => void workspace.retryOutbox()} disabled={workspace.send.sending}>Повторить отправку</button>
+                <button type="button" className="button button--small" onClick={retryOutbox} disabled={workspace.send.sending}>Повторить отправку</button>
                 <button type="button" className="button button--small button--ghost" onClick={workspace.discardOutbox}>Не отправлять</button>
               </>
             ) : undefined} />
         )}
-        {workspace.upload.error !== null && <ErrorNotice error={workspace.upload.error} title="Документ не загружен"/>}
+        {workspace.upload.error !== null && <ErrorNotice error={workspace.upload.error} title="Документ не загружен"
+          action={workspace.upload.retry ? <button type="button" className="button button--small" onClick={workspace.upload.retry}>Повторить загрузку</button> : undefined} />}
         {pending && !active && <div className="quiet">
           <button type="button" className="button button--small" disabled={workspace.send.sending} onClick={() => void workspace.retryPending()}>Повторить разбор</button>
           <button type="button" className="button button--small button--ghost" disabled={workspace.send.sending} onClick={() => void workspace.discardPending()}>Отменить разбор</button>
         </div>}
         {workspace.upload.documents.map(document => <div key={document.id} className="document-line">
           <span>{document.filename}</span>
-          {workspace.dialogue?.status === "not_started" && <button type="button" className="button button--small" disabled={Boolean(blocked) || workspace.send.sending} onClick={() => void workspace.analyzeDocument(document)}>Разобрать документ</button>}
+          {allowDocuments && !analyzedDocuments.has(document.id) && <button type="button" className="button button--small" disabled={Boolean(blocked) || workspace.send.sending} onClick={() => void workspace.analyzeDocument(document)}>Разобрать документ</button>}
         </div>)}
         {workspace.upload.uploading && <QuietStatus busy>Загрузка {workspace.upload.uploading}</QuietStatus>}
         {fileContext && <div className="document-line"><span>Вопрос о {fileContext.path} · версия {fileContext.version_number ?? fileContext.version_id}</span><button type="button" className="button button--small" onClick={onClearFile}>Убрать контекст файла</button></div>}
-        <Composer ref={composerRef} value={draft} onChange={setDraftPersist} onSubmit={() => void submit()}
+        {openQuestions.length > 0 && !active && !replyQuestion && (
+          <div className="chat__jump">
+            <button type="button" className="button button--small button--ghost" onClick={scrollToOpenQuestion}>
+              К открытому вопросу{openQuestions.length > 1 ? ` (${openQuestions.length})` : ""}
+            </button>
+          </div>
+        )}
+        <Composer ref={composerRef} value={draft} onChange={setDraftPersist} onSubmit={submit}
           label="Сообщение агенту" placeholder={replyQuestion ? "Ваш ответ на выбранный вопрос…" : openQuestions.length > 0 ? "Ответьте на уточнение или добавьте правило…" : "Добавить правило или уточнение…"}
           blockedReason={blocked} busy={workspace.send.sending}
           reply={replyQuestion && capabilities.questionId ? { text: replyQuestion.text, onClear: () => onReply(null) } : null}
-          attach={capabilities.documents && workspace.dialogue?.status === "not_started" ? { busy: workspace.upload.uploading !== null, onFile: (file) => void workspace.uploadDocument(file) } : null} />
+          attach={allowDocuments ? { busy: workspace.upload.uploading !== null, onFile: (file) => void workspace.uploadDocument(file) } : null}
+          attachImage={images.upload}
+          footer={<>{repositoryAction}{capabilities.images && <SessionImages api={api} sessionId={session.id} library={images}
+            blocked={Boolean(blocked) || workspace.send.sending || Boolean(fileContext) || history?.dialogue?.status === "limit_reached"}
+            onUse={(image, id) => void workspace.useImageAnalysis(image.id, id, `Изображение ${image.filename}`)} />}</>} />
         {new URLSearchParams(window.location.search).get("scenario") === "order" && (
           <DemoAnswers onChoose={(text) => composerRef.current?.prefill(text)} />
         )}
