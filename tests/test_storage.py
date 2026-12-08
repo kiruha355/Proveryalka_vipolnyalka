@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 
+from test_versions import setup_model
 from proveryalka.api.app import create_app
 from proveryalka.config import Settings
 from proveryalka.services import ServiceError
@@ -165,7 +166,7 @@ def test_parallel_pop_does_not_return_same_item_twice(store):
 
 def test_initialize_applies_codegen_and_source_migrations(store):
     with store.transaction() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 14
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"codegen_generations", "codegen_files", "codegen_test_runs", "codegen_candidate_comparisons"} <= tables
     assert {"image_sources", "image_analyses", "repository_snapshots", "repository_files", "repository_source_contexts"} <= tables
@@ -174,11 +175,11 @@ def test_initialize_applies_codegen_and_source_migrations(store):
 
 def test_migration_refuses_future_schema_without_modifying_it(store):
     with store.transaction(write=True) as connection:
-        connection.execute("PRAGMA user_version=14")
+        connection.execute("PRAGMA user_version=15")
     with pytest.raises(RuntimeError, match="newer"):
         store.initialize()
     with store.transaction() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 15
 
 
 @pytest.mark.parametrize("legacy", ["012_candidate_comparisons.sql", "013_analysis_context.sql"])
@@ -197,7 +198,7 @@ def test_split_migration_versions_upgrade_existing_databases(tmp_path, legacy):
     store.initialize()
     assert store.get_session("legacy")["id"] == "legacy"
     with store.transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 14
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert {"users", "version_reviews", "codegen_candidate_comparisons"} <= {
             row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -238,3 +239,37 @@ def test_openapi_snapshot_matches_application():
     import json
     from pathlib import Path
     assert create_app().openapi() == json.loads((Path(__file__).parent / "fixtures/openapi.json").read_text())
+
+
+def test_delete_session_removes_history_and_check_bundle(tmp_path):
+    settings = Settings(database_path=tmp_path / "app.db", artifacts_path=tmp_path / "artifacts")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        store = app.state.backend.store
+        session, model, spec = setup_model(store)
+        session_id = session["id"]
+        other_id = new_session(store, "keep")
+        store.create_source(session_id, {"text": "Draft", "requirements": ["Rule"]}, "source")
+        store.append_messages(session_id, [{"role": "user", "content": "Draft"}])
+        store.create_version(model["id"], {"spec": spec}, "version")
+        run_id = store.create_check(model["id"], 1, {}, "check")["run_id"]
+        bundle = settings.artifacts_path / "checks" / run_id
+        bundle.mkdir(parents=True)
+        (bundle / "report.json").write_text("{}")
+        url = f"/api/sessions/{session_id}"
+
+        blocked = client.delete(url)
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "SESSION_DELETE_BUSY"
+        assert client.get(url).json()["messages"]
+        store.fail_run(run_id, "STOPPED")
+
+        deleted = client.delete(url)
+        assert deleted.status_code == 204 and client.delete(url).status_code == 404
+        assert deleted.content == b""
+        assert [item["id"] for item in client.get("/api/sessions").json()] == [other_id]
+        assert client.get(url).status_code == 404
+        assert client.get(f"/api/runs/{run_id}").status_code == 404
+        assert client.get(f"/api/models/{model['id']}/versions").status_code == 404
+        assert not bundle.exists()
+        assert new_session(store, "s") != session_id

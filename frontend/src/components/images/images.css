@@ -47,7 +47,6 @@
 .image-results p, .image-results ul, .image-results .button { margin: .4rem 0; }
 .image-results ul { padding-inline-start: 1.2rem; }
 .image-results__uncertainties {
-  border-inline-start: 3px solid #b87922;
   padding: .5rem .7rem;
   background: var(--incomplete-tint);
 }

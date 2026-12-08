@@ -200,7 +200,7 @@ def test_files_link_code_to_rules_and_requirements():
     cancel = elements["Cancel"]
     assert cancel["requirement_ids"] == ["R3"]
     block = "\n".join(lines[cancel["start_line"] - 1:cancel["end_line"]])
-    assert block.startswith("# Переход Cancel") and "def guard_Cancel" in block and block.rstrip().endswith("}")
+    assert block.startswith("# Действие «Отменить»") and "def guard_Cancel" in block and block.rstrip().endswith("}")
     assert rules.requirement_ids == ["R2", "R3", "R4"]
     readme = files["README.md"].content.decode()
     assert f"`app/rules.py:{cancel['start_line']}`" in readme
@@ -237,13 +237,30 @@ def test_verification_snapshot_is_reported_without_upgrading_violations():
     assert "tests/test_traces.py" in files
 
 
+def test_every_model_property_becomes_a_business_rule_test():
+    model = load("tickets")
+    rules = files_of(generate(model))["tests/test_properties.py"]
+    functions = {node.name: ast.unparse(node) for node in ast.parse(rules.content).body if isinstance(node, ast.FunctionDef)}
+    assert {f"test_property_{prop.id}" for prop in model.properties} <= set(functions)
+    for prop in model.properties:
+        body = functions[f"test_property_{prop.id}"]
+        assert ("reachable(" in body) == (prop.kind == "reachable")
+        assert ("enabled_transitions" in body) == (prop.kind == "deadlock_free")
+    assert [item["id"] for item in rules.elements] == [prop.id for prop in model.properties]
+    order = files_of(generate(load("order_bug")))["tests/test_properties.py"].content.decode()
+    assert "never('Отменённая заявка не исполняется (R5)', lambda s: s['cancelled'] and (s['status'] == 'Executed'))" in order
+    assert "tests/test_properties.py" not in files_of(generate(load("swap")))
+
+
 def hostile_model():
     evil = 'x"""\nimport os\nos.system("id")  # \u202e</script><b>|`'
     data = model_dict(evil, {"R1": "Требование\nimport os; os.system('id')\u202e <script>alert(1)</script> | *", "R2\nx": "Второе"},
                       [{"id": "state", "name": evil, "requirement_ids": ["R1", "R2\nx"],
                         "domain": {"kind": "enum", "values": ["A'\"\n", "B\\u0000", evil]}, "initial_value": "A'\"\n"}],
                       [{"id": "Go", "name": evil, "requirement_ids": ["R2\nx"], "guard": op("eq", var("state"), lit("A'\"\n")),
-                        "effects": [{"variable": "state", "value": lit(evil)}]}])
+                        "effects": [{"variable": "state", "value": lit(evil)}]}],
+                      [{"id": "Safe", "name": evil, "requirement_ids": ["R1"], "kind": "invariant",
+                        "predicate": op("ne", var("state"), lit(evil)), "explanation": evil}])
     return BehavioralModel.model_validate(data)
 
 
@@ -251,7 +268,7 @@ def test_model_text_cannot_inject_code():
     project = generate(hostile_model())
     files = files_of(project)
     load_rules(files["app/rules.py"].content.decode())
-    for path in ("app/spec.py", "app/rules.py", "tests/test_transitions.py", "tests/test_api.py"):
+    for path in ("app/spec.py", "app/rules.py", "tests/test_transitions.py", "tests/test_api.py", "tests/test_properties.py"):
         text = files[path].content.decode()
         tree = ast.parse(text)
         assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) and "os" in [a.name for a in node.names] for node in ast.walk(tree)), path
@@ -364,3 +381,23 @@ def test_original_fixture_is_not_modified_by_generation():
     generate(model)
     assert model.model_dump(mode="json") == before
     assert contains(model.variables[0].domain, "Created")
+
+
+def test_complete_plan_fills_missing_transitions_and_normalizes_names():
+    from proveryalka.codegen.application import ApplicationPlan, complete_plan
+
+    transitions = [
+        {"id": "AddCard", "name": "Добавить карту"},
+        {"id": "1_retry-payment", "name": "Повтор"},
+        {"id": "cancel_by_user", "name": "Отменить"},
+    ]
+    partial = ApplicationPlan(actions=[
+        {"name": "attach_card", "transition_id": "AddCard"},
+        {"name": "ghost_action", "transition_id": "unknown_id"},
+    ])
+    completed = complete_plan(partial, transitions)
+    mapped = {item.transition_id: item.name for item in completed.actions}
+    assert mapped["AddCard"] == "attach_card"
+    assert set(mapped) == {"AddCard", "1_retry-payment", "cancel_by_user"}
+    assert mapped["1_retry-payment"] == "do_1_retry_payment"
+    assert mapped["cancel_by_user"] == "cancel_by_user"

@@ -90,7 +90,7 @@ def test_sdk_validation_repair_is_bounded_and_never_returns_an_invalid_model(mon
     bad = good.model_dump()
     bad['analysis']['properties'][0]['predicate'] = {'kind': 'variable', 'name': 'missing'}
     invalid = json.dumps(bad, ensure_ascii=False)
-    scripted = DraftModel([invalid, good.model_dump_json(), 'not JSON', 'not JSON'])
+    scripted = DraftModel([invalid, good.model_dump_json(), 'not JSON', 'not JSON', 'not JSON'])
 
     class Client:
         async def __aenter__(self):
@@ -109,9 +109,54 @@ def test_sdk_validation_repair_is_bounded_and_never_returns_an_invalid_model(mon
         assert scripted.calls[1]['sources'] == scripted.calls[0]['sources']
         with pytest.raises(dialogue.GenerationError) as error:
             await dialogue.generate_state({'sources': [source.model_dump()]}, [source], None, None, 5)
-        assert error.value.attempts == 2 and len(scripted.calls) == 4
+        assert error.value.attempts == 3 and len(scripted.calls) == 5
 
     asyncio.run(scenario())
+
+
+def scripted_analyst(monkeypatch, outputs):
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    scripted = DraftModel(outputs)
+    monkeypatch.setattr(dialogue, 'create_client', Client)
+    monkeypatch.setattr(dialogue, 'create_agent', lambda client: Agent(name='analyst', model=scripted))
+    return scripted
+
+
+def test_empty_model_fields_without_questions_are_returned_to_the_agent_once(monkeypatch):
+    case = order_case()
+    source = Source.model_validate(case['source'])
+    good = DialogueDraft(analysis=case['draft'], questions=[], resolutions=[], corrections=[])
+    empty = good.model_dump()
+    event = empty['analysis']['events'][0]
+    event.update(guard=None, effects=None)
+    hollow = json.dumps(empty, ensure_ascii=False)
+    payload = {'sources': [source.model_dump()]}
+
+    scripted = scripted_analyst(monkeypatch, [hollow, good.model_dump_json()])
+    assert asyncio.run(dialogue.generate_state(payload, [source], None, None, 5)).status == 'ready'
+    assert f"events.{event['id']}.guard" in scripted.calls[1]['validation_feedback']['error']
+
+    for rest in ([hollow], ['not JSON', 'not JSON']):
+        scripted = scripted_analyst(monkeypatch, [hollow, *rest])
+        state = asyncio.run(dialogue.generate_state(payload, [source], None, None, 5))
+        assert state.status == 'model_incomplete' and len(scripted.calls) == 1 + len(rest)
+
+
+def test_every_provider_request_is_unique(monkeypatch):
+    case = order_case()
+    source = Source.model_validate(case['source'])
+    good = DialogueDraft(analysis=case['draft'], questions=[], resolutions=[], corrections=[]).model_dump_json()
+    scripted = scripted_analyst(monkeypatch, [good, good])
+    for _ in range(2):
+        asyncio.run(dialogue.generate_state({'sources': [source.model_dump()]}, [source], None, None, 5))
+    assert scripted.calls[0].pop('request_id') != scripted.calls[1].pop('request_id')
+    assert scripted.calls[0] == scripted.calls[1]
 
 
 def test_version_events_and_explanation_are_bound_to_the_same_report(monkeypatch):

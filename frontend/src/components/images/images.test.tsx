@@ -145,8 +145,19 @@ it("uploads in an existing chat, analyzes the full image and multiple rectangles
   fireEvent.click(savedRegion);
   expect(within(restored).getByRole("img", { name: "Выделенная область" })).toHaveStyle({ left: "10%", top: "10%", width: "50%", height: "50%" });
   const saved = savedRegion.closest("li")!;
-  fireEvent.click(within(saved).getByRole("button", { name: "Использовать в диалоге" }));
-  await waitFor(() => expect(useImageAnalysisInDialogue).toHaveBeenCalledWith(image.session_id, image.id, "a2", expect.any(String), expect.any(AbortSignal)));
+  fireEvent.click(within(saved).getByRole("button", { name: "Прикрепить к сообщению" }));
+  expect(useImageAnalysisInDialogue).not.toHaveBeenCalled();
+  expect(screen.getByText("Заявка.png · выбранная область")).toBeInTheDocument();
+  fireEvent.change(screen.getByRole("textbox", { name: "Сообщение агенту" }), { target: { value: "Комментарий к схеме" } });
+  fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+  await waitFor(() => expect(useImageAnalysisInDialogue).toHaveBeenCalledWith(
+    image.session_id,
+    image.id,
+    "a2",
+    expect.any(String),
+    expect.any(AbortSignal),
+    { text: "Комментарий к схеме", questionId: null, baseVersionId: null },
+  ));
   expect(uploadImage).toHaveBeenCalledOnce();
   expect(analyzeImage).toHaveBeenCalledTimes(3);
 });

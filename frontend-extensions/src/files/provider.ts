@@ -6,7 +6,10 @@ import type {
   ComparisonRequest,
   Generation,
   GenerationOptions,
+  Publication,
+  PublicationRequest,
   RepositorySnapshot,
+  Specification,
   TestRun,
   VerificationState,
   VersionRef,
@@ -72,6 +75,15 @@ export interface CodegenProvider {
   cancelTestRun(testRunId: string, signal?: AbortSignal): Promise<TestRun>;
   getTestLog(testRunId: string, signal?: AbortSignal): Promise<string>;
   readonly comparisons?: ComparisonProvider;
+  /** Нет у записи прогона: она хранит только проект на Python. */
+  getSpecification?(
+    version: Pick<VersionRef, "model_id" | "number">,
+    signal?: AbortSignal,
+  ): Promise<Specification>;
+  publish?(
+    version: Pick<VersionRef, "model_id" | "number">,
+    body: PublicationRequest,
+  ): Promise<Publication>;
 }
 
 /** Кодирует каждый сегмент пути отдельно, сохраняя «/». */
@@ -136,8 +148,10 @@ export function createCodegenProvider(
       signal: signal ?? null,
     });
   };
+  const versionPath = (ref: Pick<VersionRef, "model_id" | "number">) =>
+    `/api/models/${encodeURIComponent(ref.model_id)}/versions/${encodeURIComponent(String(ref.number))}`;
   const version = (ref: Pick<VersionRef, "model_id" | "number">) =>
-    `/api/models/${encodeURIComponent(ref.model_id)}/versions/${encodeURIComponent(String(ref.number))}/generations`;
+    `${versionPath(ref)}/generations`;
   const generation = (id: string) =>
     `/api/generations/${encodeURIComponent(id)}`;
   const testRun = (id: string) => `/api/test-runs/${encodeURIComponent(id)}`;
@@ -252,6 +266,18 @@ export function createCodegenProvider(
       });
       if (!response.ok) await readJson(response, options.onAuthError);
       return response.text();
+    },
+    async getSpecification(ref, signal) {
+      return readJson<Specification>(
+        await get(`${versionPath(ref)}/specification`, signal),
+        options.onAuthError,
+      );
+    },
+    async publish(ref, body) {
+      // 403 здесь означает отказ GitHub или GitLab, вход в Проверялку остаётся в силе.
+      return readJson<Publication>(
+        await post(`${versionPath(ref)}/publications`, body, null),
+      );
     },
     comparisons: {
       async listSnapshots(sessionId, signal) {

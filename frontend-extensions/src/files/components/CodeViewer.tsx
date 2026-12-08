@@ -6,7 +6,7 @@ import type {
   LineRange,
   ModelElementRef,
 } from "../contract";
-import { languageOf, tokenizePythonLine } from "../text";
+import { tokenizerOf } from "../text";
 
 export const MAX_RENDERED_LINES = 5000;
 
@@ -14,6 +14,7 @@ const RULE_KIND: Record<ModelElementRef["kind"], string> = {
   transition: "переход",
   variable: "переменная",
   requirement: "требование",
+  property: "свойство",
 };
 
 export function ruleLabel(ref: ModelElementRef): string {
@@ -22,7 +23,7 @@ export function ruleLabel(ref: ModelElementRef): string {
 
 function rangeText(range: LineRange): string {
   return range.start === range.end
-    ? `строка ${range.start}`
+    ? `строку ${range.start}`
     : `строки ${range.start}–${range.end}`;
 }
 
@@ -36,16 +37,18 @@ export function CodeViewer({
   highlight,
   onHighlight,
   onRuleSelect,
+  requirementCode = (id) => id,
 }: {
   entry: GeneratedFileEntry;
   text: string;
   highlight: LineRange | null;
   onHighlight: (range: LineRange | null) => void;
   onRuleSelect?: ((ref: ModelElementRef) => void) | undefined;
+  requirementCode?: ((id: string) => string) | undefined;
 }) {
   const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text]);
   const shown = lines.slice(0, MAX_RENDERED_LINES);
-  const python = languageOf(entry.path, entry.media_type) === "python";
+  const tokenize = tokenizerOf(entry.path, entry.media_type);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -63,11 +66,11 @@ export function CodeViewer({
   return (
     <div className="pv-code">
       {entry.explanation && (
-        <details className="pv-file-explanation">
-          <summary>Назначение файла</summary>
-          <p>{entry.explanation}</p>
-          <p>Требования: {entry.requirement_ids.join(", ") || "не указаны"}</p>
-        </details>
+        <p className="pv-file-explanation">
+          {entry.explanation}
+          {entry.requirement_ids.length > 0 &&
+            ` Требования: ${entry.requirement_ids.map(requirementCode).join(", ")}.`}
+        </p>
       )}
       {rangedRefs.length > 0 && (
         <div className="pv-code__refs" aria-label="Связи с моделью">
@@ -76,10 +79,10 @@ export function CodeViewer({
               <button
                 type="button"
                 className="pv-rule__lines"
-                onClick={() => onHighlight(ref.lines!)}
+                title={`Показать ${rangeText(ref.lines)}`}
+                onClick={() => onHighlight(ref.lines)}
               >
-                {ref.id}{" "}
-                <span className="pv-muted">{rangeText(ref.lines!)}</span>
+                {ref.kind === "requirement" ? requirementCode(ref.id) : ref.name || ref.id}
               </button>
               {onRuleSelect && (
                 <button
@@ -119,8 +122,8 @@ export function CodeViewer({
                     {number}
                   </span>
                   <code className="pv-line__code">
-                    {python
-                      ? tokenizePythonLine(line).map((token, tokenIndex) =>
+                    {tokenize
+                      ? tokenize(line).map((token, tokenIndex) =>
                           token.kind === "plain" ? (
                             <Fragment key={tokenIndex}>{token.text}</Fragment>
                           ) : (

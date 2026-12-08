@@ -16,6 +16,7 @@ MIGRATIONS = (
     "005_documents_explanations.sql", "006_codegen.sql", "007_images.sql",
     "008_repository_snapshots.sql", "009_auth.sql", "010_ownership.sql",
     "011_git_connections.sql", "012_candidate_comparisons.sql", "013_analysis_context.sql",
+    "014_document_formats.sql",
 )
 
 
@@ -148,6 +149,61 @@ class SQLiteStore(VersionStore, RunStore):
             scope = f"session:document:{owner}" if owner else "session:document"
             return self._idempotent(connection, scope, key, {"session": body, "document": document}, action)
 
+    def delete_session(self, session_id, finishing_runs=()):
+        """Удаляет чат со всем содержимым и возвращает проверки, чьи файлы остались на диске."""
+        params = {"session_id": session_id, "finishing_runs": encode(finishing_runs)}
+        with self.transaction(write=True) as connection:
+            self._session(connection, session_id)
+            if connection.execute("""
+                SELECT 1 FROM runs WHERE session_id=:session_id
+                    AND (state IN ('queued', 'running', 'cancelling')
+                         OR run_id IN (SELECT value FROM json_each(:finishing_runs)))
+                UNION ALL
+                SELECT 1 FROM codegen_test_runs WHERE session_id=:session_id AND status IN ('queued', 'running')
+                UNION ALL
+                SELECT 1 FROM image_analyses JOIN image_sources ON image_sources.id=image_analyses.source_id
+                    WHERE session_id=:session_id AND state='running'
+                LIMIT 1
+            """, params).fetchone():
+                raise ServiceError(409, "SESSION_DELETE_BUSY", "Wait for work in the chat to finish before deleting it")
+
+            checks = [row["run_id"] for row in connection.execute(
+                "SELECT run_id FROM runs WHERE session_id=:session_id AND kind='check'", params,
+            )]
+            connection.execute("""
+                DELETE FROM idempotency
+                WHERE (scope GLOB 'session:create*' AND json_extract(response_json, '$.id')=:session_id)
+                   OR (scope GLOB 'session:document*' AND json_extract(response_json, '$.session.id')=:session_id)
+                   OR instr(':' || scope || ':', ':' || :session_id || ':') > 0
+                   OR EXISTS (SELECT 1 FROM models WHERE session_id=:session_id
+                              AND instr(':' || scope || ':', ':' || models.id || ':') > 0)
+                   OR EXISTS (SELECT 1 FROM runs WHERE session_id=:session_id AND scope='explain:' || run_id)
+                   OR EXISTS (SELECT 1 FROM codegen_generations WHERE session_id=:session_id
+                              AND instr(':' || scope || ':', ':' || generation_id || ':') > 0)
+            """, params)
+            connection.execute("DELETE FROM image_source_contexts WHERE session_id=:session_id", params)
+            for table, foreign_key, parent, parent_key in (
+                ("run_events", "run_id", "runs", "run_id"),
+                ("codegen_files", "generation_id", "codegen_generations", "generation_id"),
+                ("codegen_candidate_comparisons", "test_run_id", "codegen_test_runs", "test_run_id"),
+                ("image_analyses", "source_id", "image_sources", "id"),
+                ("repository_files", "snapshot_id", "repository_snapshots", "id"),
+                ("mcp_grants", "model_id", "models", "id"),
+            ):
+                connection.execute(
+                    f"DELETE FROM {table} WHERE {foreign_key} IN (SELECT {parent_key} FROM {parent} WHERE session_id=:session_id)", params,
+                )
+            # Ссылки внутри таблицы (родительский запуск, снимок, версия) проверяются в конце каждого DELETE.
+            for table in (
+                "version_reviews", "runs", "codegen_test_runs", "codegen_generations", "image_sources",
+                "repository_source_contexts", "repository_snapshots", "source_documents", "requirements", "sources", "agent_messages",
+            ):
+                connection.execute(f"DELETE FROM {table} WHERE session_id=:session_id", params)
+            connection.execute("DELETE FROM model_versions WHERE model_id IN (SELECT id FROM models WHERE session_id=:session_id)", params)
+            connection.execute("DELETE FROM models WHERE session_id=:session_id", params)
+            connection.execute("DELETE FROM sessions WHERE id=:session_id", params)
+            return checks
+
     def list_sessions(self, limit=50, offset=0):
         if not 1 <= limit <= 200 or offset < 0:
             raise ServiceError(422, "INVALID_REQUEST", "Invalid pagination")
@@ -180,8 +236,8 @@ class SQLiteStore(VersionStore, RunStore):
             session["requirements"] = [dict(row) for row in connection.execute(
                 "SELECT id,session_id,source_id,'R'||number AS code,text FROM requirements WHERE session_id=? ORDER BY number", (session_id,),
             )]
-            session["documents"] = [dict(row) for row in connection.execute(
-                "SELECT source_id,filename,format,media_type,size_bytes,sha256,characters FROM source_documents WHERE session_id=? ORDER BY created_at,source_id", (session_id,),
+            session["documents"] = [{**dict(row), "skipped": json.loads(row["skipped"])} for row in connection.execute(
+                "SELECT source_id,filename,format,media_type,size_bytes,sha256,characters,skipped_json AS skipped FROM source_documents WHERE session_id=? ORDER BY created_at,source_id", (session_id,),
             )]
             session["linked_source_ids"] = [row[0] for row in connection.execute("""
                 SELECT source_id FROM repository_source_contexts WHERE session_id=?
@@ -223,8 +279,8 @@ class SQLiteStore(VersionStore, RunStore):
         )
         info = {"source_id": result["id"], **document}
         connection.execute(
-            "INSERT INTO source_documents VALUES (:source_id,:session_id,:filename,:format,:media_type,:size_bytes,:sha256,:characters,:created_at)",
-            {**info, "session_id": session_id, "created_at": created},
+            "INSERT INTO source_documents VALUES (:source_id,:session_id,:filename,:format,:media_type,:size_bytes,:sha256,:characters,:created_at,:skipped_json)",
+            {**info, "session_id": session_id, "created_at": created, "skipped_json": encode(document["skipped"])},
         )
         return {"source": result, "document": info}
 

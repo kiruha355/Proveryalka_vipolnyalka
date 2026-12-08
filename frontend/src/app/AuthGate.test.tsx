@@ -278,7 +278,7 @@ it("retries an interrupted document upload in the existing chat with the same fi
   const service = server(alice);
   const { container } = render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: /Чат alice/ }));
-  await screen.findByRole("button", { name: "Приложить документ TXT, MD или DOCX" });
+  await screen.findByRole("button", { name: "Приложить файл" });
   const file = new File(["Правила"], "rules.txt");
   const picker = container.querySelector('input[type="file"]')!;
   const path = "/api/sessions/chat-alice/documents";

@@ -3,10 +3,10 @@ import { useCore } from "../../app/core";
 import type { ElementRef } from "../../app/workspace";
 import type { WorkspaceViewProps } from "../../app/extensions";
 import type { ModelIssue } from "../../api/types";
-import { domainKindLabel, formatDomain } from "../../domain/expression";
+import { formatDomain } from "../../domain/expression";
 import { PROPERTY_KIND } from "../../domain/status";
 import { diffModels, sameJson, type ElementChange } from "../../domain/versionDiff";
-import { Expr, Val } from "../Expr";
+import { Effect, Expr, Val } from "../Expr";
 import { RequirementChips } from "../RequirementChips";
 import { useHorizontalScrollCue } from "../ScrollCue";
 import { ImageQuote } from "../images/ImageCitation";
@@ -28,7 +28,7 @@ function ScrollableTable({ children }: { children: ReactNode }) {
 }
 
 const SECTION_LABEL: Record<ElementChange["section"], string> = {
-  requirements: "Требование", variables: "Переменная", transitions: "Переход", properties: "Свойство",
+  requirements: "Требование", variables: "Признак", transitions: "Действие", properties: "Правило",
 };
 const FIELD_LABEL: Record<string, string> = {
   guard: "условие", effects: "изменения", predicate: "условие", domain: "область", initial_value: "начальное значение",
@@ -39,7 +39,27 @@ function isSelected(selection: ElementRef | null, kind: ElementRef["kind"], id: 
   return selection !== null && selection.kind === kind && "id" in selection && selection.id === id;
 }
 
-export function ModelIssues({ issues, missing }: { issues: ModelIssue[]; missing: string[] }) {
+const EMPTY_FIELD: Record<string, string> = {
+  domain: "неизвестны возможные значения", initial_value: "неизвестно начальное значение",
+  guard: "неизвестно, когда действие доступно", effects: "неизвестно, что меняет действие",
+  predicate: "условие правила не записано", approval: "правило предложил агент, подтвердите его в чате",
+};
+
+type Named = { id: string; name: string }[];
+
+/** Issues of one element in a single line, with its name in place of the technical path. */
+function issueLines(issues: ModelIssue[], names: Named): string[] {
+  const lines = new Map<string, string[]>();
+  for (const issue of issues) {
+    const [, id, field] = issue.path.split(".");
+    const name = names.find((item) => item.id === id)?.name;
+    const key = name ? `«${name}»` : "";
+    lines.set(key, [...(lines.get(key) ?? []), (name && field && EMPTY_FIELD[field]) || issue.message]);
+  }
+  return [...lines].flatMap(([name, texts]) => name ? [`${name}: ${texts.join("; ")}`] : texts);
+}
+
+export function ModelIssues({ issues, missing, names = [] }: { issues: ModelIssue[]; missing: string[]; names?: Named }) {
   if (issues.length === 0 && missing.length === 0) return null;
   return (
     <section className="model-issues" aria-label="Почему модель не собрана">
@@ -52,9 +72,7 @@ export function ModelIssues({ issues, missing }: { issues: ModelIssue[]; missing
       )}
       {issues.length > 0 && (
         <ul className="issues">
-          {issues.map((issue) => (
-            <li key={`${issue.path}:${issue.message}`}><code>{issue.path}</code> {issue.message}</li>
-          ))}
+          {issueLines(issues, names).map((line) => <li key={line}>{line}</li>)}
         </ul>
       )}
     </section>
@@ -99,13 +117,13 @@ export function ModelView({ context }: WorkspaceViewProps) {
                     {SECTION_LABEL[c.section]} «{c.name}»
                     {c.guard && (
                       <span className="diff__guard">
-                        {" "}условие <code className="diff__before">{c.guard.before}</code> → <code className="diff__after">{c.guard.after}</code>
+                        {" "}условие <span className="diff__before">{c.guard.before}</span> → <span className="diff__after">{c.guard.after}</span>
                       </span>
                     )}
                     {c.effects && (
                       <span className="diff__effects">
-                        {c.effects.added.map((l) => <span key={`+${l}`}> добавлено <code>{l}</code></span>)}
-                        {c.effects.removed.map((l) => <span key={`-${l}`}> убрано <code>{l}</code></span>)}
+                        {c.effects.added.map((l) => <span key={`+${l}`}> добавлено «{l}»</span>)}
+                        {c.effects.removed.map((l) => <span key={`-${l}`}> убрано «{l}»</span>)}
                       </span>
                     )}
                     {otherFields.length > 0 && (
@@ -125,15 +143,14 @@ export function ModelView({ context }: WorkspaceViewProps) {
       )}
 
       <section className="model-section" aria-labelledby="vars-title">
-        <h3 id="vars-title">Переменные и начальное состояние</h3>
+        <h3 id="vars-title">Признаки и начальное состояние</h3>
         <ScrollableTable>
           <table className="table">
             <thead>
               <tr>
-                <th scope="col">Переменная</th>
-                <th scope="col">Тип</th>
+                <th scope="col">Признак</th>
                 <th scope="col">Допустимые значения</th>
-                <th scope="col">Начальное</th>
+                <th scope="col">В начале</th>
                 <th scope="col">Требования</th>
               </tr>
             </thead>
@@ -142,10 +159,8 @@ export function ModelView({ context }: WorkspaceViewProps) {
                 <tr key={v.id} className={`${isSelected(selection.element, "variable", v.id) ? "is-selected" : ""}${changedIds.has(`variables:${v.id}`) ? " is-changed" : ""}`}>
                   <th scope="row">
                     <button type="button" className="link-button" onClick={() => select({ kind: "variable", id: v.id })}>{v.name}</button>
-                    <code className="cell-id">{v.id}</code>
                   </th>
-                  <td>{domainKindLabel(v.domain)}</td>
-                  <td><code className="expr">{formatDomain(v.domain)}</code></td>
+                  <td>{formatDomain(v.domain)}</td>
                   <td><Val value={v.initial_value} /></td>
                   <td>{req(v.requirement_ids)}</td>
                 </tr>
@@ -156,15 +171,15 @@ export function ModelView({ context }: WorkspaceViewProps) {
       </section>
 
       <section className="model-section" aria-labelledby="transitions-title">
-        <h3 id="transitions-title">Переходы</h3>
-        {spec.transitions.length === 0 ? <p className="muted">В модели нет переходов.</p> : (
+        <h3 id="transitions-title">Действия</h3>
+        {spec.transitions.length === 0 ? <p className="muted">В модели нет действий.</p> : (
           <ScrollableTable>
             <table className="table">
               <thead>
                 <tr>
                   <th scope="col">Действие</th>
-                  <th scope="col">Разрешено, если (guard)</th>
-                  <th scope="col">Изменения (effects)</th>
+                  <th scope="col">Когда возможно</th>
+                  <th scope="col">Что станет</th>
                   <th scope="col">Требования</th>
                 </tr>
               </thead>
@@ -173,13 +188,12 @@ export function ModelView({ context }: WorkspaceViewProps) {
                   <tr key={t.id} className={`${isSelected(selection.element, "transition", t.id) ? "is-selected" : ""}${changedIds.has(`transitions:${t.id}`) ? " is-changed" : ""}`}>
                     <th scope="row">
                       <button type="button" className="link-button" onClick={() => select({ kind: "transition", id: t.id })}>{t.name}</button>
-                      <code className="cell-id">{t.id}</code>
                     </th>
                     <td><Expr value={t.guard} /></td>
                     <td>
                       {t.effects.length === 0 ? <span className="muted">ничего не меняет</span> : (
                         <ul className="effects">
-                          {t.effects.map((e) => <li key={e.variable}><code>{e.variable}</code> := <Expr value={e.value} /></li>)}
+                          {t.effects.map((e) => <li key={e.variable}><Effect variable={e.variable} value={e.value} /></li>)}
                         </ul>
                       )}
                     </td>
@@ -210,21 +224,19 @@ export function ModelView({ context }: WorkspaceViewProps) {
                   <tr key={p.id} className={`${isSelected(selection.element, "property", p.id) ? "is-selected" : ""}${changedIds.has(`properties:${p.id}`) ? " is-changed" : ""}`}>
                     <th scope="row">
                       <button type="button" className="link-button" onClick={() => select({ kind: "property", id: p.id })}>{p.name}</button>
-                      <code className="cell-id">{p.id}</code>
                       {p.origin === "proposal" && (
                         <span className={`tag ${p.approved_by ? "tag--confirmed" : "tag--proposal"}`}>
                           {p.approved_by ? "предложено, подтверждено" : "предложено агентом"}
                         </span>
                       )}
                     </th>
-                                        <td><Expr value={p.predicate} /></td>
+                    <td>{PROPERTY_KIND[p.kind].condition}: <Expr value={p.predicate} /></td>
                     <td>{p.explanation}
-                      <details><summary>Источник и формальное правило</summary>
-                        <p>{PROPERTY_KIND[p.kind].label}</p>
+                      <details><summary>Откуда правило</summary>
                         {p.origin === "proposal" && <p>{p.approved_by ? "Предположение агента подтверждено:" : "Предположение агента — ожидает подтверждения"}</p>}
                         {p.approved_by && <q>{p.approved_by.quote}</q>}
                         {p.origin !== "proposal" && p.requirement_ids.flatMap(id => spec.requirements.find(r => r.id === id)?.source_refs ?? []).map((ref,i) =>
-                          <p key={i}><ImageQuote citation={ref} fallback={<><RepositoryQuote citation={ref} source={spec.sources.find(source => source.id === ref.source_id)} /> <code>{ref.source_id}</code></>} /></p>)}
+                          <p key={i}><ImageQuote citation={ref} fallback={<><RepositoryQuote citation={ref} source={spec.sources.find(source => source.id === ref.source_id)} /></>} /></p>)}
                         {p.origin !== "proposal" && p.requirement_ids.length === 0 && <p className="warn-text">Источник правила не указан</p>}
                       </details>
                     </td>

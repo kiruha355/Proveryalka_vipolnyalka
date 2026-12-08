@@ -66,11 +66,39 @@ export function tokenizePythonLine(line: string): Token[] {
   return tokens;
 }
 
-export function languageOf(
+const TLA_KEYWORDS = new Set(
+  "MODULE EXTENDS VARIABLES VARIABLE CONSTANTS CONSTANT INIT NEXT SPECIFICATION INVARIANT INVARIANTS PROPERTY CHECK_DEADLOCK UNCHANGED IF THEN ELSE LET IN CASE OTHER ASSUME THEOREM TRUE FALSE BOOLEAN".split(
+    " ",
+  ),
+);
+
+/** Разметка строки TLA+ и её файла настроек: комментарии, строки, числа, служебные слова. */
+export function tokenizeTlaLine(line: string): Token[] {
+  const tokens: Token[] = [];
+  const pattern = /(\\\*.*$|\(\*.*?\*\))|("(?:\\.|[^"\\])*"?)|(\b\d+\b)|([A-Za-z_][A-Za-z0-9_]*)/g;
+  let last = 0;
+  for (const match of line.matchAll(pattern)) {
+    const [text, comment, string, number] = match;
+    if (match.index > last)
+      tokens.push({ text: line.slice(last, match.index), kind: "plain" });
+    tokens.push({
+      text,
+      kind: comment ? "comment" : string ? "string" : number ? "number"
+        : TLA_KEYWORDS.has(text) ? "keyword" : "plain",
+    });
+    last = match.index + text.length;
+  }
+  if (last < line.length)
+    tokens.push({ text: line.slice(last), kind: "plain" });
+  return tokens;
+}
+
+/** Разметка по расширению файла; null — показать строку как есть. */
+export function tokenizerOf(
   path: string,
   mediaType: string,
-): "python" | "plain" {
-  return path.endsWith(".py") || mediaType === "text/x-python"
-    ? "python"
-    : "plain";
+): ((line: string) => Token[]) | null {
+  if (path.endsWith(".py") || mediaType === "text/x-python")
+    return tokenizePythonLine;
+  return /\.(tla|cfg)$/.test(path) ? tokenizeTlaLine : null;
 }

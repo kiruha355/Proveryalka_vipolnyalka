@@ -34,8 +34,7 @@ export function TestResultsPanel({
         )}
       </header>
       <p className="pv-note">
-        Тесты проверяют соответствие кода модели на выбранных состояниях.
-        Результат TLC показан отдельно.
+        Тесты выполняют события сервиса и проверяют переходы и правила модели.
       </p>
       {provenance.kind === "stale" && (
         <p role="alert">

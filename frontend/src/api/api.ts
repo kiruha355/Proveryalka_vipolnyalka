@@ -1,3 +1,4 @@
+import type { ReviewApi } from "./reviews";
 import type {
   AgentRunTracePage, ArtifactEntry, FileContextRef, DocumentSource, DialogueView, CheckRequest, CheckRun, Model, ModelVersion, ReadyInfo, Run, RunEvent, Session, SessionDetail, SourceRef,
 } from "./types";
@@ -18,7 +19,7 @@ export interface ApiCapabilities {
   artifacts: boolean;
   /** Check runs of a version can be discovered from the server. */
   checkDiscovery: boolean;
-  /** TXT/MD/DOCX upload with server-side text extraction. */
+  /** File upload with server-side text extraction. */
   documents: boolean;
   atomicDocumentUpload?: boolean;
   dialogue?: boolean;
@@ -30,11 +31,11 @@ export interface ApiCapabilities {
   repositoryPlan?: boolean;
   repositoryContent?: boolean;
   sourceProvenance?: boolean;
+  reviews?: boolean;
+  deleteSessions?: boolean;
   sourceAttachments?: boolean;
   gitConnections?: boolean;
 }
-
-export const DOCUMENT_TYPES = [".txt", ".md", ".markdown", ".docx"] as const;
 
 export type CheckVersion = Pick<ModelVersion, "id" | "model_id" | "number">;
 
@@ -42,6 +43,7 @@ export interface MessageBody {
   file_context?: FileContextRef;
   text?: string;
   source_id?: string;
+  base_version_id?: string;
   question_id?: string;
 }
 
@@ -56,6 +58,8 @@ export interface ProveryalkaApi {
   readonly ownerId?: string;
   readonly repositories?: RepositoryApi;
   readonly gitConnections?: GitConnectionsApi;
+  /** Only when capabilities().reviews is true. */
+  readonly reviews?: ReviewApi;
   capabilities(signal?: AbortSignal): Promise<ApiCapabilities>;
   ready(signal?: AbortSignal): Promise<ReadyInfo>;
 
@@ -63,6 +67,8 @@ export interface ProveryalkaApi {
   createSession(body: { title: string }, key: string, signal?: AbortSignal): Promise<Session>;
   createSessionFromDocument?(title: string, file: File, key: string, signal?: AbortSignal): Promise<Session>;
   getSession(sessionId: string, signal?: AbortSignal): Promise<SessionDetail>;
+  /** Only when capabilities().deleteSessions is true. */
+  deleteSession?(sessionId: string): Promise<void>;
   sendMessage(sessionId: string, body: MessageBody, key: string, signal?: AbortSignal): Promise<Run>;
 
   getDialogue?(sessionId: string, signal?: AbortSignal): Promise<DialogueView>;
@@ -96,7 +102,7 @@ export interface ProveryalkaApi {
   getImageContentUrl?(sessionId: string, sourceId: string): string;
   analyzeImage?(sessionId: string, sourceId: string, region: ImageRegion | null, key: string, signal?: AbortSignal): Promise<ImageAnalysis>;
   listImageAnalyses?(sessionId: string, sourceId: string, signal?: AbortSignal): Promise<ImageAnalysisRecord[]>;
-  useImageAnalysisInDialogue?(sessionId: string, sourceId: string, analysisId: string, key: string, signal?: AbortSignal): Promise<Run>;
+  useImageAnalysisInDialogue?(sessionId: string, sourceId: string, analysisId: string, key: string, signal?: AbortSignal, options?: { text?: string; questionId?: string | null; baseVersionId?: string | null }): Promise<Run>;
   getImageProvenance?(sessionId: string, ref: Pick<SourceRef, "source_id" | "start" | "end">, signal?: AbortSignal): Promise<ImageProvenance | null>;
 }
 

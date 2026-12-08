@@ -1,6 +1,7 @@
 import type { BehavioralModel } from "../api/types";
 
-import { formatExpression } from "./expression";
+import type { Expression } from "../api/types";
+import { readableCondition, readableEffect, type NameOf } from "./readable";
 
 export interface ElementChange {
   section: "variables" | "transitions" | "properties" | "requirements";
@@ -9,7 +10,7 @@ export interface ElementChange {
   change: "added" | "removed" | "changed";
   /** Top-level fields that differ, for "changed". */
   fields: string[];
-  /** For transitions: effect lines added and removed, e.g. "approved := false". */
+  /** For transitions: effect lines added and removed, e.g. "Согласована: нет". */
   effects?: { added: string[]; removed: string[] };
   /** For transitions: previous and current guard expression text. */
   guard?: { before: string; after: string };
@@ -22,9 +23,9 @@ function comparable(section: ElementChange["section"], element: Record<string, u
   return { ...element, source_refs: refs.map((r) => r.quote) };
 }
 
-function effectLines(element: Record<string, unknown>): string[] {
-  const effects = (element.effects as { variable: string; value: Parameters<typeof formatExpression>[0] }[] | undefined) ?? [];
-  return effects.map((e) => `${e.variable} := ${formatExpression(e.value)}`);
+function effectLines(element: Record<string, unknown>, name: NameOf): string[] {
+  const effects = (element.effects as { variable: string; value: Expression }[] | undefined) ?? [];
+  return effects.map((e) => readableEffect(e.variable, e.value, name));
 }
 
 const SECTIONS = ["requirements", "variables", "transitions", "properties"] as const;
@@ -44,6 +45,7 @@ export function sameJson(a: unknown, b: unknown): boolean {
 /** Element-level comparison of two immutable versions, keyed by element id. */
 export function diffModels(before: BehavioralModel, after: BehavioralModel): ElementChange[] {
   const changes: ElementChange[] = [];
+  const name: NameOf = (id) => [...after.variables, ...before.variables].find((v) => v.id === id)?.name ?? id;
   for (const section of SECTIONS) {
     const old = new Map<string, Record<string, unknown>>(
       (before[section] as unknown as Record<string, unknown>[]).map((e) => [String(e.id), e]),
@@ -52,26 +54,26 @@ export function diffModels(before: BehavioralModel, after: BehavioralModel): Ele
       (after[section] as unknown as Record<string, unknown>[]).map((e) => [String(e.id), e]),
     );
     for (const [id, element] of now) {
-      const name = String(element.name ?? element.text ?? id);
+      const title = String(element.name ?? element.text ?? id);
       const previous = old.get(id);
       if (!previous) {
-        changes.push({ section, id, name, change: "added", fields: [] });
+        changes.push({ section, id, name: title, change: "added", fields: [] });
         continue;
       }
       const a = comparable(section, previous);
       const b = comparable(section, element);
       const fields = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => !sameJson(a[k], b[k]));
       if (!fields.length) continue;
-      const change: ElementChange = { section, id, name, change: "changed", fields };
+      const change: ElementChange = { section, id, name: title, change: "changed", fields };
       if (section === "transitions" && fields.includes("guard")) {
         change.guard = {
-          before: formatExpression(previous.guard as Parameters<typeof formatExpression>[0]),
-          after: formatExpression(element.guard as Parameters<typeof formatExpression>[0]),
+          before: readableCondition(previous.guard as Expression, name),
+          after: readableCondition(element.guard as Expression, name),
         };
       }
       if (section === "transitions" && fields.includes("effects")) {
-        const before = effectLines(previous);
-        const after = effectLines(element);
+        const before = effectLines(previous, name);
+        const after = effectLines(element, name);
         change.effects = { added: after.filter((l) => !before.includes(l)), removed: before.filter((l) => !after.includes(l)) };
       }
       changes.push(change);

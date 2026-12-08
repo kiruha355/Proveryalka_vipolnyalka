@@ -49,7 +49,7 @@ describe("issue #72 navigation fixes", () => {
     // Check view shows v1's violation and counterexample trace, not v2's passing check.
     expect(screen.getByRole("tab", { name: "Проверка" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("heading", { name: "Заявка" })).toBeInTheDocument();
-    const traceRegion = await screen.findByRole("region", { name: "Контрпример, найденный движком" });
+    const traceRegion = await screen.findByRole("region", { name: "Как нарушается правило" });
     expect(traceRegion).toBeInTheDocument();
     expect(within(traceRegion).getByText("нарушение")).toBeInTheDocument();
 
@@ -63,7 +63,7 @@ describe("issue #72 navigation fixes", () => {
       expect((screen.getByLabelText("Версия модели") as HTMLSelectElement).value).toBe("demo_order_v1");
     });
     expect(screen.getByRole("tab", { name: "Проверка" })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByRole("region", { name: "Контрпример, найденный движком" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Как нарушается правило" })).toBeInTheDocument();
     expect(window.location.hash).toBe(savedHash);
   });
 
@@ -73,7 +73,7 @@ describe("issue #72 navigation fixes", () => {
     render(<App initialApi={api} />);
 
     // Wait for v1 violation detail and related requirements.
-    const traceRegion = await screen.findByRole("region", { name: "Контрпример, найденный движком" });
+    const traceRegion = await screen.findByRole("region", { name: "Как нарушается правило" });
     expect(traceRegion).toBeInTheDocument();
 
     // Navigate from «Связанные требования» into the Inspector and then to a linked model element.
@@ -108,7 +108,7 @@ describe("issue #72 navigation fixes", () => {
       check: "demo_chk_demo_order_v2_1",
       property: "NoCancelledExecution",
     });
-    expect(screen.queryByRole("region", { name: "Контрпример, найденный движком" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Как нарушается правило" })).toBeNull();
     // Stale inspector element from v1 was cleared on version switch.
     expect(screen.queryByRole("complementary")).toBeNull();
   });
@@ -262,7 +262,7 @@ describe("issue #72 navigation fixes", () => {
     await act(async () => {
       resolveTarget!(secondCheck);
     });
-    expect(await screen.findByRole("region", { name: "Контрпример, найденный движком" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Как нарушается правило" })).toBeInTheDocument();
     expect(parseRoute(window.location.hash).check).toBe("demo_chk_demo_order_v1_2");
   });
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { ApiCapabilities, ProveryalkaApi } from "../api/api";
 import { newKey } from "../api/api";
-import { ApiError, isAbort, requiresSignIn, validateDocumentFile } from "../api/errors";
+import { ApiError, isAbort, requiresSignIn } from "../api/errors";
 import type {
   AgentRunTrace, CheckLimits, FileContextRef, DialogueView, ExplanationView, DocumentSource, ModelVersion, Question, Run, RunEvent, SessionDetail, VerificationResult,
 } from "../api/types";
@@ -114,6 +114,8 @@ function reducer(state: RunsState, action: Action): RunsState {
     }
     case "agent/cancel": {
       const view = state.agent[action.runId];
+      // The run ended while the cancel request was in flight: its failure no longer matters.
+      if (view?.run && isTerminal(view.run.state)) return state;
       return view ? { ...state, agent: { ...state.agent, [action.runId]: { ...view, cancelRequested: action.requested, cancelError: action.error } } } : state;
     }
     case "check/add":
@@ -227,7 +229,7 @@ export interface SessionWorkspace {
   discardPending(): Promise<void>;
   analyzeDocument(document: DocumentSource): Promise<boolean>;
   registerAgentRun(run: Run, text: string): void;
-  useImageAnalysis(sourceId: string, analysisId: string, label: string): Promise<boolean>;
+  useImageAnalysis(sourceId: string, analysisId: string, label: string, options?: { text?: string; questionId?: string | null; baseVersionId?: string | null; draftRevision?: number }): Promise<boolean>;
   retryExplanation(runId: string): Promise<void>;
   history: ParsedHistory | null;
   models: Loadable<ModelGroup[]>;
@@ -243,7 +245,7 @@ export interface SessionWorkspace {
   checkLists: Record<string, Loadable<string[]>>;
   discoverChecks(version: ModelVersion): Promise<void>;
   send: SendState;
-  sendMessage(text: string, questionId: string | null, fileContext?: FileContextRef | null, draftRevision?: number): Promise<boolean>;
+  sendMessage(text: string, questionId: string | null, fileContext?: FileContextRef | null, draftRevision?: number, baseVersionId?: string): Promise<boolean>;
   retryOutbox(): Promise<boolean>;
   discardOutbox(): void;
   retryPending(): Promise<boolean>;
@@ -254,8 +256,8 @@ export interface SessionWorkspace {
   fetchCheck(runId: string): void;
   ensureCheck(runId: string): void;
   reconnect(runId: string): void;
+  /** Отказ сервера приходит исключением. */
   approve(version: ModelVersion): Promise<void>;
-  approveError: unknown | null;
   reloadDetail(): void;
   reloadModels(): Promise<void>;
   loadArtifacts(runId: string): void;
@@ -282,7 +284,6 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const [send, setSend] = useState<SendState>(() => ({ sending: false, outbox: loadLocal(api, sessionId).outbox, error: null }));
   const [checkStart, setCheckStart] = useState<CheckStartState>({ starting: false, error: null, retry: null });
   const [checkLists, setCheckLists] = useState<SessionWorkspace["checkLists"]>({});
-  const [approveError, setApproveError] = useState<unknown | null>(null);
   const [upload, setUpload] = useState<UploadState>({ uploading: null, error: null, retry: null, documents: [] });
 
   const root = useRef<AbortController>(new AbortController());
@@ -331,7 +332,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
         setDetail({ data, error: null, loading: false }); setDialogue(publicView);
         setUpload(u => ({...u, documents: (data.documents ?? []).map(d => ({id: d.source_id, session_id: sessionId,
           filename: d.filename, media_type: d.media_type, size: d.size_bytes, status: "extracted" as const,
-          text: data.sources.find(source => source.id === d.source_id)?.text ?? null, error: null}))}));
+          text: data.sources.find(source => source.id === d.source_id)?.text ?? null, error: null, skipped: d.skipped}))}));
       },
       (error: unknown) => { if (!isAbort(error) && seq === detailSeq.current) setDetail((d) => ({ data: d.data, error, loading: false })); },
     );
@@ -597,10 +598,16 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       let run: Run;
       if (outbox.imageAnalysis) {
         if (!api.useImageAnalysisInDialogue) throw new ApiError("unsupported", "Сервер не поддерживает разбор изображений в диалоге.");
-        const { sourceId, analysisId } = outbox.imageAnalysis;
-        run = await api.useImageAnalysisInDialogue(sessionId, sourceId, analysisId, outbox.key, signal);
+        const { sourceId, analysisId, withText } = outbox.imageAnalysis;
+        run = withText
+          ? await api.useImageAnalysisInDialogue(sessionId, sourceId, analysisId, outbox.key, signal, {
+              text: outbox.text,
+              questionId: outbox.questionId,
+              baseVersionId: outbox.baseVersionId ?? null,
+            })
+          : await api.useImageAnalysisInDialogue(sessionId, sourceId, analysisId, outbox.key, signal);
       } else {
-        const body = outbox.fileContext ? {text: outbox.text, file_context: {generation_id:outbox.fileContext.generation_id, version_id:outbox.fileContext.version_id, path:outbox.fileContext.path, sha256:outbox.fileContext.sha256}} : outbox.sourceId ? {source_id: outbox.sourceId} : outbox.questionId ? { text: outbox.text, question_id: outbox.questionId } : { text: outbox.text };
+        const body = outbox.fileContext ? {text: outbox.text, file_context: {generation_id:outbox.fileContext.generation_id, version_id:outbox.fileContext.version_id, path:outbox.fileContext.path, sha256:outbox.fileContext.sha256}} : outbox.sourceId ? {source_id: outbox.sourceId} : outbox.questionId ? { text: outbox.text, question_id: outbox.questionId } : { text: outbox.text, ...(outbox.baseVersionId ? { base_version_id: outbox.baseVersionId } : {}) };
         run = outbox.pendingRetry && api.retryPending
           ? await api.retryPending(sessionId, outbox.key, signal)
           : await api.sendMessage(sessionId, body, outbox.key, signal);
@@ -621,13 +628,14 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     }
   }, [api, registerAgentRun, sessionId]);
 
-  const sendMessage = useCallback((text: string, questionId: string | null, fileContext: FileContextRef | null = null, draftRevision?: number) => {
+  const sendMessage = useCallback((text: string, questionId: string | null, fileContext: FileContextRef | null = null, draftRevision?: number, baseVersionId?: string) => {
     const current = send.outbox;
-    if (current && (current.text !== text || current.questionId !== questionId || JSON.stringify(current.fileContext ?? null) !== JSON.stringify(fileContext))) return Promise.resolve(false);
+    if (current && (current.text !== text || current.questionId !== questionId || JSON.stringify(current.fileContext ?? null) !== JSON.stringify(fileContext)
+      || current.baseVersionId !== baseVersionId)) return Promise.resolve(false);
     // Same text and target as the unsent message: reuse its key so a lost response cannot duplicate the run.
     const outbox = current && current.text === text && current.questionId === questionId
       ? current
-      : { text, questionId, fileContext, draftRevision, key: newKey() };
+      : { text, questionId, fileContext, draftRevision, baseVersionId, key: newKey() };
     return dispatchSend(outbox);
   }, [dispatchSend, send.outbox]);
 
@@ -664,9 +672,22 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   }, [api, sessionId, reloadDetail]);
   const analyzeDocument = useCallback((document: DocumentSource) => dispatchSend({text: document.text ?? document.filename,
     questionId: null, sourceId: document.id, key: newKey()}), [dispatchSend]);
-  const useImageAnalysis = useCallback((sourceId: string, analysisId: string, label: string) => {
+  const useImageAnalysis = useCallback((
+    sourceId: string,
+    analysisId: string,
+    label: string,
+    options?: { text?: string; questionId?: string | null; baseVersionId?: string | null; draftRevision?: number },
+  ) => {
     if (!api.useImageAnalysisInDialogue || send.outbox) return Promise.resolve(false);
-    return dispatchSend({ text: label, questionId: null, imageAnalysis: { sourceId, analysisId }, key: newKey() });
+    const text = options?.text?.trim() ?? "";
+    return dispatchSend({
+      text: text || label,
+      questionId: text ? (options?.questionId ?? null) : null,
+      baseVersionId: options?.baseVersionId ?? undefined,
+      draftRevision: text ? options?.draftRevision : undefined,
+      imageAnalysis: { sourceId, analysisId, withText: Boolean(text) },
+      key: newKey(),
+    });
   }, [api, dispatchSend, send.outbox]);
   const retryExplanation = useCallback(async (runId: string) => {
     if (!api.retryExplanation || explainingRef.current.has(runId)) return;
@@ -763,25 +784,15 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   }, [runs.agent, track]);
 
   const approve = useCallback(async (version: ModelVersion) => {
-    setApproveError(null);
-    try {
-      const updated = await api.approveVersion(version.model_id, version.number, root.current.signal);
-      setModels((m) => (m.data ? {
-        ...m,
-        data: m.data.map((g) => ({ ...g, versions: g.versions.map((v) => (v.id === updated.id ? updated : v)) })),
-      } : m));
-    } catch (error) {
-      if (!isAbort(error)) setApproveError(error);
-    }
+    const updated = await api.approveVersion(version.model_id, version.number, root.current.signal);
+    setModels((m) => (m.data ? {
+      ...m,
+      data: m.data.map((g) => ({ ...g, versions: g.versions.map((v) => (v.id === updated.id ? updated : v)) })),
+    } : m));
   }, [api]);
 
   const uploadDocument = useCallback(async function attempt(file: File, key = newKey()) {
     if (!capabilities.documents || !api.uploadDocument || uploadingRef.current) return null;
-    const validationError = validateDocumentFile(file);
-    if (validationError) {
-      setUpload((u) => ({ ...u, uploading: null, error: validationError, retry: null }));
-      return null;
-    }
     uploadingRef.current = true;
     setUpload((u) => ({ ...u, uploading: file.name, error: null, retry: null }));
     try {
@@ -807,7 +818,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   return {
     detail, dialogue, discardPending, analyzeDocument, useImageAnalysis, retryExplanation, history, models, versions, agentRuns, agentTraceHistory, loadOlderAgentRuns, reloadAgentRuns, activeAgentRun, lastAgentRun, checks, checkLists, discoverChecks,
     send, sendMessage, retryOutbox, discardOutbox, retryPending, cancelAgent, registerAgentRun,
-    checkStart, startCheck, cancelCheck, fetchCheck, ensureCheck, reconnect, approve, approveError,
+    checkStart, startCheck, cancelCheck, fetchCheck, ensureCheck, reconnect, approve,
     reloadDetail, reloadModels, loadArtifacts, upload, uploadDocument,
   };
 }

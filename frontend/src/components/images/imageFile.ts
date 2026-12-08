@@ -2,6 +2,10 @@ const TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpe
 export const IMAGE_ACCEPT = Object.keys(TYPES).map(extension => `.${extension}`).join(",");
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
+export function isImageFile(file: File): boolean {
+  return (file.name.match(/\.([^.]+)$/)?.[1]?.toLowerCase() ?? "") in TYPES;
+}
+
 export function imageFileError(file: File): string | null {
   const extension = file.name.match(/\.([^.]+)$/)?.[1]?.toLowerCase();
   const type = extension ? TYPES[extension] : undefined;

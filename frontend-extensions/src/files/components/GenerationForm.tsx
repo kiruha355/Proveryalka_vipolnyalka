@@ -14,44 +14,41 @@ import { codegenErrorMessage, newActionKey, verificationDetails, type CodegenPro
 const fields = {
   language: "Язык",
   platform: "Платформа",
-  api_prefix: "Префикс API",
-  storage: "Хранилище",
+  api_prefix: "Префикс адресов API",
 } as const;
 const scalarFields = Object.keys(fields) as (keyof typeof fields)[];
 const modes: Record<ApplicationMode, string> = {
-  template: "Базовый каркас",
-  agent: "Прикладной проект с агентом",
+  template: "Только правила модели",
+  agent: "Правила модели и прикладной план агента",
 };
+const unproven: Record<Exclude<VerificationState, "holds">, string> = {
+  violated: "Проверка нашла нарушение правила. Код повторит модель вместе с этой ошибкой.",
+  inconclusive: "Проверка не дала вывода по всем правилам.",
+  not_checked: "Правила этой версии ещё не проверялись.",
+};
+const propertyStatuses: Record<string, string> = {
+  PROPERTY_HOLDS: "выполняется",
+  PROPERTY_VIOLATED: "нарушено",
+  MODEL_INVALID: "ошибка модели",
+  TIMEOUT: "не хватило времени",
+  STATE_LIMIT_REACHED: "слишком много состояний",
+  ENGINE_ERROR: "сбой проверки",
+};
+const conditionNames: Record<string, string> = {
+  python: "Python", fastapi: "FastAPI",
+  memory: "В памяти, до перезапуска", sqlite: "В файле SQLite", "": "Без префикса",
+};
+const conditionLabel = (value: string) => conditionNames[value] ?? value;
 
-function conditionLabel(field: string, value: string | string[] | undefined) {
-  if (Array.isArray(value)) return value.join(", ") || "Без интеграций";
-  if (field === "api_prefix" && value === "") return "Без префикса";
-  return value ?? "";
-}
-
-export function generationLabel(generation: Generation): string {
-  const conditions = generation.technical_conditions;
-  return [
-    `Версия ${generation.version_number}`,
-    modes[generation.application_mode ?? "template"],
-    generation.target,
-    ...scalarFields.map((field) => conditionLabel(field, conditions[field])).filter(Boolean),
-    conditionLabel("integrations", conditions.integrations),
-    // Старые записи могут хранить только описание состояния процесса.
-    conditions.storage === undefined ? conditions.state : undefined,
-    new Date(generation.created_at).toLocaleString("ru-RU"),
-    generation.generation_id.slice(-8),
-  ].filter(Boolean).join(" · ");
-}
-
+/** Создание кода на Python. Версия, которую ещё не согласовали, согласуется этой же кнопкой. */
 export function GenerationForm({
   provider,
   version,
   status,
   verificationState,
-  verificationAttempt,
-  hidden,
-  disabled,
+  propertyName,
+  onApprove,
+  onCancel,
   busy,
   onBusy,
   onCreated,
@@ -59,11 +56,11 @@ export function GenerationForm({
 }: {
   provider: CodegenProvider;
   version: VersionRef;
-  status: CodegenStatus | null;
+  status: CodegenStatus;
   verificationState: VerificationState | null;
-  verificationAttempt: number;
-  hidden: boolean;
-  disabled: boolean;
+  propertyName: (id: string) => string;
+  onApprove: (() => Promise<void>) | undefined;
+  onCancel: (() => void) | undefined;
   busy: boolean;
   onBusy: (busy: boolean) => void;
   onCreated: (generation: Generation) => void;
@@ -72,11 +69,7 @@ export function GenerationForm({
   const [draft, setDraft] = useState<Partial<TechnicalConditions>>({});
   const [mode, setMode] = useState<ApplicationMode>("template");
   const [error, setError] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<{
-    attempt: number;
-    properties: NonNullable<ReturnType<typeof verificationDetails>>;
-  } | null>(null);
-  const gate = confirmation?.attempt === verificationAttempt ? confirmation.properties : null;
+  const [gate, setGate] = useState<ReturnType<typeof verificationDetails>>(null);
   const retry = useRef<{ body: string; key: string } | null>(null);
   const lifetime = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -85,7 +78,7 @@ export function GenerationForm({
     return () => controller.abort();
   }, []);
 
-  const supported = status?.supported_conditions;
+  const supported = status.supported_conditions;
   const conditions: TechnicalConditions = {
     language: draft.language ?? supported?.language?.[0] ?? "",
     platform: draft.platform ?? supported?.platform?.[0] ?? "",
@@ -93,48 +86,37 @@ export function GenerationForm({
     storage: draft.storage ?? supported?.storage?.[0] ?? "",
     integrations: draft.integrations ?? [],
   };
-  const invalidField = supported && scalarFields.find((field) =>
-    !supported[field]?.includes(conditions[field]),
-  );
-  const unsupportedIntegrations = conditions.integrations.filter((name) =>
-    !supported?.integrations?.includes(name),
-  );
-  const refusal = invalidField
-    ? `${fields[invalidField]}: ${supported[invalidField]?.length
-      ? `доступно ${supported[invalidField].map((value) => conditionLabel(invalidField, value)).join(", ")}`
-      : "сервер не объявил доступных значений"}`
-    : unsupportedIntegrations.length > 0
-      ? `Недоступные интеграции: ${unsupportedIntegrations.join(", ")}`
-      : null;
-
-  const edit = () => {
+  const edit = (patch: Partial<TechnicalConditions>) => {
+    setDraft((current) => ({ ...current, ...patch }));
     setError(null);
-    setConfirmation(null);
+    setGate(null);
   };
   const submit = async (allowUnverified: boolean) => {
     const signal = lifetime.current?.signal;
     onBusy(true);
     setError(null);
-    const options: GenerationOptions = supported && status
+    const options: GenerationOptions = supported
       ? { allowUnverified, target: status.target, technicalConditions: conditions, applicationMode: mode }
       : { allowUnverified };
     const body = JSON.stringify(options);
     if (retry.current?.body !== body) retry.current = { body, key: newActionKey("generate") };
     try {
+      if (!version.approved) await onApprove?.();
+      if (signal?.aborted) return;
       const generation = await provider.createGeneration(version, options, retry.current.key, signal);
       if (signal?.aborted) return;
       retry.current = null;
-      setConfirmation(null);
+      setGate(null);
       onCreated(generation);
     } catch (cause) {
       if (signal?.aborted) return;
       if (cause instanceof ApiError) retry.current = null;
       const details = verificationDetails(cause);
       if (details) {
-        const statuses = details.map(({ status }) => status);
+        const statuses = details.map((item) => item.status);
         onVerificationState(!statuses.some(Boolean) ? "not_checked"
           : statuses.includes("PROPERTY_VIOLATED") ? "violated" : "inconclusive");
-        setConfirmation({ attempt: verificationAttempt, properties: details });
+        setGate(details);
       } else {
         setError(codegenErrorMessage(cause));
       }
@@ -142,99 +124,108 @@ export function GenerationForm({
       if (!signal?.aborted) onBusy(false);
     }
   };
-  const cannotSubmit = disabled || busy || !status || !version.approved || !!refusal;
-  const integrations = [...new Set([...(supported?.integrations ?? []), ...conditions.integrations])];
+  const cannotSubmit = busy || (!version.approved && !onApprove);
+  // Настройка с единственным значением выбора не даёт, поэтому её нет на экране.
+  const choices = scalarFields.filter((field) => (supported?.[field]?.length ?? 0) > 1);
+  const integrations = supported?.integrations ?? [];
+  const storage = supported?.storage ?? [];
 
   return (
     <form
       className="pv-generation-form"
-      aria-label="Технические условия"
-      hidden={hidden}
+      aria-label="Код на Python"
       onSubmit={(event) => {
         event.preventDefault();
         if (!cannotSubmit && !gate) void submit(false);
       }}
     >
-      <p className="pv-generation-source">
-        {version.approved ? "Утверждённая версия" : "Неутверждённая версия"} {version.number}
-        {" · "}TLC: {verificationState ?? "состояние недоступно"}
+      <p>
+        Сервис на Python выполняет те же действия и условия, что записаны в TLA+: если условие
+        не выполнено, действие отклоняется.
       </p>
+      {verificationState && verificationState !== "holds" && !gate && <p>{unproven[verificationState]}</p>}
       {!version.approved && (
-        <p className="pv-note">Утвердите версию модели, чтобы создать проект. Подтверждение не является результатом TLC.</p>
+        <p>
+          {onApprove
+            ? `Код создаётся по согласованной модели. Вместе с кодом согласуется версия ${version.number}, отменить согласование нельзя.`
+            : "Код создаётся по согласованной модели, эта версия ещё не согласована."}
+        </p>
       )}
-      {supported && status ? (
-        <fieldset className="pv-generation-fields" disabled={disabled || busy}>
-          <legend>Технические условия</legend>
-          <span>Цель <code>{status.target}</code></span>
-          {scalarFields.map((field) => {
-            const values = supported[field] ?? [];
-            const selected = conditions[field];
-            const unavailable = !values.includes(selected);
-            return (
+      <fieldset className="pv-generation-fields" disabled={busy}>
+        <legend className="pv-visually-hidden">Настройки кода</legend>
+        {storage.length > 1 && (
+          <label>
+            Где хранить данные
+            <select value={conditions.storage} onChange={(event) => edit({ storage: event.target.value })}>
+              {storage.map((value) => <option key={value} value={value}>{conditionLabel(value)}</option>)}
+            </select>
+          </label>
+        )}
+        {supported && (
+          <details>
+            <summary>Другие настройки</summary>
+            {choices.map((field) => (
               <label key={field}>
                 {fields[field]}
-                <select value={selected} aria-invalid={unavailable} onChange={(event) => {
-                  setDraft({ ...draft, [field]: event.target.value });
-                  edit();
-                }}>
-                  {unavailable && <option value={selected} disabled>{selected || "Недоступно"}</option>}
-                  {values.map((value) => <option key={value} value={value}>{conditionLabel(field, value)}</option>)}
+                <select value={conditions[field]} onChange={(event) => edit({ [field]: event.target.value })}>
+                  {supported[field]!.map((value) => <option key={value} value={value}>{conditionLabel(value)}</option>)}
                 </select>
               </label>
-            );
-          })}
-          <fieldset>
-            <legend>Интеграции</legend>
-            {integrations.length === 0 ? (
-              <span className="pv-muted">Внешние интеграции пока не поддерживаются.</span>
-            ) : integrations.map((name) => (
+            ))}
+            {integrations.map((name) => (
               <label key={name}>
-                <input
-                  type="checkbox"
-                  checked={conditions.integrations.includes(name)}
-                  onChange={(event) => {
-                    setDraft({ ...draft, integrations: event.target.checked
-                      ? [...conditions.integrations, name]
-                      : conditions.integrations.filter((item) => item !== name) });
-                    edit();
-                  }}
-                /> {name}
+                <input type="checkbox" checked={conditions.integrations.includes(name)}
+                  onChange={(event) => edit({ integrations: event.target.checked
+                    ? [...conditions.integrations, name]
+                    : conditions.integrations.filter((item) => item !== name) })} />
+                {name}
               </label>
             ))}
-          </fieldset>
-          <fieldset>
-            <legend>Режим генерации</legend>
-            {(Object.keys(modes) as ApplicationMode[]).map((value) => (
-              <label key={value}>
-                <input type="radio" name="application-mode" checked={mode === value} onChange={() => {
-                  setMode(value);
-                  edit();
-                }}/> {modes[value]}
-              </label>
-            ))}
-          </fieldset>
-        </fieldset>
-      ) : status && <p className="pv-note">Сервер поддерживает базовый каркас с условиями по умолчанию.</p>}
-      {refusal && <p role="alert">{refusal}</p>}
+            <fieldset>
+              <legend>Что войдёт в код</legend>
+              {(Object.keys(modes) as ApplicationMode[]).map((value) => (
+                <label key={value}>
+                  <input type="radio" name="application-mode" checked={mode === value} onChange={() => {
+                    setMode(value);
+                    edit({});
+                  }} />
+                  {modes[value]}
+                </label>
+              ))}
+            </fieldset>
+          </details>
+        )}
+      </fieldset>
       {error && <p role="alert" className="pv-codegen-error">{error}</p>}
-      {gate ? (
-        <section className="pv-generation-gate" aria-label="Подтверждение генерации">
-          <p>TLC не подтвердил все правила версии. Проект воспроизведёт модель с текущими результатами проверки.</p>
+      {gate && (
+        <section className="pv-generation-gate" aria-label="Подтверждение">
+          <p>Проверка не подтвердила все правила этой версии. Код повторит модель такой, какая она сейчас.</p>
           {gate.length > 0 && (
             <ul>{gate.map((property) => (
-              <li key={property.property_id}>{property.property_id}: {property.status ?? "не проверено"}</li>
+              <li key={property.property_id}>
+                {propertyName(property.property_id)}: {property.status ? propertyStatuses[property.status] ?? property.status : "не проверено"}
+              </li>
             ))}</ul>
           )}
-          <button type="button" className="pv-button" disabled={cannotSubmit} onClick={() => submit(true)}>
-            {busy ? "Генерация…" : "Создать с текущими результатами TLC"}
-          </button>{" "}
-          <button type="button" className="pv-button" disabled={busy} onClick={() => setConfirmation(null)}>Отмена</button>
         </section>
-      ) : (
-        <button type="submit" className="pv-button" disabled={cannotSubmit}>
-          {busy ? "Генерация…" : "Создать проект"}
-        </button>
       )}
+      <div className="pv-files__bar">
+        {gate ? (
+          <button type="button" className="pv-button pv-button--primary" disabled={cannotSubmit} onClick={() => void submit(true)}>
+            {busy ? "Создание…" : "Всё равно создать код"}
+          </button>
+        ) : (
+          <button type="submit" className="pv-button pv-button--primary" disabled={cannotSubmit}>
+            {busy ? "Создание…" : version.approved ? "Создать код" : "Согласовать модель и создать код"}
+          </button>
+        )}
+        {(gate || onCancel) && (
+          <button type="button" className="pv-button" disabled={busy}
+            onClick={() => (gate ? setGate(null) : onCancel?.())}>
+            Отмена
+          </button>
+        )}
+      </div>
     </form>
   );
 }

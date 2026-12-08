@@ -14,7 +14,7 @@ const SYMBOL: Record<BinaryOp, string> = {
 
 export function formatValue(value: Value | null | undefined): string {
   if (value === null || value === undefined) return "—";
-  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "boolean") return value ? "да" : "нет";
   return String(value);
 }
 
@@ -45,16 +45,12 @@ export function formatExpression(expression: Expression | null | undefined, pare
 export function formatDomain(domain: Domain): string {
   switch (domain.kind) {
     case "boolean":
-      return "true / false";
+      return "да, нет";
     case "integer":
       return `${domain.minimum}…${domain.maximum}`;
     case "enum":
       return domain.values.join(", ");
   }
-}
-
-export function domainKindLabel(domain: Domain): string {
-  return domain.kind === "boolean" ? "логическая" : domain.kind === "integer" ? "целое" : "перечисление";
 }
 
 export function variablesOf(expression: Expression | null | undefined, into = new Set<string>()): Set<string> {

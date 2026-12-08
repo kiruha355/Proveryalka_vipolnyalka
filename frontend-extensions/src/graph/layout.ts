@@ -1,4 +1,4 @@
-import type { StateProjection } from "./projection";
+import type { ProjectionNode, StateProjection } from "./projection";
 
 /**
  * Детерминированная послойная раскладка: слой — расстояние от начального узла
@@ -27,12 +27,17 @@ const LAYER_GAP = 176;
 const ROW_GAP = 72;
 const MIN_WIDTH = 132;
 const MAX_WIDTH = 280;
+const ROW_HEIGHT = 22;
 
-export function nodeWidth(label: string): number {
-  // Оценка ширины без DOM: средний символ ≈ 7.4px при 14px, плюс точка-индикатор и поля.
-  return Math.round(
-    Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, label.length * 7.4 + 64)),
-  );
+/** Оценка размера без DOM: средний символ ≈ 7.4px при 14px, плюс поля. */
+export function nodeSize(node: Pick<ProjectionNode, "label" | "rows">): { width: number; height: number } {
+  const longest = node.rows.length
+    ? Math.max(...node.rows.map((row) => row.name.length + row.value.length + 3))
+    : node.label.length;
+  return {
+    width: Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, longest * 7.4 + 32))),
+    height: Math.max(NODE_HEIGHT, node.rows.length * ROW_HEIGHT + 18),
+  };
 }
 
 export function layoutProjection(projection: StateProjection): GraphLayout {
@@ -133,28 +138,26 @@ export function layoutProjection(projection: StateProjection): GraphLayout {
     layer.forEach((id, row) => position.set(id, row));
   });
 
-  const labels = new Map(projection.nodes.map((node) => [node.id, node.label]));
+  const sizes = new Map(projection.nodes.map((node) => [node.id, nodeSize(node)]));
+  const heightOf = (layer: string[]) =>
+    layer.reduce((sum, id) => sum + sizes.get(id)!.height + ROW_GAP, -ROW_GAP);
   const boxes: Record<string, NodeBox> = {};
-  const tallest = Math.max(1, ...layers.map((layer) => layer.length));
-  const totalHeight = tallest * NODE_HEIGHT + (tallest - 1) * ROW_GAP;
+  const totalHeight = Math.max(NODE_HEIGHT, ...layers.map(heightOf));
   let x = 0;
   layers.forEach((layer, index) => {
-    const widths = layer.map((id) => nodeWidth(labels.get(id) ?? ""));
-    const columnWidth = Math.max(MIN_WIDTH, ...widths);
-    const layerHeight =
-      layer.length * NODE_HEIGHT + (layer.length - 1) * ROW_GAP;
-    let y = (totalHeight - layerHeight) / 2;
-    layer.forEach((id, row) => {
-      const width = widths[row]!;
+    const columnWidth = Math.max(MIN_WIDTH, ...layer.map((id) => sizes.get(id)!.width));
+    let y = (totalHeight - heightOf(layer)) / 2;
+    layer.forEach((id) => {
+      const { width, height } = sizes.get(id)!;
       boxes[id] = {
         x: x + (columnWidth - width) / 2,
         y,
         width,
-        height: NODE_HEIGHT,
+        height,
         layer: index,
         connected: index < connectedLayers,
       };
-      y += NODE_HEIGHT + ROW_GAP;
+      y += height + ROW_GAP;
     });
     x += columnWidth + LAYER_GAP;
   });

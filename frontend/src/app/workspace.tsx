@@ -68,6 +68,8 @@ export interface WorkspaceContextValue {
   focusTrace(target: Omit<TraceTarget, "step"> & { step?: number } | null, options?: { preservePane?: boolean }): void;
   setTraceStep(step: number): void;
   createVersion?(modelId: string, body: {spec: ModelVersion["spec"]; parent_id?: string | null}, key: string): Promise<ModelVersion>;
+  /** Согласует выбранную версию для создания кода; отказ сервера приходит исключением. */
+  approveVersion?(): Promise<void>;
   selectVersion(versionId: string): void;
   discussFile?(ref: FileContextRef): void;
   openGeneratedFile?(ref: FileContextRef): void;

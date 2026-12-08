@@ -1,9 +1,9 @@
 import type { Edge, Node, NodeHandle } from "@xyflow/react";
 import { Position } from "@xyflow/react";
 import type { Transition } from "../contracts/model";
-import { formatExpression } from "../dsl/expression-text";
+import { readableCondition, readableEffects } from "../dsl/readable";
 import type { GraphLayout } from "./layout";
-import type { EdgeKind, ProjectionEdge, StateProjection } from "./projection";
+import type { EdgeKind, ProjectionEdge, ProjectionNode, StateProjection } from "./projection";
 import type { TraceAnalysis } from "./trace";
 
 /** Выбор на графе: этап (узел проекции) или переход; edgeId — конкретная стрелка перехода. */
@@ -15,6 +15,7 @@ export type TraceView = { analysis: TraceAnalysis; currentIndex: number };
 
 export type StageNodeData = {
   label: string;
+  rows: ProjectionNode["rows"];
   initial: boolean;
   outOfDomain: boolean;
   selected: boolean;
@@ -23,7 +24,6 @@ export type StageNodeData = {
   current: boolean;
   violation: boolean;
   dimmed: boolean;
-  hasSelfLoop: boolean;
   [key: string]: unknown;
 };
 
@@ -55,6 +55,8 @@ export type TransitionEdgeData = {
   /** Петли одного этапа чередуют верхнюю и нижнюю стороны; остальные маршруты — null. */
   loopSide: "top" | "bottom" | null;
   labelMaxWidth: number;
+  /** Место подписи на прямой стрелке, выбранное без наложения на соседние подписи. */
+  labelAt: { x: number; y: number } | null;
   dimmed: boolean;
   inTrace: boolean;
   current: boolean;
@@ -159,11 +161,11 @@ function describeChip(
   computed: string | null,
 ): string {
   const parts = [
-    `Переход «${name}» (${edge.transitionId}): ${labels.get(edge.source)} → ${labels.get(edge.target)}`,
+    `Действие «${name}»: ${labels.get(edge.source)} → ${labels.get(edge.target)}`,
   ];
-  if (condition) parts.push(`при условии ${condition}`);
-  if (computed) parts.push(`значение вычисляется: ${computed}`);
-  if (edge.kind === "invalid") parts.push("присваивание вне области");
+  if (condition) parts.push(`при условии: ${condition}`);
+  if (computed) parts.push(`результат: ${computed}`);
+  if (edge.kind === "invalid") parts.push("значение недопустимо");
   return parts.join(", ");
 }
 
@@ -171,8 +173,33 @@ export type BuildOptions = {
   positions?: Record<string, { x: number; y: number }>;
   selection?: GraphSelection | null;
   trace?: TraceView | null;
-  showConditional?: boolean;
+  /** Скрыть действия, после которых состояние прежнее; шаги трассы остаются. */
+  hideLoops?: boolean;
 };
+
+const CHAR_WIDTH = 6.6;
+type Box = { x: number; y: number; width: number; height: number };
+
+const overlaps = (a: Box, b: Box) =>
+  Math.abs(a.x - b.x) < (a.width + b.width) / 2 + 4 &&
+  Math.abs(a.y - b.y) < (a.height + b.height) / 2 + 4;
+
+/** Размер группы подписей без DOM: перенос по словам в пределах maxWidth. */
+function labelSize(names: string[], maxWidth: number): { width: number; height: number } {
+  const widths = names.map((name) => name.length * CHAR_WIDTH + 18);
+  return {
+    width: Math.min(maxWidth, Math.max(...widths)),
+    height: widths.reduce((sum, width) => sum + Math.ceil(width / maxWidth) * 18 + 10, -4),
+  };
+}
+
+/** Точка кривой, которую рисует getBezierPath между правым и левым краями узлов. */
+function forwardPoint(from: { x: number; y: number }, to: { x: number; y: number }, t: number) {
+  const middle = (from.x + to.x) / 2;
+  const mix = (a: number, b: number, c: number, d: number) =>
+    (1 - t) ** 3 * a + 3 * (1 - t) ** 2 * t * b + 3 * (1 - t) * t ** 2 * c + t ** 3 * d;
+  return { x: mix(from.x, middle, middle, to.x), y: mix(from.y, from.y, to.y, to.y) };
+}
 
 export function buildFlowElements(
   projection: StateProjection,
@@ -184,7 +211,7 @@ export function buildFlowElements(
     positions = {},
     selection = null,
     trace = null,
-    showConditional = true,
+    hideLoops = false,
   } = options;
   const names = new Map(
     transitions.map((transition) => [transition.id, transition.name]),
@@ -228,9 +255,6 @@ export function buildFlowElements(
     return { ...box, x: moved?.x ?? box.x, y: moved?.y ?? box.y };
   };
 
-  const loops = new Set(
-    projection.edges.filter((edge) => edge.selfLoop).map((edge) => edge.source),
-  );
   const nodes: StageFlowNode[] = projection.nodes.map((node) => {
     const box = boxOf(node.id);
     const visited = nodeSteps.get(node.id) ?? [];
@@ -245,6 +269,7 @@ export function buildFlowElements(
       ariaLabel: `Этап ${node.label}${node.initial ? ", начальный" : ""}${visited.length ? `, шаги трассы ${visited.join(", ")}` : ""}`,
       data: {
         label: node.label,
+        rows: node.rows,
         initial: node.initial,
         outOfDomain: node.outOfDomain,
         selected: selection?.kind === "node" && selection.nodeId === node.id,
@@ -252,7 +277,6 @@ export function buildFlowElements(
         current: currentStep?.nodeId === node.id,
         violation: violationActive && focusStep?.nodeId === node.id,
         dimmed: trace !== null && visited.length === 0,
-        hasSelfLoop: loops.has(node.id),
       },
     };
   });
@@ -279,12 +303,7 @@ export function buildFlowElements(
     });
   }
   for (const edge of projection.edges) {
-    if (
-      !showConditional &&
-      edge.kind !== "unconditional" &&
-      !edgeSteps.has(edge.id)
-    )
-      continue;
+    if (hideLoops && edge.selfLoop && !edgeSteps.has(edge.id)) continue;
     // У каждой петли своя кривая и метка, но edgeId внутри chip остаётся
     // исходным идентификатором проекции для выбора и привязки трассы.
     const key = edge.selfLoop ? `loop:${edge.id}` : `${edge.source}=>${edge.target}`;
@@ -304,6 +323,8 @@ export function buildFlowElements(
         box.layer >= Math.min(a, b) &&
         box.layer <= Math.max(a, b),
     );
+  const model = { variables: [...projection.variables, ...projection.hiddenVariables] };
+  const placed: Box[] = [];
   const edges: TransitionFlowEdge[] = [];
   for (const [key, group] of groups) {
     const first = group[0]!;
@@ -341,17 +362,12 @@ export function buildFlowElements(
     const chips: EdgeChip[] = group.map((edge) => {
       const name = names.get(edge.transitionId) ?? edge.transitionId;
       const condition = edge.guardResidual
-        ? formatExpression(edge.guardResidual)
+        ? readableCondition(model, edge.guardResidual)
         : null;
-      const computedEntries = Object.entries(edge.effectResiduals);
-      const computed = computedEntries.length
-        ? computedEntries
-            .map(
-              ([variable, value]) =>
-                `${variable} := ${formatExpression(value)}`,
-            )
-            .join("; ")
-        : null;
+      const computed = readableEffects(
+        model,
+        Object.entries(edge.effectResiduals).map(([variable, value]) => ({ variable, value })),
+      ).join("; ") || null;
       const traceSteps = edgeSteps.get(edge.id) ?? [];
       return {
         edgeId: edge.id,
@@ -371,6 +387,21 @@ export function buildFlowElements(
       };
     });
     const inTrace = chips.some((chip) => chip.traceSteps.length > 0);
+    const labelMaxWidth = route === "forward" ? Math.min(176, Math.max(96, target.x - source.x - source.width - 24)) : 176;
+    const size = labelSize(chips.map((chip) => chip.name), labelMaxWidth);
+    let labelAt: { x: number; y: number } | null = null;
+    if (route === "forward") {
+      const from = { x: source.x + source.width, y: source.y + source.height / 2 };
+      const to = { x: target.x, y: target.y + target.height / 2 };
+      const free = [0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78]
+        .map((t) => forwardPoint(from, to, t))
+        .find((point) => !placed.some((box) => overlaps(box, { ...point, ...size })));
+      labelAt = free ?? forwardPoint(from, to, 0.5);
+      // Все места на кривой заняты: подпись сдвигается вниз до свободного.
+      while (!free && placed.some((box) => overlaps(box, { ...labelAt!, ...size })))
+        labelAt = { x: labelAt.x, y: labelAt.y + 8 };
+      placed.push({ ...labelAt, ...size });
+    }
     edges.push({
       id: key,
       type: "transitions",
@@ -386,7 +417,8 @@ export function buildFlowElements(
         route,
         arcY,
         loopSide: loop?.side ?? null,
-        labelMaxWidth: route === "forward" ? Math.min(176, Math.max(96, target.x - source.x - source.width - 24)) : 176,
+        labelMaxWidth,
+        labelAt,
         dimmed: trace !== null && !inTrace,
         inTrace,
         current: chips.some((chip) => chip.current),

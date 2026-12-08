@@ -1,4 +1,6 @@
 import hashlib
+import logging
+import shutil
 from pathlib import Path
 
 from fastapi.responses import Response
@@ -6,10 +8,21 @@ from ..checker.artifacts import ArtifactError, RunBundle
 from ..services import ServiceError
 
 
+logger = logging.getLogger(__name__)
+
+
 class ArtifactAPI:
     def __init__(self, store, root):
         self.store = store
         self.root = Path(root) / "checks"
+
+    def remove_artifacts(self, run_id):
+        try:
+            path = RunBundle(self.root, run_id).path
+            if path.resolve() == path and not path.is_symlink() and path.is_dir():
+                shutil.rmtree(path)
+        except (OSError, ValueError):
+            logger.warning("Could not remove diagnostic bundle %s", run_id, exc_info=True)
 
     def _bundle(self, run_id):
         with self.store.transaction() as connection:

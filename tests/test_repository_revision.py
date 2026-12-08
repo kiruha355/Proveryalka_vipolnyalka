@@ -29,9 +29,13 @@ def test_reviewed_repository_feature_continues_the_selected_version(tmp_path, mo
                 source_id=source["id"], quote=requirement["source_refs"][0]["quote"],
             )])
         source = payload["repository_sources"][0]
+        if "validation_feedback" not in payload:
+            return ReviewDraft(summary="Выдуманная цитата", findings=[Finding(
+                kind="impact", text="Change", element_id=None, source_id=source["id"], quote="def something_else_entirely(value):")])
+        assert "something_else_entirely" in payload["validation_feedback"]
         return ReviewDraft(summary="Preserve current booking rules", findings=[Finding(
             kind="impact", text="Add rescheduling next to the existing reservation function", element_id=None,
-            source_id=source["id"], quote="def reserve_slot(slot):",
+            source_id=source["id"], quote="def  reserve_slot(slot):",
         )])
 
     def revised(sources, previous):
@@ -75,6 +79,7 @@ def test_reviewed_repository_feature_continues_the_selected_version(tmp_path, mo
         assert semantic["findings"][0]["element_id"] == first["spec"]["requirements"][0]["id"]
         impact = post(endpoint, {"snapshot_id": snapshot["id"], "feature": "Allow rescheduling a reservation."}, "impact")
         assert impact["findings"][0]["location"]["path"] == "app/booking.py"
+        assert impact["findings"][0]["source_ref"]["quote"] == "def reserve_slot(slot):" and impact["model_calls"] == 2
         assert [v["id"] for v in store.list_versions(model["id"])] == [first["id"], edited["id"], latest["id"]]
         run = post(endpoint + f"/{impact['id']}/apply", None, "approve-impact")
         result = wait_run(client, run["run_id"])
@@ -88,3 +93,9 @@ def test_reviewed_repository_feature_continues_the_selected_version(tmp_path, mo
         assert script.payloads[0]["attached_source_id"] == impact["source_id"]
         assert client.get(base + "/dialogue").json()["model"]["version_id"] == child["id"]
         assert client.get(endpoint).json()[0]["id"] == impact["id"]
+        assert client.delete(base).status_code == 204
+        assert client.get(base).status_code == 404
+        with store.transaction() as db:
+            tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            left = {name: db.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in tables}
+        assert {name: count for name, count in left.items() if count} == {}

@@ -155,14 +155,11 @@ export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckRead
             <input type="radio" name="adapter" value="http" checked={mode === "http"} onChange={() => handleModeChange("http")} />
             <span>
               <strong>Сервер Проверялки</strong>
-              <span className="muted">Интерактивный анализ требований, проверка моделей и сохранённые сессии.</span>
+              <span className="muted">Чаты с агентом, проверка правил и сохранённая история.</span>
             </span>
           </label>
           {mode === "http" && (
             <div className="choice__detail">
-              <label htmlFor={urlId}>Адрес API</label>
-              <input id={urlId} className="input" value={url} onChange={(e) => handleUrlChange(e.target.value)}
-                placeholder="Оставьте пустым для текущего адреса" spellCheck={false} />
               <div className="ready-line" aria-live="polite">
                 {status.kind === "loading" && (
                   <span className="quiet"><span className="spinner" aria-hidden="true" />Проверка подключения…</span>
@@ -178,10 +175,17 @@ export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckRead
                   </span>
                 )}
                 {status.kind === "idle" && status.edited && (
-                  <span className="muted">Адрес изменён — нажмите «Проверить»</span>
+                  <span className="muted">Адрес изменён, проверьте подключение</span>
                 )}
-                <button type="button" className="button button--small button--ghost" onClick={handleCheck}>Проверить</button>
+                <button type="button" className="button button--small button--ghost" onClick={handleCheck}>Проверить подключение</button>
               </div>
+              <details className="connection-details" open={baseUrl !== "" || undefined}>
+                <summary>Другой сервер</summary>
+                <p>Поле нужно, если Проверялка запущена на другом компьютере. Пустое поле означает сервер, с которого открыта эта страница.</p>
+                <label htmlFor={urlId}>Адрес сервера Проверялки</label>
+                <input id={urlId} className="input" value={url} onChange={(e) => handleUrlChange(e.target.value)}
+                  placeholder="http://127.0.0.1:8000" spellCheck={false} />
+              </details>
               <details className="connection-details">
                 <summary>Технические сведения</summary>
                 <dl className="connection-details__list">
@@ -191,7 +195,7 @@ export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckRead
                   </div>
                   <div>
                     <dt>Режим маршрутизации</dt>
-                    <dd>{diagnosticTarget ? "Прямой запрос по указанному адресу API" : "Тот же origin (через встроенный proxy сервера интерфейса)"}</dd>
+                    <dd>{diagnosticTarget ? "Прямой запрос по указанному адресу" : "Тот же origin (через встроенный proxy сервера интерфейса)"}</dd>
                   </div>
                   {status.kind === "ok" && (
                     <>
@@ -240,8 +244,7 @@ export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckRead
             <span>
               <strong>Демо на записанных данных</strong>
               <span className="muted">
-                Модели order_bug и order_fixed и сохранённые результаты проверки от {DEMO_RECORDING_META.recorded_at}.
-                Сервер и проверка моделей не вызываются.
+                Готовый пример с заявкой: версия с ошибкой, исправленная версия и результаты проверки от {new Date(DEMO_RECORDING_META.recorded_at ?? "2026-10-31").toLocaleDateString("ru-RU")}.
               </span>
             </span>
           </label>

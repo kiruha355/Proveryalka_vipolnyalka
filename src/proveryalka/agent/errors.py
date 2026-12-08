@@ -1,9 +1,13 @@
 import asyncio
 import json
+from dataclasses import replace
+from uuid import uuid4
 
-from agents import MaxTurnsExceeded, Runner
+from agents import Agent, AgentOutputSchema, MaxTurnsExceeded, ModelSettings, RunConfig, Runner
 from agents.exceptions import AgentsException
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, RateLimitError
+
+from .llm_config import reasoning
 
 
 MAX_CONTEXT_CHARS = 400_000
@@ -23,8 +27,36 @@ def check_context(value, used_chars=0):
     return content
 
 
+def fresh_request(text):
+    """Делает запрос неповторяющимся: провайдер кеширует одинаковые запросы, и повтор вернул бы прежний ответ."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    return json.dumps({**data, "request_id": uuid4().hex}, ensure_ascii=False) if isinstance(data, dict) else text
+
+
+class OutputSchema(AgentOutputSchema):
+    """Структурированный ответ, в котором LLM могла оставить табуляцию или перенос строки без экранирования."""
+
+    def validate_json(self, json_str):
+        try:
+            json_str = json.dumps(json.loads(json_str, strict=False), ensure_ascii=False)
+        except ValueError:
+            pass
+        return super().validate_json(json_str)
+
+
 async def run_agent(agent, input, **kwargs):
     check_context(input)
+    input = fresh_request(input)
+    if isinstance(agent, Agent):
+        if isinstance(agent.output_type, type) and agent.output_type is not str:
+            agent = agent.clone(output_type=OutputSchema(agent.output_type))
+        if (effort := reasoning()) is not None:
+            config = kwargs.get("run_config") or RunConfig()
+            settings = (config.model_settings or ModelSettings()).resolve(ModelSettings(reasoning=effort))
+            kwargs["run_config"] = replace(config, model_settings=settings)
     try:
         return await asyncio.wait_for(Runner.run(agent, input=input, **kwargs), timeout=MAX_RUN_SECONDS)
     except APITimeoutError as error:

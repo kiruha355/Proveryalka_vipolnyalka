@@ -7,7 +7,7 @@ export {
   inspectorSections,
   DiagramView,
   FilesView,
-  StageSection,
+  IdleSection,
   ImplementationSection,
 } from "./host/views";
 export {

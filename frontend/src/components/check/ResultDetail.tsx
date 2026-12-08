@@ -28,8 +28,32 @@ export function findNarrative(outcomes: VerificationOutcome[], result: Verificat
   return null;
 }
 
-const number = (value: number | null | undefined, unit = "") =>
-  value === null || value === undefined ? <span className="muted">нет данных</span> : <>{value.toLocaleString("ru-RU")}{unit}</>;
+const count = (value: number, one: string, few: string, many: string) => {
+  const form = new Intl.PluralRules("ru-RU").select(value);
+  return `${value.toLocaleString("ru-RU")} ${form === "one" ? one : form === "few" ? few : many}`;
+};
+
+/** The server message starts with the status code; the rest names the action and the value in words. */
+function invalidReason(message: string): string {
+  const text = message.replace(/^MODEL_INVALID:\s*/, "");
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
+}
+
+function howChecked(result: VerificationResult): string[] {
+  const { distinct_states: states, depth, elapsed_seconds: elapsed } = result.statistics;
+  const { timeout_seconds: timeout, max_states: max } = result.limits;
+  if (!result.executed) return ["Проверка не запускалась.", result.message];
+  const lines = ["Программа TLC начинает с начального состояния, выполняет все разрешённые действия и в каждом новом состоянии проверяет правило."];
+  if (states !== null && states !== undefined) {
+    lines.push(`${statusInfo(result.status).conclusive && result.trace.length === 0 ? "Просмотрены все состояния процесса" : "Просмотрено состояний"}: ${states.toLocaleString("ru-RU")}.${
+      depth ? ` Самое дальнее наступает через ${count(depth, "действие", "действия", "действий")}.` : ""}`);
+  }
+  if (!statusInfo(result.status).conclusive) {
+    lines.push(`Ответ TLC: ${result.message}`, `Проверка останавливается через ${count(timeout, "секунду", "секунды", "секунд")} или на ${max.toLocaleString("ru-RU")} состояниях.`);
+  }
+  if (elapsed !== null && elapsed !== undefined) lines.push(`Время проверки: ${elapsed.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} с.`);
+  return lines;
+}
 
 interface Props {
   version: ModelVersion;
@@ -44,8 +68,6 @@ interface Props {
 export function ResultDetail({ version, result, focus, requirements, narrative, onStep, onSelect }: Props) {
   const property = version.spec.properties.find((p) => p.id === result.property_id);
   const info = statusInfo(result.status);
-  const stats = result.statistics;
-  const limits = result.limits;
 
   return (
     <article className="result" aria-labelledby={`result-${result.property_id}`}>
@@ -56,25 +78,24 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
               {property?.name ?? result.property_id}
             </button>
           </h3>
-          <p className="result__kind">
-            {property ? PROPERTY_KIND[property.kind].label : "Свойство отсутствует в версии"} · <code>{result.property_id}</code>
-          </p>
+          {!property && <p className="result__kind">Такого правила в этой версии нет</p>}
         </div>
         <StatusBadge status={result.status} />
       </header>
 
       {property && (
         <p className="result__predicate">
-          <span className="muted">Условие</span> <Expr value={property.predicate} />
+          <span className="muted">{PROPERTY_KIND[property.kind].condition}</span> <Expr value={property.predicate} />
         </p>
       )}
 
       <div className={`verdict verdict--${info.tone}`}>
         <p>{statusMeaning(result.status, property?.kind)}</p>
+        {result.status === "MODEL_INVALID" && <p>{invalidReason(result.message)}</p>}
         {!info.conclusive && NEXT_STEP[result.status] && <p className="verdict__next">{NEXT_STEP[result.status]}</p>}
       </div>
 
-      {result.mode === "test" && <p className="warn-text">Результат тестового адаптера, не TLC.</p>}
+      {result.mode === "test" && <p className="warn-text">Результат получен тестовой заглушкой без запуска TLC.</p>}
 
       {focus && focus.steps.length > 0 && (
         <TraceView focus={focus} model={version.spec} requirements={requirements} onStep={onStep} onSelect={onSelect} />
@@ -106,7 +127,7 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
       <section className="result__section">
         <h4>Связанные требования</h4>
         {result.related_requirements.length === 0 ? (
-          <p className="muted">Движок не указал связанных требований.</p>
+          <p className="muted">Связанных требований нет.</p>
         ) : (
           <ul className="req-list">
             {result.related_requirements.map((id) => {
@@ -130,19 +151,8 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
       </section>
 
       <details className="result__section result__meta">
-        <summary>Движок и лимиты</summary>
-        <p className="engine-message">{result.message}</p>
-        <dl className="stats">
-          <div><dt>Состояний сгенерировано</dt><dd>{number(stats.states_generated)}</dd></div>
-          <div><dt>Различных состояний</dt><dd>{number(stats.distinct_states)}</dd></div>
-          <div><dt>Глубина</dt><dd>{number(stats.depth)}</dd></div>
-          <div><dt>Время</dt><dd>{number(stats.elapsed_seconds === null ? null : Math.round(stats.elapsed_seconds * 100) / 100, " с")}</dd></div>
-        </dl>
-        <p className="muted small">
-          {result.executed && result.engine ? `${result.engine.name} ${result.engine.version}` : "Движок не запускался"}
-          {" · "}лимиты: {limits.timeout_seconds} с, {limits.max_states.toLocaleString("ru-RU")} состояний
-          {limits.max_depth === null ? "" : `, глубина ${limits.max_depth}`}
-        </p>
+        <summary>Как проверялось</summary>
+        {howChecked(result).map((line) => <p key={line}>{line}</p>)}
       </details>
     </article>
   );

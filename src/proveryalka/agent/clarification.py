@@ -41,6 +41,7 @@ class DialogueDraft(Contract):
     questions: list[QuestionDraft] = Field(max_length=3)
     resolutions: list[Resolution]
     corrections: list[Correction]
+    removed: list[str] = Field(default_factory=list)
     reply: str | None = None
 
 
@@ -74,19 +75,24 @@ class DialogueState(Contract):
 
 def update_questions(questions, draft, answer, selected_id):
     questions = {question.id: question.model_copy(deep=True) for question in questions}
-    resolved = set()
+    addressed = next((item.quote for item in draft.resolutions if item.question_id == selected_id), None)
+    proposed = {prop.assumption for prop in draft.analysis.properties if prop.origin == "proposal"}
     for resolution in draft.resolutions:
         question = questions.get(resolution.question_id)
-        if question is None or question.id in resolved:
-            raise ValueError("Недопустимое разрешение вопроса")
-        if question.status != "open" or (selected_id and question.id != selected_id):
-            raise ValueError("Ответ относится к другому или закрытому вопросу")
-        if (question.kind == "assumption") != (resolution.decision in {"confirmed", "rejected"}):
-            raise ValueError("Предположение требует подтверждения или отклонения")
+        # Решение по закрытому или неизвестному вопросу ничего не меняет.
+        if question is None or question.status != "open":
+            continue
+        # Сообщение адресовано одному вопросу. Другой закрывается, только если о нём сказано отдельно.
+        if selected_id and question.id != selected_id and (
+                addressed is None or resolution.quote in addressed or addressed in resolution.quote):
+            continue
+        if question.kind != "assumption":
+            resolution.decision = "answered"
+        elif resolution.decision == "answered" and question.assumption in proposed:
+            raise ValueError(f"Предложенное правило пользователь принимает или отклоняет: укажи для {question.id} confirmed или rejected")
         reference(answer, resolution.quote)
         question.status = resolution.decision
         question.answer_source_id = answer.id
-        resolved.add(question.id)
     return questions
 
 
@@ -98,11 +104,10 @@ def new_questions(questions, proposals, analysis, source_id, previous_image_sour
             raise ValueError("Вопрос не должен быть пустым")
         identifiers = ["q_" + uuid5(NAMESPACE_URL, f"{origin}\0{text}").hex
                        for origin in (source_id, *previous_image_sources)]
+        # Открытый вопрос и так ждёт ответа, на закрытый ответ уже есть.
         if any(identifier in questions for identifier in identifiers):
-            raise ValueError("Вопрос уже был задан")
+            continue
         identifier = identifiers[0]
-        if (proposed.kind == "assumption") != (proposed.assumption is not None):
-            raise ValueError("Для подтверждения нужно указать предположение")
         if proposed.assumption is not None and proposed.assumption not in assumptions:
             raise ValueError("Подтверждаемое предположение отсутствует в анализе")
         questions[identifier] = Question(**proposed.model_dump(), id=identifier)
@@ -114,6 +119,7 @@ def build_requirements(facts, previous, sources, corrections, image_ranges):
     answer = sources[-1]
     requirements = []
     retained = set()
+    taken = set()
     for fact in facts:
         if fact.source_id not in sources_by_id:
             raise ValueError("Требование ссылается на неизвестный источник")
@@ -128,8 +134,12 @@ def build_requirements(facts, previous, sources, corrections, image_ranges):
             raise ValueError("Изменение требования должно быть явно отмечено")
         identity_source = answer.id if correction else fact.source_id
         identifier = old.id if old and not correction else requirement_id(identity_source, fact.quote)
-        if identifier in previous and fact.previous_id is None:
-            raise ValueError("Для прежнего требования нужно указать previous_id")
+        if identifier in corrections and fact.previous_id is None:
+            raise ValueError("Для изменённого требования нужно указать previous_id")
+        # Один ответ пользователя может обосновать несколько требований: их различает формулировка.
+        if identifier in taken or (identifier in previous and fact.previous_id is None):
+            identifier = requirement_id(identity_source, f"{fact.quote}\0{fact.text}")
+        taken.add(identifier)
         ranges = image_ranges.get(fact.source_id)
         refs = []
         for ref in old.source_refs if old else []:

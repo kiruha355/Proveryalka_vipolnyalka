@@ -7,21 +7,42 @@ from ..storage.sqlite import encode, identifier, now
 from .dto import ImageSource
 
 
-def image_projection(material):
-    parts = ["Image observation. Visible evidence, proposals and uncertainties are labelled separately.\n",
-             material["description"]]
+LEGACY_IMAGE_HEADER = "Image observation. Visible evidence, proposals and uncertainties are labelled separately.\n"
+IMAGE_PROJECTION_HEADER = "Наблюдения по изображению.\n"
+IMAGE_ORIGIN_PREFIX = {
+    "visible": "\nНа изображении: ",
+    "proposal": "\nПредположение: ",
+}
+IMAGE_UNCERTAINTY_PREFIX = "\nНеуверенно распознано: "
+
+
+def _build_image_projection(material, header, origin_prefixes, uncertainty_prefix):
+    parts = [header, material["description"]]
     visible_ranges = []
     offset = sum(map(len, parts))
     for item in material["requirements"]:
-        prefix = f"\n[{item['origin']}] "
+        prefix = origin_prefixes.get(item["origin"], "\n")
         text = item["text"]
         start = offset + len(prefix)
         offset = start + len(text)
         parts.append(prefix + text)
         if item["origin"] == "visible":
             visible_ranges.append((start, offset))
-    parts.extend(f"\n[uncertainty] {item}" for item in material["uncertainties"])
+    parts.extend(f"{uncertainty_prefix}{item}" for item in material["uncertainties"])
     return "".join(parts), visible_ranges
+
+
+def image_projection(material):
+    return _build_image_projection(material, IMAGE_PROJECTION_HEADER, IMAGE_ORIGIN_PREFIX, IMAGE_UNCERTAINTY_PREFIX)
+
+
+def legacy_image_projection(material):
+    return _build_image_projection(
+        material,
+        LEGACY_IMAGE_HEADER,
+        {"visible": "\n[visible] ", "proposal": "\n[proposal] "},
+        "\n[uncertainty] ",
+    )
 
 
 class ImageStore:

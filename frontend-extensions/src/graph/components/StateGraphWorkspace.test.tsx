@@ -63,7 +63,7 @@ describe("StateGraphWorkspace", () => {
     };
     const first = render(<StateGraphWorkspace {...props} />);
     await user.click(screen.getByRole("button", { name: /^Изменить$/ }));
-    await user.click(screen.getByRole("button", { name: "Изменить guard и effects" }));
+    await user.click(screen.getByRole("button", { name: "Изменить условие и результат" }));
     const guard = screen.getByRole("textbox", { name: /Условие \(guard\)/ });
     await user.clear(guard);
     await user.type(guard, "approved == false");
@@ -98,7 +98,7 @@ describe("StateGraphWorkspace", () => {
   it("объясняет условную стрелку Execute из Cancelled", async () => {
     render(<Harness />);
     const chip = await screen.findByRole("button", {
-      name: /«Исполнить» \(Execute\): Cancelled → Executed, при условии approved == true/,
+      name: /Действие «Исполнить»: Cancelled → Executed, при условии: .+: да/,
     });
     await userEvent.click(chip);
     const card = screen.getByRole("region", { name: "Переход Исполнить" });
@@ -293,15 +293,16 @@ describe("StateGraphWorkspace", () => {
         />
       </div>,
     );
-    await user.click(screen.getByText(/Этапы: status/));
-    await user.click(screen.getByRole("checkbox", { name: /approved/ }));
+    await user.click(screen.getByText("Что показывать"));
+    for (const box of screen.getAllByRole("checkbox"))
+      if (!(box as HTMLInputElement).checked) await user.click(box);
     expect(
       screen.getByText(
-        /Проекция даёт 8 узлов \(status: 4 × approved: 2\), предел — 4/,
+        /Получается \d+ состояний, на схеме помещается 4/,
       ),
     ).toBeInTheDocument();
     await user.click(
-      screen.getByRole("button", { name: "Открыть таблицу переходов" }),
+      screen.getByRole("button", { name: "Открыть таблицу" }),
     );
     expect(screen.getByRole("table")).toBeInTheDocument();
   });
@@ -352,12 +353,12 @@ describe("controls and expanded diagram", () => {
     const user=userEvent.setup();
     const previousOverflow=document.body.style.overflow;
     const {container}=render(<><button>Вне диаграммы</button><Harness/></>);
-    const chip=await screen.findByRole("button",{name:/«Исполнить» \(Execute\): Cancelled → Executed/});
+    const chip=await screen.findByRole("button",{name:/Действие «Исполнить»: Cancelled → Executed/});
     await user.click(chip);expect(chip).toHaveAttribute("aria-pressed","true");
     const pane=container.querySelector(".react-flow__pane");
     const expand=screen.getByRole("button",{name:"Развернуть диаграмму"});
     await user.click(expand);
-    const dialog=screen.getByRole("dialog",{name:/Диаграмма этапов модели/});
+    const dialog=screen.getByRole("dialog",{name:/Схема/});
     expect(dialog).toHaveAttribute("aria-modal","true");
     expect(container.querySelector(".react-flow__pane")).toBe(pane);
     expect(chip).toHaveAttribute("aria-pressed","true");
@@ -419,6 +420,13 @@ describe("controls and expanded diagram", () => {
     const longDesktop = computeReadableViewport(920, 620, longBounds);
     expect(longMobile.zoom).toBeGreaterThanOrEqual(READABLE_MOBILE_MIN_ZOOM);
     expect(longDesktop.zoom).toBeGreaterThanOrEqual(READABLE_DESKTOP_MIN_ZOOM);
+
+    // A graph larger than the canvas opens at its anchor stage.
+    const anchor = { x: 40, y: 2400, width: 140, height: 50 };
+    const tall = computeReadableViewport(920, 620, { x: 0, y: 0, width: 6000, height: 4800 }, { anchor });
+    expect(tall.y + anchor.y * tall.zoom).toBeGreaterThan(0);
+    expect(tall.y + (anchor.y + anchor.height) * tall.zoom).toBeLessThan(620);
+    expect(tall.x + anchor.x * tall.zoom).toBeGreaterThanOrEqual(24);
   });
 
   it("applies readable zoom readout and keeps controls operable for long-name graph at 374px width", async () => {

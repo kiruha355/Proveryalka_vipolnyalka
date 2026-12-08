@@ -1,3 +1,4 @@
+import { SkippedFiles } from "../SkippedFiles";
 import { useCore } from "../../app/core";
 import type { WorkspaceViewProps } from "../../app/extensions";
 import type { DialogueState, ExtractedRequirement, Question, Source } from "../../api/types";
@@ -78,10 +79,10 @@ export function RequirementsView({ context }: WorkspaceViewProps) {
             {documents.map((d) => (
               <li key={d.id} className={`document document--${d.status}`}>
                 <strong>{d.filename}</strong>
-                <span className="muted small">{d.media_type} · {d.size.toLocaleString("ru-RU")} Б</span>
                 {d.status === "failed"
                   ? <span className="warn-text">Текст не извлечён: {d.error?.message ?? d.error?.code ?? "причина не указана"}. Требования из этого файла не построены.</span>
-                  : <span className="muted small">Текст извлечён: {(d.text ?? "").length.toLocaleString("ru-RU")} символов</span>}
+                  : <span>Извлечено символов: {(d.text ?? "").length.toLocaleString("ru-RU")}</span>}
+                <SkippedFiles files={d.skipped} />
               </li>
             ))}
           </ul>

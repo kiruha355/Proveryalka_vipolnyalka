@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from agents import OpenAIResponsesModel
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, DefaultAsyncHttpx2Client
+from openai.types.shared import Reasoning
 
 
 PROVIDERS = ("openai", "codex")
@@ -27,6 +28,12 @@ def provider_configured() -> bool:
     return bool(os.getenv("OPENAI_API_KEY") and os.getenv("OPENAI_BASE_URL"))
 
 
+def reasoning() -> Reasoning | None:
+    """Глубина рассуждений Responses API; без настройки действует значение провайдера."""
+    effort = os.getenv("OPENAI_REASONING_EFFORT", "").strip()
+    return Reasoning(effort=effort) if effort and provider_name() == "openai" else None
+
+
 def create_client():
     if provider_name() == "codex":
         from .codex_runtime import CodexClient
@@ -37,8 +44,9 @@ def create_client():
     return AsyncOpenAI(
         base_url=base_url,
         api_key=os.environ["OPENAI_API_KEY"],
-        timeout=300.0,
-        max_retries=0,
+        timeout=180.0,
+        # Зависший или оборванный запрос повторяется один раз: разбор при этом не теряется.
+        max_retries=1,
         http_client=DefaultAsyncHttpx2Client(verify=verify_ssl),
     )
 

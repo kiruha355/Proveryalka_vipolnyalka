@@ -14,6 +14,7 @@ class Fact(Contract):
 
 
 class RequirementDraft(Fact):
+    id: str | None = None
     source_id: str
     previous_id: str | None
 

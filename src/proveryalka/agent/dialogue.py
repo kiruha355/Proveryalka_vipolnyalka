@@ -7,12 +7,15 @@ from pydantic import ValidationError
 
 from ..contracts import Contract, Source
 from ..behavior import BehavioralModel
+from ..behavior.review import remarks
 from .agent import create_agent
 from .clarification import DialogueDraft, DialogueState, build_state
 from .llm_config import create_client
 from .errors import check_context, run_agent
 from .activity import activity
 from .formalization import semantics
+from .protocol import Labels, complete_assumptions, merge
+from .quotes import align_quotes, cite_answer, missing_message
 
 
 def find_dialogue(items) -> DialogueState | None:
@@ -72,15 +75,56 @@ async def load_pending(session: Session) -> PendingTurn | None:
     return find_pending(await session.get_items())
 
 
-async def generate_state(payload, sources, previous, question_id, max_rounds, max_attempts=2):
+FIELDS = (".domain", ".initial_value", ".guard", ".effects", ".predicate")
+
+
+def unfinished(state: DialogueState, previous: DialogueState | None, unclear_image: bool = False) -> str | None:
+    """Замечание агенту, если разбор нельзя проверить или его запись, вероятно, расходится с источником."""
+    if state.pending_questions:
+        known = {question.id for question in previous.questions} if previous else set()
+        asked = [question.text for question in state.pending_questions if question.id not in known]
+        if unclear_image or not asked or len(asked) < len(state.pending_questions) or state.analysis.model_issues or state.analysis.contradictions:
+            return None
+        return (f"Модель заполнена полностью и без ответа на вопросы: {' '.join(asked)} Оставь вопрос, только если источник "
+                "допускает другую модель и выбрать по нему нельзя. Вопрос о неупомянутом ограничении или о том, что и так "
+                "следует из сказанного, убери вместе с его assumption.")
+    if state.analysis.behavior is None:
+        fields = [issue.path for issue in state.analysis.model_issues if issue.path.endswith(FIELDS)]
+        problem = f"пустые поля {', '.join(fields)}" if fields else "; ".join(issue.message for issue in state.analysis.model_issues)
+        return (f"Модель не собрана: {problem}, а вопросов пользователю нет. Запиши строгими выражениями всё, что следует "
+                "из источников. Если сведений в источниках нет, оставь null и задай вопрос в questions.")
+    declined = any(question.status == "rejected" for question in state.questions)
+    checked_before = previous is None or previous.analysis.behavior is None or previous.analysis.properties
+    if not state.analysis.properties and checked_before and not declined:
+        return ("В модели нет ни одного правила для проверки. Запиши в properties запреты, пределы и цели из требований. "
+                "Если их нет, предложи одно правило origin=proposal и вопрос kind=assumption о нём.")
+    model, old = state.analysis.behavior, previous.analysis.behavior if previous else None
+    if old is not None and model.requirements != old.requirements and all(
+            [semantics(item) for item in getattr(model, section)] == [semantics(item) for item in getattr(old, section)]
+            for section in ("variables", "transitions", "properties")):
+        return ("Требования изменились, а переменные, действия и правила остались прежними. Измени те из них, "
+                "на которые влияет новое требование. Если оно их не меняет, верни прежний ответ.")
+    # Замечание, с которым прежняя модель уже принята, не повторяется.
+    accepted = remarks(old) if old is not None else []
+    found = [remark for remark in remarks(model) if remark not in accepted]
+    if found:
+        return ("Проверь запись модели: " + "; ".join(found) + ". Исправь то, что записано не по источнику. "
+                "Описанный в источнике дефект не исправляй. Если всё верно, верни прежний ответ.")
+    return None
+
+
+async def generate_state(payload, sources, previous, question_id, max_rounds, max_attempts=3):
     if not 1 <= max_attempts <= 3:
         raise ValueError("Допустимо от одной до трёх попыток генерации")
+    labels = Labels(sources, previous)
+    request = labels.encode(payload)
     repair = None
+    incomplete = None
     async with create_client() as client:
         agent = create_agent(client).clone(output_type=DialogueDraft)
         for attempt in range(1, max_attempts + 1):
-            candidate = None
-            data = {**payload, "validation_feedback": repair}
+            written = None
+            data = {**request, "validation_feedback": repair}
             if attempt > 1:
                 await activity("retry", attempt=attempt, purpose="analysis")
             try:
@@ -90,11 +134,18 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
                     run_config=RunConfig(tracing_disabled=True, model_settings=ModelSettings(store=False)),
                 )
                 await activity("model_response", attempt=attempt, purpose="analysis")
-                candidate = result.final_output
+                written = result.final_output
             except (ModelBehaviorError, ValidationError) as error:
                 diagnostic = str(error)
             else:
                 try:
+                    candidate = complete_assumptions(merge(labels.decode(written), previous))
+                    cite_answer(candidate, sources[-1])
+                    observations = payload.get("image_observations", {})
+                    visible = {key: observation["visible"] for key, observation in observations.items()}
+                    missing = align_quotes(candidate.analysis, sources, visible)
+                    if missing:
+                        raise ValueError(missing_message(missing, visible))
                     if payload.get("turn_kind") == "attachment" and (candidate.corrections or candidate.resolutions):
                         raise ValueError("Источник не может подтверждать ответы и изменения за пользователя")
                     if payload.get("impact_review") and previous:
@@ -104,7 +155,6 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
                         for old in previous.analysis.properties:
                             if properties.get(old.id) != semantics(old):
                                 raise ValueError(f"Сохраните действующее свойство {old.id} до согласования его изменения")
-                    observations = payload.get("image_observations", {})
                     image_question_source = None
                     if observations:
                         from ..images.evidence import validate_observations
@@ -112,12 +162,19 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
                                                                       payload.get("new_image_source_id"))
                     image_ranges = {key: observation["visible_ranges"] for key, observation in observations.items()}
                     state = build_state(sources, candidate, previous, question_id, max_rounds, image_ranges, image_question_source)
+                    problem = unfinished(state, previous, image_question_source is not None)
+                    if problem and incomplete is None and attempt < max_attempts:
+                        incomplete = state
+                        raise ValueError(problem)
                     await activity("validation", attempt=attempt, outcome="passed")
                     return state
                 except ValueError as error:
                     diagnostic = str(error)
             await activity("validation", attempt=attempt, outcome="failed")
-            repair = {"error": diagnostic, "rejected_draft": candidate.model_dump(mode="json") if candidate else None}
+            repair = {"error": labels.encode_text(diagnostic), "rejected_draft": written.model_dump(mode="json") if written else None}
+        # Незаконченный разбор прошёл остальные проверки: он полезнее ошибки, если доработать его не удалось.
+        if incomplete is not None:
+            return incomplete
         raise GenerationError(attempt, diagnostic)
 
 
@@ -165,7 +222,7 @@ async def resume_pending(session: Session) -> DialogueState:
         "sources": [item.model_dump() for item in sources],
         "previous": previous.model_dump(
             include={"analysis", "questions"},
-            exclude={"analysis": {"behavior", "model_issues", "missing_information"}},
+            exclude={"analysis": {"behavior", "model_issues", "missing_information", "source"}},
         ) if previous else None,
         "answer_to_question_id": pending.question_id,
     }
@@ -227,7 +284,7 @@ async def reply_dialogue(session: Session, message: str, question_id: str | None
     if await load_pending(session) is not None:
         raise ValueError("Есть незавершённое сообщение: продолжите или отмените его")
     state = await load_dialogue(session)
-    if state is None and base is None:
+    if state is None and base is None and attachment is None:
         raise ValueError("Диалог ещё не начат")
     if not message.strip():
         raise ValueError("Ответ не должен быть пустым")

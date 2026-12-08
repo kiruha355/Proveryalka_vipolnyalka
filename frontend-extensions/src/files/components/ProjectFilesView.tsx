@@ -1,37 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, describeApiError } from "../../api/http";
-import { SplitPane } from "../../ui/SplitPane";
 import type {
   CodegenStatus,
   Generation,
+  GeneratedFileRole,
   LineRange,
   ModelElementRef,
-  TestRun,
+  Specification,
   VerificationState,
   VersionRef,
 } from "../contract";
-import { isTerminalTestRun } from "../contract";
-import {
-  compareWithVersion,
-  reviewManifest,
-  testsProvenance,
-} from "../manifest";
-import {
-  newActionKey,
-  codegenErrorMessage,
-  type CodegenProvider,
-} from "../provider";
+import { compareWithVersion, reviewManifest } from "../manifest";
+import { codegenErrorMessage, type CodegenProvider } from "../provider";
 import { decodeText } from "../text";
 import { allFolderPaths, buildFileTree } from "../tree";
 import { sha256Hex } from "../../util/sha256";
-import { archiveBlockers, downloadProjectArchive, saveBytes } from "../zip";
-import { useRunPolling } from "../useRunPolling";
-import { GenerationForm, generationLabel } from "./GenerationForm";
-import { RepositoryComparison } from "./RepositoryComparison";
+import { archiveBlockers, downloadProjectArchive, saveBytes, specificationArchive } from "../zip";
+import { GenerationForm } from "./GenerationForm";
 import { ProjectSourcePane } from "./ProjectSourcePane";
 import { CodeViewer } from "./CodeViewer";
 import { FileTree } from "./FileTree";
-import { TestResultsPanel } from "./TestResultsPanel";
+import { RepositoryForm } from "./RepositoryForm";
+import { SandboxPanel } from "./SandboxPanel";
+import { SpecificationFiles } from "./SpecificationFiles";
+
+const SHOWN_ROLES = new Set<GeneratedFileRole>(["source", "config", "doc"]);
+const createdWith: Record<Exclude<VerificationState, "holds">, string> = {
+  violated: "Код создан по модели, в которой проверка нашла нарушение правила.",
+  inconclusive: "Код создан по модели, проверка которой не дала вывода.",
+  not_checked: "Код создан до проверки правил модели.",
+};
+
 export type ProjectFocus = {
   path: string;
   lines?: LineRange | null;
@@ -40,9 +39,15 @@ export type ProjectFocus = {
   sha256?: string;
 };
 export type ProjectFilesViewProps = {
-  onAskFile?: (generation: Generation, entry: Generation["files"][number])=>void;
+  onAskFile?: ((generation: Generation, entry: Generation["files"][number]) => void) | undefined;
   provider: CodegenProvider;
   currentVersion: VersionRef | null;
+  sessionId?: string | null;
+  /** Согласует модель перед созданием кода; без него код создаётся только для согласованной версии. */
+  onApprove?: (() => Promise<void>) | undefined;
+  /** Названия правил и коды требований выбранной версии. */
+  propertyName?: (id: string) => string;
+  requirementCode?: (id: string) => string;
   focus?: ProjectFocus | null;
   onFocusChange?: (focus: ProjectFocus | null, expected: ProjectFocus) => void;
   onRuleSelect?: (ref: ModelElementRef) => void;
@@ -61,18 +66,31 @@ export function ProjectFilesView(props: ProjectFilesViewProps) {
     />
   );
 }
+
+type Loaded<T> = { phase: "loading" } | { phase: "ready"; value: T } | { phase: "error"; message: string };
+
 function VersionProjects({
   provider,
   currentVersion,
+  sessionId = null,
+  onApprove,
+  propertyName = (id) => id,
+  requirementCode = (id) => id,
   focus,
   onFocusChange,
   onRuleSelect,
-  onManifestLoaded, onAskFile,
+  onManifestLoaded,
+  onAskFile,
   className,
 }: ProjectFilesViewProps & { currentVersion: VersionRef }) {
-  const [projects, setProjects] = useState<Generation[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
   const [dismissedFocus, setDismissedFocus] = useState<ProjectFocus | null>(null);
+  const activeFocus = focus !== dismissedFocus && (!focus?.versionId || focus.versionId === currentVersion.id)
+    ? focus ?? null : null;
+  const [language, setLanguage] = useState<"tla" | "python">(
+    provider.getSpecification && !activeFocus ? "tla" : "python",
+  );
+  const [specification, setSpecification] = useState<Loaded<Specification>>({ phase: "loading" });
+  const [projects, setProjects] = useState<Generation[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -81,6 +99,28 @@ function VersionProjects({
   const [unavailable, setUnavailable] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showForm, setShowForm] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  // Ссылка из чата или инспектора ведёт в код на Python.
+  useEffect(() => {
+    if (activeFocus) setLanguage("python");
+  }, [activeFocus]);
+
+  useEffect(() => {
+    if (!provider.getSpecification) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setSpecification({ phase: "loading" });
+    provider.getSpecification(currentVersion, signal).then(
+      (value) => {
+        if (!signal.aborted) setSpecification({ phase: "ready", value });
+      },
+      (cause) => {
+        if (!signal.aborted) setSpecification({ phase: "error", message: codegenErrorMessage(cause) });
+      },
+    );
+    return () => controller.abort();
+  }, [provider, currentVersion.id, attempt]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -113,124 +153,165 @@ function VersionProjects({
     return () => controller.abort();
   }, [provider, currentVersion.id, attempt]);
 
-  const activeFocus = focus !== dismissedFocus && (!focus?.versionId || focus.versionId === currentVersion.id)
-    ? focus : null;
+  const latest = projects.at(-1);
   const requestedId = activeFocus?.generationId;
-  const focused = projects.find((project) => project.generation_id === requestedId);
-  const unresolvedFocus = !!requestedId && !focused;
   const generation = requestedId
-    ? focused
-    : projects.find((project) => project.generation_id === selected) ?? projects.at(-1);
-  useEffect(() => {
-    if (focused) setSelected(focused.generation_id);
-  }, [focused]);
+    ? projects.find((project) => project.generation_id === requestedId)
+    : latest;
+  const leaveLink = () => {
+    setDismissedFocus(focus ?? null);
+    if (activeFocus) onFocusChange?.(null, activeFocus);
+  };
+  const specificationShown = language === "tla" && specification.phase === "ready";
+  const generationShown = language === "python" && generation && !showForm;
+  const retry = <button type="button" className="pv-button" onClick={() => setAttempt((value) => value + 1)}>Повторить</button>;
 
-  const sandboxReason = status?.sandbox_status === "engine_unavailable"
-    ? (status.sandbox_reason ?? "Песочница тестов недоступна") : null;
   return (
     <div className={`pv-root pv-files ${className ?? ""}`}>
-      <div className="pv-files__bar">
-        {projects.length > 0 && (
-          <label className="pv-generation-picker">
-            Генерация{" "}
-            <select
-              value={generation?.generation_id ?? ""}
-              title={generation ? generationLabel(generation) : undefined}
-              onChange={(event) => {
-                setDismissedFocus(focus ?? null);
-                if (activeFocus) onFocusChange?.(null, activeFocus);
-                setSelected(event.target.value);
-              }}
-            >
-              {unresolvedFocus && <option value="" disabled>Выберите другую генерацию</option>}
-              {projects.map((project) => (
-                <option key={project.generation_id} value={project.generation_id}>
-                  {generationLabel(project)}
-                </option>
-              ))}
-            </select>
-          </label>
+      <div className="pv-files__bar pv-files__actions">
+        {provider.getSpecification && (
+          <div className="pv-segmented pv-files__language" role="group" aria-label="Язык">
+            <button type="button" aria-pressed={language === "tla"} onClick={() => setLanguage("tla")}>TLA+</button>
+            <button type="button" aria-pressed={language === "python"} onClick={() => setLanguage("python")}>Python</button>
+          </div>
         )}
-        {provider.label && <span className="pv-muted">{provider.label}</span>}
-        {projects.length > 0 && phase === "ready" && !unavailable && !unresolvedFocus && (
-          <button
-            type="button"
-            className="pv-button"
-            aria-expanded={showForm}
-            disabled={busy}
-            onClick={() => setShowForm((open) => !open)}
-          >
-            {showForm ? "Свернуть форму" : "Новая генерация…"}
+        {specificationShown && (
+          <button type="button" className="pv-button" onClick={() =>
+            saveBytes(specificationArchive(specification.value), `${specification.value.name}-tla-v${currentVersion.number}.zip`)}>
+            Скачать
           </button>
         )}
-        <button type="button" className="pv-button" disabled={busy || phase === "loading"}
-          onClick={() => setAttempt((value) => value + 1)}>
-          Обновить
-        </button>
+        {generationShown && (
+          <DownloadProject key={generation.generation_id} provider={provider} generation={generation} currentVersion={currentVersion} />
+        )}
+        {provider.publish && !saving && (specificationShown || generationShown) && (
+          <button type="button" className="pv-button" onClick={() => setSaving(true)}>Сохранить в репозиторий</button>
+        )}
+        {generationShown && status && (
+          <button type="button" className="pv-button pv-button--quiet" onClick={() => setShowForm(true)}>Создать заново</button>
+        )}
       </div>
-      {phase === "loading" && <p role="status">Загрузка проектов…</p>}
-      {unavailable && <p role="status">{unavailable}</p>}
-      {error && <p role="alert">{error}</p>}
-      {phase === "ready" && !unavailable && unresolvedFocus && (
-        <p role="alert">
-          Генерация {requestedId} из ссылки не найдена у версии {currentVersion.number}.
-          {projects.length === 0 && (
-            <> <button type="button" className="pv-button" onClick={() => {
-              setDismissedFocus(focus ?? null);
-              if (activeFocus) onFocusChange?.(null, activeFocus);
-            }}>Закрыть ссылку</button></>
+      {saving && (specificationShown || generationShown) && (
+        <RepositoryForm provider={provider} version={currentVersion} sessionId={sessionId}
+          generationId={generation?.generation_id ?? null} onClose={() => setSaving(false)} />
+      )}
+      {provider.label && <p className="pv-note">{provider.label}</p>}
+      {language === "tla" ? (
+        <>
+          {specification.phase === "loading" && <p role="status">Загрузка спецификации…</p>}
+          {specification.phase === "error" && <p role="alert">{specification.message} {retry}</p>}
+          {specification.phase === "ready" && <SpecificationFiles specification={specification.value} />}
+        </>
+      ) : (
+        <>
+          {phase === "loading" && <p role="status">Загрузка кода…</p>}
+          {unavailable && <p role="status">{unavailable}</p>}
+          {error && <p role="alert">{error} {retry}</p>}
+          {phase === "ready" && !unavailable && requestedId && !generation && (
+            <p role="alert">
+              Кода, на который ведёт ссылка, у версии {currentVersion.number} нет.{" "}
+              <button type="button" className="pv-button" onClick={leaveLink}>Закрыть ссылку</button>
+            </p>
           )}
-        </p>
-      )}
-      {phase === "ready" && !unavailable && projects.length === 0 && !unresolvedFocus && (
-        <p className="pv-note">Для этой версии ещё нет сгенерированного проекта.</p>
-      )}
-      <GenerationForm
-        provider={provider}
-        version={currentVersion}
-        status={status}
-        verificationState={verificationState}
-        hidden={unresolvedFocus || (projects.length > 0 && !showForm)}
-        disabled={phase !== "ready" || !!unavailable || unresolvedFocus}
-        verificationAttempt={attempt}
-        busy={busy}
-        onBusy={setBusy}
-        onVerificationState={setVerificationState}
-        onCreated={(created) => {
-          setProjects((old) => [...old.filter((project) => project.generation_id !== created.generation_id), created]);
-          setDismissedFocus(focus ?? null);
-          if (activeFocus) onFocusChange?.(null, activeFocus);
-          setSelected(created.generation_id);
-          setShowForm(false);
-        }}
-      />
-      {generation && (
-        <GenerationFiles
-          key={generation.generation_id}
-          sandboxReason={sandboxReason}
-          provider={provider}
-          generation={generation}
-          currentVersion={currentVersion}
-          focus={activeFocus}
-          onFocusChange={onFocusChange}
-          onRuleSelect={onRuleSelect}
-          onManifestLoaded={onManifestLoaded} onAskFile={onAskFile}
-        />
+          {generation && latest && generation !== latest && (
+            <p className="pv-note">
+              Открыт код от {new Date(generation.created_at).toLocaleString("ru-RU")}, позже создан новый.{" "}
+              <button type="button" className="pv-link-button" onClick={leaveLink}>Показать последний</button>
+            </p>
+          )}
+          {phase === "ready" && !unavailable && status && (!requestedId || generation) && (!latest || showForm) && (
+            <GenerationForm
+              provider={provider}
+              version={currentVersion}
+              status={status}
+              verificationState={verificationState}
+              propertyName={propertyName}
+              onApprove={onApprove}
+              onCancel={latest ? () => setShowForm(false) : undefined}
+              busy={busy}
+              onBusy={setBusy}
+              onVerificationState={setVerificationState}
+              onCreated={(created) => {
+                setProjects((old) => [...old.filter((project) => project.generation_id !== created.generation_id), created]);
+                leaveLink();
+                setShowForm(false);
+              }}
+            />
+          )}
+          {generation && (
+            <GenerationFiles
+              key={generation.generation_id}
+              provider={provider}
+              generation={generation}
+              currentVersion={currentVersion}
+              focus={activeFocus}
+              onFocusChange={onFocusChange}
+              onRuleSelect={onRuleSelect}
+              onManifestLoaded={onManifestLoaded}
+              onAskFile={onAskFile}
+              sandbox={status?.sandbox_status === "ready"}
+              requirementCode={requirementCode}
+            />
+          )}
+        </>
       )}
     </div>
   );
 }
+
+function DownloadProject({ provider, generation, currentVersion }: {
+  provider: CodegenProvider;
+  generation: Generation;
+  currentVersion: VersionRef;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const allowed = archiveBlockers(generation).length === 0
+    && compareWithVersion(generation, currentVersion).kind === "same";
+  const download = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const archive = await downloadProjectArchive(provider, generation);
+      if (alive.current) saveBytes(archive.bytes, archive.fileName);
+    } catch (cause) {
+      if (alive.current)
+        setError(cause instanceof ApiError && (cause.status === 401 || cause.status === 403)
+          ? describeApiError(cause).title
+          : cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button type="button" className="pv-button" disabled={!allowed || busy} onClick={() => void download()}>
+        {busy ? "Подготовка…" : "Скачать"}
+      </button>
+      {error && <p role="alert">{error}</p>}
+    </>
+  );
+}
+
 function GenerationFiles({
-  sandboxReason,
   provider,
   generation,
   currentVersion,
   focus,
   onFocusChange,
   onRuleSelect,
-  onManifestLoaded, onAskFile,
+  onManifestLoaded,
+  onAskFile,
+  sandbox,
+  requirementCode,
 }: {
-  sandboxReason: string | null;
   provider: CodegenProvider;
   generation: Generation;
   currentVersion: VersionRef;
@@ -238,7 +319,9 @@ function GenerationFiles({
   onFocusChange: ProjectFilesViewProps["onFocusChange"];
   onRuleSelect: ProjectFilesViewProps["onRuleSelect"];
   onManifestLoaded: ProjectFilesViewProps["onManifestLoaded"];
-  onAskFile?: ProjectFilesViewProps["onAskFile"];
+  onAskFile: ProjectFilesViewProps["onAskFile"];
+  sandbox: boolean;
+  requirementCode: (id: string) => string;
 }) {
   const loadedCallback = useRef(onManifestLoaded);
   loadedCallback.current = onManifestLoaded;
@@ -247,13 +330,19 @@ function GenerationFiles({
       ? focus
       : null;
   const review = useMemo(() => reviewManifest(generation), [generation]);
-  const tree = useMemo(() => buildFileTree(review.files), [review]);
-  const [opened, setOpened] = useState(() => new Set(allFolderPaths(tree)));
   const [path, setPath] = useState(
     activeFocus?.path ??
+      review.files.find((f) => f.path === "app/rules.py")?.path ??
       review.files.find((f) => f.role === "source")?.path ??
       null,
   );
+  // Тесты и служебные записи остаются в архиве; в дереве они видны, только если открыты по ссылке.
+  const tree = useMemo(
+    () => buildFileTree(review.files.filter((f) =>
+      (SHOWN_ROLES.has(f.role) && f.path !== "pytest.ini") || f.path === path)),
+    [review, path],
+  );
+  const [opened, setOpened] = useState(() => new Set(allFolderPaths(tree)));
   const [highlight, setHighlight] = useState<LineRange | null>(
     activeFocus?.lines ?? null,
   );
@@ -263,23 +352,9 @@ function GenerationFiles({
     text: string | null;
     error: string | null;
   } | null>(null);
-  const [test, setTest] = useState<TestRun | null>(null),
-    [testError, setTestError] = useState<string | null>(null),
-    [testBusy, setTestBusy] = useState(false);
-  const [log, setLog] = useState<{ runId: string; text: string | null; error: string | null } | null>(null);
-  const [download, setDownload] = useState(false),
-    [downloadError, setDownloadError] = useState<string | null>(null);
-  const alive = useRef(true),
-    testKey = useRef<string | null>(null),
-    localRun = useRef(false);
+  const [sandboxOpen, setSandboxOpen] = useState(false);
   const [sourceView, setSourceView] = useState<"files" | "code">(activeFocus ? "code" : "files");
   const codeButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
   const compatible =
     compareWithVersion(generation, currentVersion).kind === "same";
   const blockers = archiveBlockers(generation),
@@ -318,7 +393,7 @@ function GenerationFiles({
           sha256Hex(bytes) !== expectedHash ||
           (sha256Header !== null && sha256Header !== expectedHash)
         )
-          throw new Error("Содержимое не совпадает с manifest (size/sha256)");
+          throw new Error("Содержимое файла не прошло проверку целостности.");
         setFile({ path: entry.path, text: decodeText(bytes), error: null });
       })
       .catch((e) => {
@@ -328,7 +403,7 @@ function GenerationFiles({
             text: null,
             error:
               e instanceof ApiError && e.status === 404
-                ? "Файл указан в manifest, но в источнике его нет"
+                ? "Файл есть в списке, но на сервере его нет."
                 : e instanceof ApiError && (e.status === 401 || e.status === 403)
                   ? describeApiError(e).title
                   : e instanceof Error
@@ -338,272 +413,83 @@ function GenerationFiles({
       });
     return () => ac.abort();
   }, [provider, generation, entry, valid, linkHashMismatch, linkedHash]);
-  useEffect(() => {
-    const ac = new AbortController();
-    provider
-      .listTestRuns(generation.generation_id, ac.signal)
-      .then((r) => {
-        if (!ac.signal.aborted && !localRun.current) setTest(r.at(-1) ?? null);
-      })
-      .catch((e) => {
-        if (!ac.signal.aborted && !localRun.current) setTestError(codegenErrorMessage(e));
-      });
-    return () => ac.abort();
-  }, [provider, generation.generation_id]);
-  const pollError = useRunPolling(provider, test, setTest, testBusy);
-  const visibleLog = log && log.runId === test?.test_run_id ? log : null;
-  const loadingLogId = visibleLog?.text === null && visibleLog.error === null ? visibleLog.runId : null;
-  useEffect(() => {
-    if (!loadingLogId) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    provider.getTestLog(loadingLogId, signal).then(
-      (text) => {
-        if (!signal.aborted) setLog({ runId: loadingLogId, text, error: null });
-      },
-      (cause) => {
-        if (!signal.aborted) setLog({ runId: loadingLogId, text: null, error: codegenErrorMessage(cause) });
-      },
-    );
-    return () => controller.abort();
-  }, [provider, loadingLogId]);
-  const action = async (fn: () => Promise<TestRun>) => {
-    setTestBusy(true);
-    setTestError(null);
-    setLog(null);
-    try {
-      const t = await fn();
-      if (alive.current) {
-        localRun.current = true;
-        setTestError(null);
-        setTest(t);
-        testKey.current = null;
-      }
-    } catch (e) {
-      if (alive.current) {
-        setTestError(codegenErrorMessage(e));
-        if (e instanceof ApiError) testKey.current = null;
-      }
-    } finally {
-      if (alive.current) setTestBusy(false);
-    }
-  };
+  const state = generation.verification.state;
   return (
     <>
-      <div className="pv-provenance">
-        <span>
-          Версия {generation.version_number}, {generation.file_count} файлов
-        </span>
-        <details>
-          <summary>Происхождение</summary>
-          <p>
-            Модель {generation.model_id}; версия {generation.version_id};
-            генератор {generation.generator.name} {generation.generator.version}
-          </p>
-          <p>{generation.application_mode === "agent"
-            ? "Агент составляет прикладной план. Генератор собирает реализацию правил и тесты из согласованной модели."
-            : "Код и тесты собираются по шаблонам из согласованной модели."}</p>
-          <code>
-            {generation.spec_hash} / {generation.code_hash}
-          </code>
-        </details>
-        <code title={generation.spec_hash}>
-          spec {generation.spec_hash.slice(0, 12)}
-        </code>
-        <code title={generation.code_hash}>
-          code {generation.code_hash.slice(0, 12)}
-        </code>
-        <span>
-          TLC: {generation.verification.state}
-          {generation.verification.acknowledged
-            ? " (генерация подтверждена с этим результатом)"
-            : ""}
-        </span>
-        <button
-          className="pv-button"
-          disabled={!valid || !compatible || download}
-          title={blockers.join("; ")}
-          onClick={async () => {
-            setDownload(true);
-            setDownloadError(null);
-            try {
-              const a = await downloadProjectArchive(provider, generation);
-              if (alive.current) saveBytes(a.bytes, a.fileName);
-            } catch (e) {
-              if (alive.current)
-                setDownloadError(
-                  e instanceof ApiError && (e.status === 401 || e.status === 403)
-                    ? describeApiError(e).title
-                    : e instanceof Error
-                      ? e.message
-                      : String(e),
-                );
-            } finally {
-              if (alive.current) setDownload(false);
-            }
-          }}
-        >
-          {download ? "Подготовка ZIP…" : "Скачать проект"}
-        </button>
-      </div>
+      {state !== "holds" && <p className="pv-note">{createdWith[state]}</p>}
       {!compatible && (
-        <p role="alert">
-          Файлы относятся к другой версии или спецификации. Экспорт и запуск
-          заблокированы.
-        </p>
+        <p role="alert">Файлы созданы для другой версии модели. Скачать их отсюда нельзя.</p>
       )}
       {!valid && <p role="alert">{blockers.join("; ")}</p>}
-      {downloadError && <p role="alert">{downloadError}</p>}
       <div className="pv-files__content">
-        <SplitPane
-          axis="vertical"
-          label="Высота кода и тестов"
-          storageKey="pv-files-code-height"
-          initial={70}
-          min={35}
-          max={85}
-        >
+        <ProjectSourcePane view={sourceView} onViewChange={setSourceView} hasFile={path !== null} codeButtonRef={codeButton}>
           {[
-            <ProjectSourcePane key="source" view={sourceView} onViewChange={setSourceView} hasFile={path !== null} codeButtonRef={codeButton}>
-              {[
-                <FileTree
-                  key="tree"
-                  root={tree}
-                  rootLabel={generation.project_name}
-                  expanded={opened}
-                  selectedPath={path}
-                  onOpen={(p) => {
-                    setDismissedFocus(activeFocus ?? null);
-                    if (activeFocus) {
-                      onFocusChange?.({ path: p, generationId: generation.generation_id, versionId: currentVersion.id }, activeFocus);
-                    }
-                    setPath(p);
-                    setHighlight(null);
-                    setSourceView("code");
-                    codeButton.current?.focus();
-                  }}
-                  onToggle={(p, open) =>
-                    setOpened((old) => {
-                      const n = new Set(old);
-                      if (open ?? !n.has(p)) n.add(p);
-                      else n.delete(p);
-                      return n;
-                    })
-                  }
-                />,
-                <div key="code" className="pv-viewer">
-                  <header className="pv-viewer__head">
-                    {entry?.path ?? "Выберите файл"}
-                    {onAskFile && valid && !linkHashMismatch && entry && file?.path === entry.path && !file.error && file.text != null && <button type="button" className="pv-button" disabled={entry.size>65536} title={entry.size>65536 ? "Объяснение доступно для файлов до 64 КиБ" : undefined} onClick={()=>onAskFile(generation,entry)}>Спросить агента о файле</button>}
-                  </header>
-                  {!valid ? null : linkHashMismatch ? (
-                    <p role="alert">SHA-256 файла {path} не совпадает с хешем в ссылке из чата.</p>
-                  ) : path && !entry ? (
-                    <p role="alert">Файл {path} отсутствует в выбранной генерации.</p>
-                  ) : entry && file?.path !== entry.path ? (
-                    <p role="status">Загрузка файла…</p>
-                  ) : file?.error ? (
-                    <p role="alert">{file.error}</p>
-                  ) : entry &&
-                    file?.text !== null &&
-                    file?.text !== undefined ? (
-                    <CodeViewer
-                      entry={entry}
-                      text={file.text}
-                      highlight={highlight}
-                      onHighlight={setHighlight}
-                      onRuleSelect={onRuleSelect}
-                    />
-                  ) : entry ? (
-                    <p>Двоичный файл доступен в архиве.</p>
-                  ) : null}
-                </div>,
-              ]}
-            </ProjectSourcePane>,
-            <div key="tests" className="pv-tests-area">
-              <div className="pv-files__bar">
-                <button
-                  className="pv-button"
-                  title={sandboxReason ?? undefined}
-                  disabled={
-                    !valid ||
-                    !compatible ||
-                    !!sandboxReason ||
-                    testBusy ||
-                    (!!test && !isTerminalTestRun(test))
-                  }
-                  onClick={() => {
-                    testKey.current ??= newActionKey("tests");
-                    return action(() =>
-                      provider.startTestRun(
-                        generation.generation_id,
-                        testKey.current!,
-                      ),
-                    );
-                  }}
-                >
-                  Запустить тесты
-                </button>
-                {test && !isTerminalTestRun(test) && (
-                  <button
-                    className="pv-button"
-                    disabled={testBusy || test.cancel_requested}
-                    onClick={() =>
-                      action(() => provider.cancelTestRun(test.test_run_id))
-                    }
-                  >
-                    {test.cancel_requested
-                      ? "Отмена запрошена"
-                      : "Отменить тесты"}
-                  </button>
-                )}
-                {test && (
-                  <button
-                    className="pv-button"
-                    disabled={testBusy}
-                    onClick={() =>
-                      action(() => provider.getTestRun(test.test_run_id))
-                    }
-                  >
-                    Обновить тесты
-                  </button>
-                )}
-                {test?.log_available && (
-                  <button
-                    className="pv-button"
-                    disabled={testBusy || !!loadingLogId}
-                    onClick={() => setLog({ runId: test.test_run_id, text: null, error: null })}
-                  >
-                    {loadingLogId ? "Загрузка журнала…" : "Журнал pytest"}
-                  </button>
-                )}
-              </div>
-              {sandboxReason && <p role="status">{sandboxReason}</p>}
-              {testError && <p role="alert">{testError}</p>}
-              {pollError && <p role="status">{pollError}</p>}
-              {provider.comparisons && (
-                <RepositoryComparison
-                  provider={provider}
-                  comparisons={provider.comparisons}
-                  generation={generation}
-                  disabledReason={!valid || !compatible ? "Генерация не прошла проверку происхождения." : sandboxReason}
+            <FileTree
+              key="tree"
+              root={tree}
+              rootLabel={generation.project_name}
+              expanded={opened}
+              selectedPath={path}
+              onOpen={(p) => {
+                setDismissedFocus(activeFocus ?? null);
+                if (activeFocus) {
+                  onFocusChange?.({ path: p, generationId: generation.generation_id, versionId: currentVersion.id }, activeFocus);
+                }
+                setPath(p);
+                setHighlight(null);
+                setSourceView("code");
+                codeButton.current?.focus();
+              }}
+              onToggle={(p, open) =>
+                setOpened((old) => {
+                  const n = new Set(old);
+                  if (open ?? !n.has(p)) n.add(p);
+                  else n.delete(p);
+                  return n;
+                })
+              }
+            />,
+            <div key="code" className="pv-viewer">
+              <header className="pv-viewer__head">
+                {entry?.path ?? "Выберите файл"}
+                {onAskFile && valid && !linkHashMismatch && entry && file?.path === entry.path && !file.error && file.text != null && <button type="button" className="pv-button" disabled={entry.size>65536} title={entry.size>65536 ? "Объяснение доступно для файлов до 64 КиБ" : undefined} onClick={()=>onAskFile(generation,entry)}>Спросить агента о файле</button>}
+              </header>
+              {!valid ? null : linkHashMismatch ? (
+                <p role="alert">Файл {path} отличается от того, на который ссылается чат.</p>
+              ) : path && !entry ? (
+                <p role="alert">Файла {path} в этом коде нет.</p>
+              ) : entry && file?.path !== entry.path ? (
+                <p role="status">Загрузка файла…</p>
+              ) : file?.error ? (
+                <p role="alert">{file.error}</p>
+              ) : entry &&
+                file?.text !== null &&
+                file?.text !== undefined ? (
+                <CodeViewer
+                  entry={entry}
+                  text={file.text}
+                  highlight={highlight}
+                  onHighlight={setHighlight}
+                  onRuleSelect={onRuleSelect}
+                  requirementCode={requirementCode}
                 />
-              )}
-              <TestResultsPanel
-                tests={test}
-                provenance={testsProvenance(test, generation)}
-              />
-              {visibleLog?.error && <p role="alert">Журнал pytest. {visibleLog.error}</p>}
-              {visibleLog?.text != null && (
-                <pre className="pv-test-log">
-                  {visibleLog.text}
-                  {test?.log_truncated ? "\n[журнал сокращён сервером]" : ""}
-                </pre>
-              )}
+              ) : entry ? (
+                <p>Двоичный файл доступен в архиве.</p>
+              ) : null}
             </div>,
           ]}
-        </SplitPane>
+        </ProjectSourcePane>
       </div>
+      {sandbox && (
+        <details className="pv-sandbox" onToggle={(event) => {
+          if (event.target === event.currentTarget) setSandboxOpen(event.currentTarget.open);
+        }}>
+          <summary>Тесты кода и сравнение с репозиторием</summary>
+          {sandboxOpen && (
+            <SandboxPanel provider={provider} generation={generation} runnable={valid && compatible} />
+          )}
+        </details>
+      )}
     </>
   );
 }

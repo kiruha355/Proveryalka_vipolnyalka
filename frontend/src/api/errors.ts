@@ -1,4 +1,3 @@
-import { DOCUMENT_TYPES } from "./api";
 
 export type ApiErrorKind = "network" | "http" | "malformed" | "aborted" | "unsupported";
 
@@ -45,6 +44,11 @@ const CODE_TEXT: Record<string, string> = {
   SOURCE_NOT_FOUND: "Источник модели не найден в этой сессии.",
   INVALID_CHECK: "Выберите существующие свойства и допустимые лимиты.",
   IDEMPOTENCY_CONFLICT: "Этот запрос уже отправлен с другим содержимым. Отправьте его заново.",
+  SESSION_DELETE_BUSY: "В чате ещё идёт работа. Дождитесь её завершения и удалите чат.",
+  REVIEW_BUSY: "Сервер выполняет другую сверку. Повторите через минуту.",
+  MODEL_OUTPUT_INVALID: "Ответ агента не прошёл проверку структуры или ссылок на источник. Повторите запрос.",
+  INVALID_APPLICATION_PLAN: "Агент не смог связать код приложения с моделью. Повторите генерацию.",
+  APPLICATION_PLANNER_FAILED: "Агент не подготовил код приложения. Повторите генерацию.",
   SESSION_BUSY: "В этой сессии агент ещё работает. Дождитесь завершения или остановите его.",
   INPUT_LIMIT: "Текст пустой или длиннее допустимого лимита сервера.",
   QUEUE_FULL: "Очередь сервера заполнена. Повторите через несколько секунд.",
@@ -76,7 +80,7 @@ const CODE_TEXT: Record<string, string> = {
   CHECK_FAILED: "Проверка завершилась сбоем сервера. Результата нет.",
   PENDING_MESSAGE: "Предыдущее сообщение не обработано. Повторите его, прежде чем писать новое.",
   CONTEXT_LIMIT: "Контекст диалога слишком велик для одного запуска агента.",
-  REPOSITORY_ACCESS_REQUIRED: "Проверьте адрес и ветку. Для приватного репозитория выберите подключение.",
+  REPOSITORY_ACCESS_REQUIRED: "Репозиторий не найден или закрыт. Проверьте адрес и ветку.",
   REPOSITORY_ACCESS_DENIED: "Хостинг отказал в чтении репозитория. Проверьте права подключения.",
   CREDENTIAL_INACTIVE: "Подключение отозвано или срок действия токена истёк.",
   CONNECTION_KEY_REQUIRED: "Сервер ещё не настроен для хранения токенов.",
@@ -91,23 +95,19 @@ const CODE_TEXT: Record<string, string> = {
   TURN_LIMIT: "Агент превысил лимит шагов.",
   INVALID_CHECKER_RESULT: "Результат проверки не совпал с моделью.",
   DEMO_NOT_RECORDED: "Для этих лимитов нет записанного результата: демо-режим не запускает TLC.",
-  UNSUPPORTED_DOCUMENT: "Этот формат файла не поддерживается. Выберите файл TXT, MD или DOCX.",
+  UNSUPPORTED_DOCUMENT: "В этом файле нет текста, который можно прочитать. Подойдут документы, таблицы, презентации, PDF, исходный код и архивы ZIP или TAR.",
   DOCUMENT_TOO_LARGE: "Файл слишком большой для загрузки.",
+  DOCUMENT_TIME_LIMIT: "Файл слишком сложный: текст не удалось извлечь за минуту. Загрузите его по частям.",
   DOCUMENT_EMPTY: "Файл пустой или не содержит текста.",
-  DOCUMENT_ENCODING: "Текстовый файл должен быть в кодировке UTF-8.",
   DOCUMENT_INVALID: "Не удалось прочитать содержимое файла. Проверьте, что файл не повреждён.",
+  DOCUMENT_ENCRYPTED: "Файл защищён паролем. Снимите пароль и загрузите его снова.",
+  DOCUMENT_NO_TEXT: "В PDF только изображения страниц. Приложите нужные страницы как PNG или JPEG.",
+  DOCUMENT_IS_IMAGE: "Это изображение. Приложите его в формате PNG, JPEG или WebP.",
+  DOCUMENT_LEGACY_OFFICE: "Это старый формат Office. Сохраните файл как DOCX, XLSX или PPTX.",
+  DOCUMENT_ARCHIVE_UNSUPPORTED: "Архив этого вида не читается. Упакуйте файлы в ZIP или TAR.",
+  ARCHIVE_NO_TEXT: "В архиве нет файлов с текстом. Изображения приложите по одному.",
+  ARCHIVE_TOO_LARGE: "В архиве слишком много данных. Оставьте в нём файлы с требованиями и загрузите снова.",
 };
-
-export function validateDocumentFile(file: File): ApiError | null {
-  const name = file.name.trim();
-  const dot = name.lastIndexOf(".");
-  const suffix = dot > 0 ? name.slice(dot).toLowerCase() : "";
-  if (DOCUMENT_TYPES.some((type) => type === suffix)) return null;
-  const message = /^\.[a-z0-9]+$/.test(suffix)
-    ? `Формат ${suffix.slice(1).toUpperCase()} не поддерживается. Выберите файл TXT, MD или DOCX.`
-    : CODE_TEXT.UNSUPPORTED_DOCUMENT!;
-  return new ApiError("unsupported", message, { status: 415, code: "UNSUPPORTED_DOCUMENT" });
-}
 
 export function describeCode(code: string | null | undefined): string | null {
   if (!code) return null;

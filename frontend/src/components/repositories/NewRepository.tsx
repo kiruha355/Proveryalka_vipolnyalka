@@ -23,7 +23,11 @@ export function NewRepository({ api, repositories, connections, disabled, onImpo
   }, []);
 
   async function submit(body: ImportBody, key: string) {
-    const existing = attempt.current ?? { key: newKey(), title: (body.remote_url.replace(/\/$/, "").split("/").at(-1) || "Репозиторий").slice(0, 200) };
+    const title = (body.remote_url.replace(/\/$/, "").split("/").at(-1) || "Репозиторий").slice(0, 200);
+    // Another repository after a failed import gets its own chat; the empty one is removed.
+    const abandoned = attempt.current && attempt.current.title !== title ? attempt.current.session : undefined;
+    if (abandoned) void api.deleteSession?.(abandoned.id).catch(() => undefined);
+    const existing = attempt.current?.title === title ? attempt.current : { key: newKey(), title };
     attempt.current = existing;
     const signal = lifetime.current.signal;
     existing.session ??= await api.createSession({ title: existing.title }, existing.key, signal);

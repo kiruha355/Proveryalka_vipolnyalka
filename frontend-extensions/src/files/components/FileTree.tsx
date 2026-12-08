@@ -91,7 +91,7 @@ export function FileTree({
   return (
     <div className="pv-tree">
       <div className="pv-tree__root">
-        <FolderIcon /> {rootLabel}/
+        <FolderIcon /> <span title={rootLabel}>{rootLabel}</span>
       </div>
       <ul
         role="tree"

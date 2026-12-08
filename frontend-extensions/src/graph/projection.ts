@@ -11,7 +11,8 @@ import {
   domainValues,
   simplify,
 } from "../dsl/evaluate";
-import { formatValue } from "../dsl/expression-text";
+import { readableValue } from "../dsl/readable";
+import type { Reachability } from "./reachable";
 
 /**
  * Проекция BehavioralModel на граф.
@@ -29,7 +30,7 @@ import { formatValue } from "../dsl/expression-text";
  *    в guardResidual, а достижимые состояния устанавливает только TLC.
  */
 
-export const DEFAULT_MAX_PROJECTION_NODES = 48;
+export const DEFAULT_MAX_PROJECTION_NODES = 150;
 export const OUT_OF_DOMAIN_NODE_ID = "__out_of_domain__";
 
 export type ProjectionNode = {
@@ -37,6 +38,8 @@ export type ProjectionNode = {
   /** Значения переменных проекции; у узла вне области пусто. */
   values: Record<string, Value>;
   label: string;
+  /** Значения по строкам; пусто, когда состояние называет само значение перечисления. */
+  rows: Array<{ name: string; value: string }>;
   initial: boolean;
   outOfDomain: boolean;
 };
@@ -106,14 +109,21 @@ export function projectionCandidates(
 const CONTROL_NAME =
   /^(status|state|phase|stage|step|mode)$|status|state|phase|stage/i;
 
+/** Предел, до которого схема без перечислений показывает состояние целиком. */
+const FULL_STATE_NODES = 24;
+const FULL_STATE_VARIABLES = 6;
+
 /**
- * Проекция по умолчанию: enum с наибольшей областью в пределах лимита,
+ * Без перечисления отдельный признак не описывает ход процесса, поэтому небольшая
+ * модель показывается всеми переменными сразу.
+ * Иначе берётся enum с наибольшей областью в пределах лимита,
  * при равенстве — переменная с именем status/state/phase. Если enum нет,
  * берётся первая подходящая переменная. Пустой массив — нет подходящих.
  */
 export function defaultProjection(
   model: BehavioralModel,
   maxNodes = DEFAULT_MAX_PROJECTION_NODES,
+  reach: Reachability | null = null,
 ): string[] {
   const candidates = projectionCandidates(model, maxNodes).filter(
     (candidate) => candidate.allowed,
@@ -122,6 +132,12 @@ export function defaultProjection(
     (candidate) =>
       candidate.variable.domain.kind === "enum" && candidate.size > 1,
   );
+  if (
+    enums.length === 0 && reach &&
+    reach.states.length <= Math.min(maxNodes, FULL_STATE_NODES) &&
+    model.variables.length <= FULL_STATE_VARIABLES
+  )
+    return model.variables.map((variable) => variable.id);
   const pool =
     enums.length > 0
       ? enums
@@ -153,26 +169,25 @@ function cartesian(variables: Variable[]): Array<Record<string, Value>> {
   return combos;
 }
 
+export function nodeRows(
+  values: Record<string, Value>,
+  variables: Variable[],
+): ProjectionNode["rows"] {
+  if (variables.length === 1 && variables[0]!.domain.kind === "enum") return [];
+  return variables.map((variable) => ({
+    name: variable.name,
+    value: readableValue(values[variable.id]!),
+  }));
+}
+
 export function nodeLabel(
   values: Record<string, Value>,
   variables: Variable[],
 ): string {
   if (variables.length === 0) return "Все состояния";
-  if (variables.length === 1) {
-    const variable = variables[0]!;
-    const value = values[variable.id]!;
-    return variable.domain.kind === "enum"
-      ? String(value)
-      : `${variable.id} = ${formatValue(value)}`;
-  }
-  return variables
-    .map((variable) => {
-      const value = values[variable.id]!;
-      return variable.domain.kind === "enum"
-        ? String(value)
-        : `${variable.id} = ${formatValue(value)}`;
-    })
-    .join(", ");
+  const rows = nodeRows(values, variables);
+  if (rows.length === 0) return String(values[variables[0]!.id]);
+  return rows.map((row) => `${row.name}: ${row.value}`).join(", ");
 }
 
 function edgeKind(edge: Omit<ProjectionEdge, "kind">): EdgeKind {
@@ -181,6 +196,15 @@ function edgeKind(edge: Omit<ProjectionEdge, "kind">): EdgeKind {
   if (edge.guardResidual !== null) return "conditional";
   return "unconditional";
 }
+
+const OUT_OF_DOMAIN_NODE: ProjectionNode = {
+  id: OUT_OF_DOMAIN_NODE_ID,
+  values: {},
+  label: "Недопустимое значение",
+  rows: [],
+  initial: false,
+  outOfDomain: true,
+};
 
 export function projectModel(
   model: BehavioralModel,
@@ -237,6 +261,7 @@ export function projectModel(
       id,
       values,
       label: nodeLabel(values, variables),
+      rows: nodeRows(values, variables),
       initial: id === initialKey,
       outOfDomain: false,
     };
@@ -275,15 +300,7 @@ export function projectModel(
     if (!enabledSomewhere) neverEnabled.push(transition.id);
   }
 
-  if (needsOutOfDomain) {
-    nodes.push({
-      id: OUT_OF_DOMAIN_NODE_ID,
-      values: {},
-      label: "Вне области",
-      initial: false,
-      outOfDomain: true,
-    });
-  }
+  if (needsOutOfDomain) nodes.push(OUT_OF_DOMAIN_NODE);
 
   return {
     ok: true,
@@ -389,6 +406,77 @@ function projectTransition(
     };
     return { ...edge, kind: edgeKind(edge) };
   });
+}
+
+/**
+ * Проекция только достижимых состояний: узлы и стрелки, которые встречаются при
+ * переборе. Стрелка условная, если в части состояний узла действие недоступно.
+ */
+export function projectReachable(
+  model: BehavioralModel,
+  variableIds: string[],
+  reach: Reachability,
+  maxNodes = DEFAULT_MAX_PROJECTION_NODES,
+): ProjectionResult {
+  const variables = variableIds.flatMap(
+    (id) => model.variables.find((variable) => variable.id === id) ?? [],
+  );
+  const keys = reach.states.map((state) => nodeKey(state, variableIds));
+  const sizes = new Map<string, number>();
+  for (const key of keys) sizes.set(key, (sizes.get(key) ?? 0) + 1);
+  const refuse = (reason: string): ProjectionRefusal => ({
+    ok: false, reason, nodeCount: sizes.size, maxNodes,
+  });
+  if (sizes.size > maxNodes)
+    return refuse(
+      `Получается ${sizes.size} состояний, на схеме помещается ${maxNodes}. Выберите меньше признаков или откройте таблицу.`,
+    );
+  const nodes: ProjectionNode[] = [...sizes.keys()].map((id) => {
+    const state = reach.states[keys.indexOf(id)]!;
+    const values = Object.fromEntries(variableIds.map((name) => [name, state[name]!]));
+    return {
+      id, values,
+      label: nodeLabel(values, variables),
+      rows: nodeRows(values, variables),
+      initial: id === keys[0],
+      outOfDomain: false,
+    };
+  });
+  // Сколько состояний узла даёт каждую стрелку.
+  const observed = new Map<string, number>();
+  for (const step of reach.steps) {
+    const target = step.to === null ? OUT_OF_DOMAIN_NODE_ID : keys[step.to]!;
+    const id = `${step.transitionId}|${keys[step.from]}|${target}`;
+    observed.set(id, (observed.get(id) ?? 0) + 1);
+  }
+  const edges: ProjectionEdge[] = [];
+  for (const transition of model.transitions)
+    for (const node of nodes)
+      for (const edge of projectTransition(transition, node, variables, variableIds) ?? []) {
+        const count = observed.get(edge.id);
+        if (!count) continue;
+        edges.push(
+          count === sizes.get(node.id)
+            ? { ...edge, guardResidual: null, kind: edge.kind === "conditional" ? "unconditional" : edge.kind }
+            : edge,
+        );
+      }
+  if (edges.length > 1200)
+    return refuse("На схеме больше 1200 стрелок. Выберите меньше признаков или откройте таблицу.");
+  if (reach.steps.some((step) => step.to === null)) nodes.push(OUT_OF_DOMAIN_NODE);
+  const fired = new Set(reach.steps.map((step) => step.transitionId));
+  return {
+    ok: true,
+    projection: {
+      variableIds,
+      variables,
+      hiddenVariables: model.variables.filter((variable) => !variableIds.includes(variable.id)),
+      nodes,
+      edges,
+      neverEnabled: model.transitions.filter((item) => !fired.has(item.id)).map((item) => item.id),
+      maxNodes,
+    },
+  };
 }
 
 /** Узел проекции для полного состояния модели (например, шага трассы). */

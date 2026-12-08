@@ -87,8 +87,19 @@ export const StageNode = memo(function StageNode({
           style={HANDLE_OFFSET[id] ? { left: HANDLE_OFFSET[id] } : undefined}
         />
       ))}
-      <span className="pv-stage__dot" aria-hidden="true" />
-      <span className="pv-stage__label" title={data.label}>{data.label}</span>
+      {data.initial && <span className="pv-stage__start">Начало</span>}
+      {data.rows.length > 0 ? (
+        <dl className="pv-stage__rows">
+          {data.rows.map((row) => (
+            <div key={row.name} className={cx(row.value === "нет" && "is-off")}>
+              <dt title={row.name}>{row.name}</dt>
+              <dd>{row.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <span className="pv-stage__label" title={data.label}>{data.label}</span>
+      )}
       {data.traceSteps.length > 0 && (
         <span className="pv-stage__steps" aria-hidden="true">
           {data.traceSteps.join(", ")}
@@ -141,7 +152,7 @@ function edgePath(props: EdgeProps<TransitionFlowEdge>): {
     targetY,
     targetPosition,
   });
-  return { path, labelX, labelY };
+  return { path, labelX: data?.labelAt?.x ?? labelX, labelY: data?.labelAt?.y ?? labelY };
 }
 
 export const TransitionEdge = memo(function TransitionEdge(
@@ -230,8 +241,8 @@ const edgeTypes = { transitions: TransitionEdge };
 
 const ARIA_LABELS = {
   "node.a11yDescription.default":
-    "Enter или пробел — выбрать этап, стрелки — переместить.",
-  "node.a11yDescription.keyboardDisabled": "Enter или пробел — выбрать этап.",
+    "Enter или пробел — выбрать состояние, стрелки — переместить.",
+  "node.a11yDescription.keyboardDisabled": "Enter или пробел — выбрать состояние.",
   "node.a11yDescription.ariaLiveMessage": ({
     direction,
     x,
@@ -358,6 +369,8 @@ export function computeReadableViewport(
     maxZoom?: number;
     mobileMinZoom?: number;
     desktopMinZoom?: number;
+    /** Узел, который остаётся в окне, когда граф целиком не помещается. */
+    anchor?: GraphBounds;
   } = {},
 ): ReadableViewport {
   const safeW = Math.max(1, viewportWidth);
@@ -383,11 +396,18 @@ export function computeReadableViewport(
   const scaledH = bounds.height * zoom;
   const clippedX = scaledW > availW + 1;
   const clippedY = scaledH > availH + 1;
+  const anchor = options.anchor ?? { x: bounds.x, y: bounds.y, width: 0, height: 0 };
+  // Узел ставится в середину окна, но край графа не отходит от края окна.
+  const around = (start: number, size: number, from: number, scaled: number, pad: number, avail: number) =>
+    Math.min(
+      pad - from * zoom,
+      Math.max(pad + avail - (from * zoom + scaled), pad + avail / 2 - (start + size / 2) * zoom),
+    );
   const x = clippedX
-    ? padX - bounds.x * zoom
+    ? around(anchor.x, anchor.width, bounds.x, scaledW, padX, availW)
     : (safeW - scaledW) / 2 - bounds.x * zoom;
   const y = clippedY
-    ? topPad - bounds.y * zoom
+    ? around(anchor.y, anchor.height, bounds.y, scaledH, topPad, availH)
     : topPad + (availH - scaledH) / 2 - bounds.y * zoom;
   return {
     x: Math.round(x * 100) / 100,
@@ -401,15 +421,19 @@ export function computeReadableViewport(
 function FitOnChange({
   token,
   bounds,
+  anchor,
   flowContainerRef,
 }: {
   token: string;
   bounds: GraphBounds;
+  anchor: (GraphBounds & { id: string }) | undefined;
   flowContainerRef: RefObject<HTMLDivElement | null>;
 }) {
   const flow = useReactFlow();
   const boundsRef = useRef(bounds);
   boundsRef.current = bounds;
+  const anchorRef = useRef(anchor);
+  anchorRef.current = anchor;
   const lastSizeRef = useRef<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -423,6 +447,7 @@ function FitOnChange({
         width,
         height,
         boundsRef.current,
+        { anchor: anchorRef.current },
       );
       void flow.setViewport(
         { x: viewport.x, y: viewport.y, zoom: viewport.zoom },
@@ -473,6 +498,18 @@ function FitOnChange({
       observer?.disconnect();
     };
   }, [applyForSize, flowContainerRef, token]);
+
+  // Шаг трассы за пределами окна: сдвинуть холст к текущему этапу без смены масштаба.
+  useEffect(() => {
+    const box = anchorRef.current;
+    const { width, height } = lastSizeRef.current;
+    if (!box || width <= 0 || height <= 0) return;
+    const { x, y, zoom } = flow.getViewport();
+    const left = box.x * zoom + x;
+    const top = box.y * zoom + y;
+    if (left >= 0 && top >= 0 && left + box.width * zoom <= width && top + box.height * zoom <= height) return;
+    void flow.setCenter(box.x + box.width / 2, box.y + box.height / 2, { zoom, duration: 0 });
+  }, [anchor?.id, flow]);
   return null;
 }
 
@@ -483,7 +520,7 @@ export type StateGraphCanvasProps = {
   selection: GraphSelection | null;
   onSelect: (selection: GraphSelection | null) => void;
   trace?: TraceView | null;
-  showConditional?: boolean;
+  hideLoops?: boolean;
   positions?: Record<string, { x: number; y: number }>;
   onPositionsChange?: (
     positions: Record<string, { x: number; y: number }>,
@@ -505,7 +542,7 @@ function CanvasInner(props: StateGraphCanvasProps & { expandControl?: ReactNode 
     selection,
     onSelect,
     trace = null,
-    showConditional = true,
+    hideLoops = false,
     positions = {},
     onPositionsChange,
     fitToken = "",
@@ -520,7 +557,7 @@ function CanvasInner(props: StateGraphCanvasProps & { expandControl?: ReactNode 
         positions,
         selection,
         trace,
-        showConditional,
+        hideLoops,
       }),
     [
       projection,
@@ -529,13 +566,17 @@ function CanvasInner(props: StateGraphCanvasProps & { expandControl?: ReactNode 
       positions,
       selection,
       trace,
-      showConditional,
+      hideLoops,
     ],
   );
   const graphBounds = useMemo(
     () => computeGraphBounds(layout, positions, edges),
     [layout, positions, edges],
   );
+
+  const anchorId = (nodes.find((node) => node.data.current) ?? nodes.find((node) => node.data.initial))?.id;
+  const anchorBox = anchorId ? layout.boxes[anchorId] : undefined;
+  const anchor = anchorId && anchorBox ? { ...anchorBox, ...positions[anchorId], id: anchorId } : undefined;
 
   const selectChip = useCallback(
     (chip: EdgeChip) =>
@@ -624,6 +665,7 @@ function CanvasInner(props: StateGraphCanvasProps & { expandControl?: ReactNode 
         <FitOnChange
           token={fitToken}
           bounds={graphBounds}
+          anchor={anchor}
           flowContainerRef={flowContainerRef}
         />
         {children}

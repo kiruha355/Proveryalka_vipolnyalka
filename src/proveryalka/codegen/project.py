@@ -10,7 +10,7 @@ from . import templates
 from .explore import explore
 from .paths import safe_path
 from .render import (
-    GENERATOR, conformance_data, render_api_tests, render_readme, render_rules, render_spec,
+    GENERATOR, conformance_data, render_api_tests, render_property_tests, render_readme, render_rules, render_spec,
     render_transition_tests, to_json,
 )
 from .scope import (
@@ -122,7 +122,6 @@ def generate_project(model, provenance, target=TARGET, *, conditions=None, appli
     every_requirement = [item.id for item in model.requirements]
     transition_reqs = ordered_ids(model, [r for t in model.transitions for r in t.requirement_ids])
     trace_reqs = ordered_ids(model, [r for trace in traces for r in props[trace["property_id"]].requirement_ids] if traces else [])
-    ids = ", ".join(t.id for t in model.transitions) or "нет переходов"
 
     spec = render_spec(model, provenance)
     rules = render_rules(model, provenance)
@@ -135,23 +134,23 @@ def generate_project(model, provenance, target=TARGET, *, conditions=None, appli
         GeneratedFile("model/behavioral_model.json", to_json(model.model_dump(mode="json")).encode(), "model",
                       "Согласованная модель BehavioralModel 1.0 этой версии; её канонический SHA-256 равен spec_hash.",
                       every_requirement),
-        GeneratedFile("app/__init__.py", b'"""Generated service package."""\n', "source", "Пакет сервиса."),
+        GeneratedFile("app/__init__.py", b'"""Generated service package."""\n', "source", "Делает папку app пакетом Python."),
         GeneratedFile("app/spec.py", spec.text().encode(), "source",
-                      "Данные модели: требования, переменные с областями значений, начальное состояние, version_id и spec_hash.",
+                      "Требования, признаки процесса с допустимыми значениями и начальное состояние.",
                       every_requirement, spec.elements),
-        GeneratedFile("app/domain.py", templates.DOMAIN.encode(), "source", "Проверка типов и конечных областей значений состояния."),
+        GeneratedFile("app/domain.py", templates.DOMAIN.encode(), "source", "Проверяет, что значения признаков допустимы."),
         GeneratedFile("app/rules.py", rules.text().encode(), "source",
-                      f"Условия и одновременные присваивания переходов ({ids}); у каждого перехода указаны требования.",
+                      "Действия процесса: когда каждое разрешено и что оно меняет.",
                       transition_reqs, rules.elements),
         GeneratedFile("app/engine.py", templates.ENGINE.encode(), "source",
-                      "Применение события: проверка состояния, условие, одновременное присваивание, проверка областей."),
+                      "Выполняет действие: сверяется с условием из rules.py, затем записывает новые значения или отказывает."),
         GeneratedFile("app/config.py", (f"API_PREFIX = {api_prefix!r}\nSTORAGE = {storage!r}\n"
                                         f"APPLICATION_MODE = {application_mode!r}\n").encode(), "config",
                       "Согласованные префикс API и способ хранения состояния."),
         GeneratedFile("app/state_store.py", templates.STATE_STORE.encode(), "source",
-                      "Чтение и атомарное обновление состояния процесса."),
+                      "Хранит текущее состояние процесса."),
         GeneratedFile("app/api.py", templates.API.encode(), "source",
-                      "FastAPI: GET /model, GET /state, POST /events, POST /evaluate, POST /reset."),
+                      "Адреса сервиса на FastAPI: POST /events выполняет действие, GET /state возвращает текущее состояние, POST /reset начинает сначала, GET /model описывает процесс, POST /evaluate рассчитывает действие для переданного состояния."),
         GeneratedFile("tests/data/conformance.json", to_json(conformance_data(model, provenance, exploration, traces)).encode(), "test_data",
                       "Ожидаемые исходы переходов, недопустимые состояния и трассы TLC; вычислены по семантике модели при генерации.",
                       transition_reqs),
@@ -163,6 +162,12 @@ def generate_project(model, provenance, target=TARGET, *, conditions=None, appli
         GeneratedFile("tests/test_provenance.py", templates.PROVENANCE_TESTS.encode(), "test",
                       "Связь кода с моделью: spec_hash, состав переходов и переменных, ссылки на требования."),
     ]
+    if model.properties:
+        property_tests = render_property_tests(model)
+        files.append(GeneratedFile(
+            "tests/test_properties.py", property_tests.text().encode(), "test",
+            f"Бизнес-правила модели ({', '.join(prop.id for prop in model.properties)}) во всех достижимых состояниях сервиса.",
+            ordered_ids(model, [r for prop in model.properties for r in prop.requirement_ids]), property_tests.elements))
     if storage == "sqlite":
         files.append(GeneratedFile("tests/test_persistence.py", templates.PERSISTENCE_TESTS.encode(), "test",
                                    "Восстановление экземпляров после перезапуска и конкурентные обновления SQLite."))

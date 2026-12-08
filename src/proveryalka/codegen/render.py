@@ -3,6 +3,7 @@ import json
 from contextlib import contextmanager
 
 from ..behavior.contracts import BooleanDomain, IntegerDomain
+from . import templates
 from .explore import sequential
 from .pyexpr import comment, compile_expression, literal, markdown, one_line
 from .scope import GENERATOR_NAME, GENERATOR_VERSION, TECHNICAL_CONDITIONS
@@ -37,9 +38,15 @@ class Source:
         return "\n".join(self.lines).rstrip("\n") + "\n"
 
 
+def requirement_codes(model, requirement_ids):
+    """Коды требований R1, R2… по порядку в модели; такие же показывает интерфейс."""
+    codes = {item.id: f"R{index}" for index, item in enumerate(model.requirements, 1)}
+    return ", ".join(codes.get(identifier, identifier) for identifier in requirement_ids)
+
+
 def requirement_line(model, requirement_ids):
     texts = {item.id: item.text for item in model.requirements}
-    return "; ".join(f"{identifier}: {texts.get(identifier, '')}" for identifier in requirement_ids)
+    return "; ".join(f"{requirement_codes(model, [identifier])}. {texts.get(identifier, '')}" for identifier in requirement_ids)
 
 
 def variable_args(variable):
@@ -68,7 +75,7 @@ def render_spec(model, provenance):
     source.add("}", "", "VARIABLES = (")
     for variable in model.variables:
         with source.element("variable", variable.id, variable.name, variable.requirement_ids):
-            source.add("    " + comment(f"{variable.id} «{variable.name}» — {', '.join(variable.requirement_ids)}"),
+            source.add("    " + comment(f"{variable.name}: {requirement_codes(model, variable.requirement_ids)}"),
                        f"    Variable({variable_args(variable)}),")
     source.add(")", "", "INITIAL_STATE = {variable.id: variable.initial for variable in VARIABLES}")
     return source
@@ -76,11 +83,11 @@ def render_spec(model, provenance):
 
 def render_rules(model, provenance):
     source = Source()
-    source.add('"""Правила переходов модели: условие (guard) и одновременное присваивание (effects).',
+    source.add('"""Действия процесса. У каждого две функции: guard_* отвечает, разрешено ли действие',
+               "в состоянии s, effects_* возвращает новые значения. Признаки, которых в effects_* нет,",
+               "не меняются.",
                "",
-               "Функции effects_* читают только состояние до события `s` и возвращают новые значения",
-               "присваиваемых переменных; остальные переменные не меняются. Правила меняются только через",
-               'новую согласованную версию модели и повторную генерацию."""',
+               'Правила изменяют в модели и создают код заново."""',
                comment(f"Версия {provenance.version_id}, spec_hash {provenance.spec_hash}, {GENERATOR}"),
                "from dataclasses import dataclass",
                "from typing import Callable", "", "",
@@ -92,7 +99,7 @@ def render_rules(model, provenance):
         path = f"transitions.{transition.id}"
         source.add("")
         with source.element("transition", transition.id, transition.name, transition.requirement_ids):
-            source.add(comment(f"Переход {transition.id} «{transition.name}»"),
+            source.add(comment(f"Действие «{transition.name}»"),
                        comment(requirement_line(model, transition.requirement_ids)),
                        f"def guard_{transition.id}(s):",
                        f"    return {compile_expression(transition.guard, path=f'{path}.guard')}",
@@ -136,6 +143,30 @@ def most_changing(rows, transition):
     return max(candidates, key=lambda item: (changed(item[1]), -item[0]))[1]
 
 
+def render_property_tests(model):
+    """По одному тесту на свойство: предикат из модели, поведение из сгенерированного кода."""
+    source = Source()
+    source.add(templates.PROPERTY_TESTS.rstrip("\n"))
+    for prop in model.properties:
+        predicate = compile_expression(prop.predicate, path=f"properties.{prop.id}.predicate")
+        requirements = f" ({requirement_codes(model, prop.requirement_ids)})" if prop.requirement_ids else ""
+        rule = literal(one_line(f"{prop.name}{requirements}"))
+        source.add("", "")
+        with source.element("property", prop.id, prop.name, prop.requirement_ids):
+            source.add(comment(f"{prop.kind}: {prop.name}"))
+            source.add(comment(requirement_line(model, prop.requirement_ids)))
+            source.add(f"def test_property_{prop.id}():")
+            if prop.kind == "invariant":
+                source.add(f"    never({rule}, lambda s: not ({predicate}))")
+            elif prop.kind == "forbidden_state":
+                source.add(f"    never({rule}, lambda s: {predicate})")
+            elif prop.kind == "reachable":
+                source.add(f"    reachable({rule}, lambda s: {predicate})")
+            else:
+                source.add(f"    never({rule}, lambda s: not engine.enabled_transitions(s) and not ({predicate}))")
+    return source
+
+
 def render_transition_tests(model, exploration):
     rows = exploration.rows
     source = Source()
@@ -152,7 +183,7 @@ def render_transition_tests(model, exploration):
         assigned = [effect.variable for effect in transition.effects]
         kept = tuple(variable.id for variable in model.variables if variable.id not in assigned)
         with source.element("transition", tid, transition.name, transition.requirement_ids):
-            source.add(comment(f"{tid} «{transition.name}» — {', '.join(transition.requirement_ids)}"))
+            source.add(comment(f"Действие «{transition.name}»: {requirement_codes(model, transition.requirement_ids)}"))
             applied = most_changing(rows, transition)
             if applied is None:
                 source.add(comment(f"Среди перечисленных состояний нет такого, где условие {tid} выполнено и область не нарушена."))
@@ -320,6 +351,9 @@ def render_readme(model, provenance, verification, coverage, rules_elements, fil
            "pytest",
            "uvicorn app.api:app --port 8001",
            "```", "",
+           *(["Выполнить действие:", "", "```bash",
+              f"curl -X POST localhost:8001{api_prefix}/events -H 'Content-Type: application/json' -d '{{\"transition\": \"{model.transitions[0].id}\"}}'",
+              "```", "", "Если условие действия не выполнено, сервис отвечает 409 и состояние не меняется.", ""] if model.transitions else []),
            "## API", "",
            "| Метод | Путь | Назначение |", "|---|---|---|",
            f"| GET | `{api_prefix}/model` | Переменные, области, переходы, ссылки на требования, version_id, spec_hash |",
@@ -350,9 +384,9 @@ def render_readme(model, provenance, verification, coverage, rules_elements, fil
         ]
     for transition in model.transitions:
         assigns = ", ".join(effect.variable for effect in transition.effects) or "—"
-        out.append(f"| `{transition.id}` | {markdown(transition.name)} | {markdown(', '.join(transition.requirement_ids))} | {assigns} | `app/rules.py:{lines.get(transition.id, 1)}` |")
+        out.append(f"| `{transition.id}` | {markdown(transition.name)} | {markdown(requirement_codes(model, transition.requirement_ids))} | {assigns} | `app/rules.py:{lines.get(transition.id, 1)}` |")
     out += ["", "## Требования", ""]
-    out += [f"- **{markdown(item.id)}** — {markdown(item.text)}" for item in model.requirements]
+    out += [f"- {markdown(requirement_codes(model, [item.id]))}. {markdown(item.text)}" for item in model.requirements]
     out += ["", "## Проверка модели (TLC)", "", VERIFICATION_TEXT[verification["state"]], ""]
     if verification["properties"]:
         out += ["| Свойство | Вид | Статус | Проверка |", "|---|---|---|---|"]
@@ -366,6 +400,8 @@ def render_readme(model, provenance, verification, coverage, rules_elements, fil
             f"- `tests/test_domain.py`: типы и конечные области, {coverage['invalid_state_cases']} недопустимых состояний.",
             "- `tests/test_api.py`: HTTP API на последовательности событий и отказах.",
             f"- `tests/test_traces.py`: повтор трасс TLC через код, трасс: {coverage['trace_replays']}." if coverage["trace_replays"] else "- Трасс TLC в снимке проверки нет, файл повтора трасс не создан.",
+            f"- `tests/test_properties.py`: бизнес-правила модели во всех достижимых состояниях сервиса, правил: {len(model.properties)}. "
+            "Нарушенное правило даёт упавший тест с последовательностью событий." if model.properties else "- В модели нет бизнес-правил для проверки.",
             "- `tests/test_provenance.py`: spec_hash модели, состав переходов, переменных и ссылок на требования.", "",
             "Тесты сравнивают код с семантикой модели на перечисленных состояниях. Они не доказывают соответствие во всех состояниях и не заменяют проверку свойств: статусы свойств получены TLC в пределах его лимитов.", "",
             "## Файлы", ""]

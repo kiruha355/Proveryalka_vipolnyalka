@@ -1,7 +1,7 @@
 import { zipSync } from "fflate";
 import type { Zippable } from "fflate";
 import { sha256Hex } from "../util/sha256";
-import type { Generation } from "./contract";
+import type { Generation, Specification } from "./contract";
 import { reviewManifest } from "./manifest";
 import type { CodegenProvider } from "./provider";
 import { checkArchivePath } from "./safe-path";
@@ -97,6 +97,21 @@ export async function buildProjectArchive(
     fileName: `${manifest.project_name}-v${manifest.version_number}.zip`,
     files: review.files.length,
   };
+}
+
+/** Архив спецификации TLA+: файлы пришли одним ответом, отдельный манифест не нужен. */
+export function specificationArchive(specification: Specification): Uint8Array {
+  const entries: Zippable = Object.create(null);
+  for (const file of specification.files) {
+    const check = checkArchivePath(file.path);
+    if (!check.ok)
+      throw new ArchiveRefused("Архив не собран", [`${file.path}: ${check.reason}`]);
+    entries[`${specification.name}/${file.path}`] = [
+      new TextEncoder().encode(file.content),
+      { mtime: archiveTime(""), os: 3, attrs: REGULAR_FILE_ATTRS },
+    ];
+  }
+  return zipSync(entries);
 }
 
 /** Сохранение файла в браузере без сторонних библиотек. */

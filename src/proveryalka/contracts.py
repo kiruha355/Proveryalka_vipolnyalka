@@ -54,14 +54,20 @@ class ExtractedRequirement(Contract):
     source_refs: list[SourceRef] = Field(min_length=1)
 
 
+class SkippedFile(Contract):
+    path: str
+    reason: str
+
+
 class DocumentInfo(Contract):
     source_id: str
     filename: str
-    format: Literal["txt", "md", "docx"]
+    format: str = Field(min_length=1, max_length=16)
     media_type: str
     size_bytes: int = Field(ge=1)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     characters: int = Field(ge=1)
+    skipped: list[SkippedFile] = Field(default_factory=list)
 
 
 class DocumentUpload(Contract):
@@ -103,8 +109,6 @@ class MessageCreate(Contract):
     def one_input(self):
         if self.text is None and self.source_id is None:
             raise ValueError("Нужен текст или сохранённый источник")
-        if self.text is not None and self.source_id is not None and self.base_version_id is None:
-            raise ValueError("Сообщение с источником требует базовую версию")
         if self.question_id is not None and self.text is None:
             raise ValueError("question_id допустим только с text")
         if self.file_context is not None and (self.text is None or self.question_id is not None
@@ -201,6 +205,7 @@ class DialogueEntry(Contract):
     kind: Literal["user", "assistant"]
     text: str
     source_id: Optional[str] = None
+    attachment_source_id: Optional[str] = None
     question_id: Optional[str] = None
     status: Optional[Literal["processed", "pending", "discarded"]] = None
     questions: list[dict[str, Any]] = Field(default_factory=list)

@@ -1,3 +1,4 @@
+import { reviewHttp } from "./reviews";
 import type { ApiCapabilities, CheckVersion, MessageBody, ProveryalkaApi } from "./api";
 import { ApiError, requiresSignIn } from "./errors";
 import {
@@ -56,6 +57,7 @@ export class HttpApi implements ProveryalkaApi {
   private authEpoch = 0;
   private capabilitiesPromise: Promise<ApiCapabilities> | null = null;
 
+  readonly reviews = reviewHttp((method, path, options) => this.request(method, path, options));
   readonly repositories = repositoryHttp((method, path, options) => this.request(method, path, options));
   readonly gitConnections = gitConnectionsHttp(
     (method, path, options) => this.request(method, path, options),
@@ -183,6 +185,10 @@ export class HttpApi implements ProveryalkaApi {
     return expect(await this.request("GET", `/api/sessions/${segment(sessionId)}`, { signal }), isSessionDetail, "Сессия с историей");
   }
 
+  async deleteSession(sessionId: string) {
+    await this.request("DELETE", `/api/sessions/${segment(sessionId)}`);
+  }
+
   async sendMessage(sessionId: string, body: MessageBody, key: string, signal?: AbortSignal) {
     const payload: MessageBody = { ...body };
     return expect(await this.request("POST", `/api/sessions/${segment(sessionId)}/messages`, { body: payload, key, signal }), isRun, "Запуск агента");
@@ -207,7 +213,7 @@ export class HttpApi implements ProveryalkaApi {
     const data = expect(await response.json(), isDocumentUpload, "Загруженный документ");
     return {id: data.source.id, session_id: sessionId, filename: data.document.filename,
       media_type: data.document.media_type, size: data.document.size_bytes, status: "extracted" as const,
-      text: data.source.text, error: null};
+      text: data.source.text, error: null, skipped: data.document.skipped};
   }
 
   async createSessionFromDocument(title: string, file: File, key: string, signal?: AbortSignal) {
@@ -246,12 +252,23 @@ export class HttpApi implements ProveryalkaApi {
       isImageAnalysisRecord, "Сохранённые разборы изображения");
   }
 
-  async useImageAnalysisInDialogue(sessionId: string, sourceId: string, analysisId: string, key: string, signal?: AbortSignal) {
+  async useImageAnalysisInDialogue(
+    sessionId: string,
+    sourceId: string,
+    analysisId: string,
+    key: string,
+    signal?: AbortSignal,
+    options?: { text?: string; questionId?: string | null; baseVersionId?: string | null },
+  ) {
     const source = await this.request("POST", `${imagePath(sessionId, sourceId)}/analyses/${segment(analysisId)}/source`, { signal });
     if (typeof source !== "object" || source === null || !("id" in source) || typeof source.id !== "string") {
       throw new ApiError("malformed", "Текстовый источник разбора");
     }
-    return this.sendMessage(sessionId, { source_id: source.id }, key, signal);
+    const body: { source_id: string; text?: string; question_id?: string; base_version_id?: string } = { source_id: source.id };
+    if (options?.text) body.text = options.text;
+    if (options?.questionId) body.question_id = options.questionId;
+    if (options?.baseVersionId) body.base_version_id = options.baseVersionId;
+    return this.sendMessage(sessionId, body, key, signal);
   }
 
   async getImageProvenance(sessionId: string, ref: Pick<SourceRef, "source_id" | "start" | "end">, signal?: AbortSignal) {
@@ -424,6 +441,8 @@ export function detectCapabilities(doc: unknown): ApiCapabilities {
     sourceProvenance: "/api/sessions/{session_id}/sources/{source_id}/provenance" in paths,
     sourceAttachments: Boolean(schemas.MessageCreate?.properties && "base_version_id" in schemas.MessageCreate.properties),
     gitConnections: "/api/connections" in paths,
+    reviews: "/api/sessions/{session_id}/versions/{version_id}/reviews" in paths,
+    deleteSessions: "delete" in ((paths["/api/sessions/{session_id}"] ?? {}) as object),
     images: "/api/sessions/{session_id}/images/{source_id}/analyses/{analysis_id}/source" in paths &&
       "/api/sessions/{session_id}/sources/{source_id}/provenance" in paths,
   };

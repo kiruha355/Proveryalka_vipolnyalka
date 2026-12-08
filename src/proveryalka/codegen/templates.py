@@ -323,6 +323,71 @@ def test_requirement_references_exist():
         assert set(variable.requirement_ids) <= set(REQUIREMENTS)
 '''
 
+PROPERTY_TESTS = '''"""Бизнес-правила согласованной модели на готовом коде.
+
+Тест выполняет события сервиса во всех достижимых состояниях и ищет нарушение правила.
+Сообщение об ошибке содержит кратчайшую последовательность событий, которая приводит к нарушению.
+"""
+from collections import deque
+from functools import lru_cache
+
+import pytest
+
+from app import engine
+
+
+MAX_STATES = 20_000
+
+
+def key(state):
+    return tuple(sorted(state.items()))
+
+
+@lru_cache(maxsize=1)
+def explore():
+    """Достижимые состояния в порядке обхода в ширину, путь к каждому и признак полного перебора."""
+    initial = engine.initial_state()
+    found = [(initial, ())]
+    seen, queue = {key(initial)}, deque(found)
+    while queue:
+        state, path = queue.popleft()
+        for transition in engine.enabled_transitions(state):
+            try:
+                following = engine.apply(state, transition)
+            except engine.EffectOutOfDomain:
+                continue
+            if key(following) in seen:
+                continue
+            if len(found) == MAX_STATES:
+                return found, False
+            seen.add(key(following))
+            found.append((following, (*path, transition)))
+            queue.append(found[-1])
+    return found, True
+
+
+def incomplete():
+    pytest.skip(f"Проверено {MAX_STATES} состояний, перебор не завершён")
+
+
+def never(rule, violates):
+    found, complete = explore()
+    for state, path in found:
+        if violates(state):
+            pytest.fail(f"{rule}. События: {', '.join(path) or 'нет, нарушено начальное состояние'}. Состояние: {state}", pytrace=False)
+    if not complete:
+        incomplete()
+
+
+def reachable(rule, target):
+    found, complete = explore()
+    if any(target(state) for state, _ in found):
+        return
+    if not complete:
+        incomplete()
+    pytest.fail(f"{rule}. Ни одна последовательность событий не приводит к цели, проверено состояний: {len(found)}", pytrace=False)
+'''
+
 TRACE_TESTS = '''"""Повтор трасс TLC этой версии модели через сгенерированный код.
 
 Статус свойства определяет TLC в пределах своих лимитов, а не эти тесты. Трасса нарушения

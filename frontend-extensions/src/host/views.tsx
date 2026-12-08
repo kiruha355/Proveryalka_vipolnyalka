@@ -1,13 +1,14 @@
 import { useCallback, useMemo, useState } from "react";
 import type { ModelVersionsPort } from "../api/http";
-import type { ModelVersion, Value } from "../contracts/model";
+import type { ModelVersion } from "../contracts/model";
 import { normalizeSpec } from "../dsl/normalize";
-import { formatExpression } from "../dsl/expression-text";
+import { readableCondition, requirementLabel } from "../dsl/readable";
 import { ProjectFilesView } from "../files/components/ProjectFilesView";
 import type { ModelElementRef } from "../files/contract";
 import { StateGraphWorkspace } from "../graph/components/StateGraphWorkspace";
 import type { GraphSelection } from "../graph/flow-elements";
-import { defaultProjection, nodeKey, projectModel } from "../graph/projection";
+import { nodeKey } from "../graph/projection";
+import { exploreModel, idleActions } from "../graph/reachable";
 import { pickTraceResult } from "../graph/trace";
 import { FolderIcon, GraphIcon } from "../ui/icons";
 import type {
@@ -36,16 +37,6 @@ import {
 export const DIAGRAM_VIEW_ID = "diagram";
 export const FILES_VIEW_ID = "files";
 
-/** Последняя проекция диаграммы: секция инспектора «Этапы» описывает те же этапы. */
-let lastProjection: { versionId: string; ids: string[] } | null = null;
-
-function projectionFor(context: HostWorkspaceContext): string[] {
-  const version = context.version;
-  if (!version) return [];
-  if (lastProjection?.versionId === version.id) return lastProjection.ids;
-  return defaultProjection(normalizeSpec(version.spec));
-}
-
 function hostVersionsPort(
   context: HostWorkspaceContext,
 ): ModelVersionsPort | null {
@@ -73,9 +64,7 @@ export function DiagramView({ context }: HostViewProps) {
         : [],
     [context.versions, version],
   );
-  const [projection, setProjection] = useState<string[]>(() =>
-    projectionFor(context),
-  );
+  const [projection, setProjection] = useState<string[]>([]);
   const [edge, setEdge] = useState<{
     transitionId: string;
     edgeId: string | null;
@@ -132,24 +121,11 @@ export function DiagramView({ context }: HostViewProps) {
         context.select({ kind: "transition", id: next.transitionId });
         return;
       }
-      const values = JSON.parse(next.nodeId) as Value[];
-      if (
-        projection.length === 1 &&
-        Array.isArray(values) &&
-        values.length === 1
-      ) {
-        context.select({
-          kind: "value",
-          variable: projection[0]!,
-          value: values[0]!,
-        });
-      } else {
-        // Этап из нескольких переменных не выражается одним ElementRef ядра.
-        context.select(null);
-        setLocalNode(next.nodeId);
-      }
+      // Состояние описывает карточка под схемой, инспектор ядра для него не нужен.
+      context.select(null);
+      setLocalNode(next.nodeId);
     },
-    [context, projection],
+    [context],
   );
 
   const onTraceStepChange = useCallback(
@@ -194,10 +170,7 @@ export function DiagramView({ context }: HostViewProps) {
       showVersionPicker={false}
       showStatus={false}
       inspector="edit-only"
-      onProjectionChange={(ids) => {
-        setProjection(ids);
-        lastProjection = { versionId: version.id, ids };
-      }}
+      onProjectionChange={setProjection}
     />
   );
 }
@@ -206,7 +179,7 @@ function ruleToElement(ref: ModelElementRef): HostElementRef {
   return { kind: ref.kind, id: ref.id };
 }
 
-/** Вкладка «Файлы»: сгенерированный проект выбранной версии. */
+/** Вкладка «Файлы»: спецификация TLA+ выбранной версии и код на Python по ней. */
 export function FilesView({ context }: HostViewProps) {
   const source = projectFilesSource();
   const { focus } = useProjectFilesState();
@@ -216,6 +189,10 @@ export function FilesView({ context }: HostViewProps) {
     <ProjectFilesView
       provider={source.provider}
       currentVersion={context.version}
+      sessionId={context.session?.id ?? null}
+      onApprove={context.approveVersion}
+      propertyName={(id) => context.version?.spec.properties.find((property) => property.id === id)?.name ?? id}
+      requirementCode={(id) => (context.version ? requirementLabel(context.version.spec, id) : id)}
       focus={focus}
       onFocusChange={setProjectFocus}
       onAskFile={context.discussFile ? (generation, entry)=>context.discussFile!({generation_id:generation.generation_id,version_id:generation.version_id,version_number:generation.version_number,path:entry.path,sha256:entry.sha256}) : undefined}
@@ -230,117 +207,26 @@ export function FilesView({ context }: HostViewProps) {
   );
 }
 
-/** Секция инспектора «Этапы»: где на диаграмме выбранный переход или этап. */
-export function StageSection({ context }: HostViewProps) {
-  const version = context.version;
+function idleReason(context: HostWorkspaceContext) {
   const element = context.selection.element;
-  if (!version || !element) return null;
-  const ids = projectionFor(context);
-  const spec = normalizeSpec(version.spec);
-  const result = projectModel(spec, ids);
-  if (!result.ok) return <p className="pv-note">{result.reason}</p>;
-  const projection = result.projection;
-  const labels = new Map(projection.nodes.map((node) => [node.id, node.label]));
-  const names = new Map(
-    spec.transitions.map((transition) => [transition.id, transition.name]),
+  if (!context.version || element?.kind !== "transition") return null;
+  const spec = normalizeSpec(context.version.spec);
+  const reach = exploreModel(spec);
+  const found = reach && idleActions(spec, reach).find((item) => item.transition.id === element.id);
+  return found ? { spec, missing: found.missing } : null;
+}
+
+/** Секция инспектора: почему выбранное действие ни разу не выполняется. */
+export function IdleSection({ context }: HostViewProps) {
+  const reason = idleReason(context);
+  if (!reason) return null;
+  return (
+    <p className="pv-root">
+      {reason.missing.length > 0
+        ? `Не наступает условие ${reason.missing.map((part) => `«${readableCondition(reason.spec, part)}»`).join(", ")}. В модели нет действия, которое к нему приводит.`
+        : "Части условия наступают только по отдельности."}
+    </p>
   );
-
-  if (element.kind === "transition") {
-    const edges = projection.edges.filter(
-      (item) => item.transitionId === element.id,
-    );
-    if (edges.length === 0) {
-      return (
-        <p className="pv-note pv-root">
-          Условие ложно на каждом этапе {ids.join(" × ") || ""}: на диаграмме
-          стрелки нет.
-        </p>
-      );
-    }
-    const sources = new Set(edges.map((item) => item.source));
-    const everywhere = projection.nodes
-      .filter((node) => !node.outOfDomain)
-      .every((node) => sources.has(node.id));
-    return (
-      <div className="pv-root pv-stage-section">
-        {everywhere && ids.length > 0 && (
-          <p className="pv-note">
-            Срабатывает на любом этапе: условие не зависит от {ids.join(", ")}.
-          </p>
-        )}
-        <ul>
-          {edges.map((item) => (
-            <li key={item.id}>
-              {labels.get(item.source)} →{" "}
-              {item.selfLoop ? "тот же этап" : labels.get(item.target)}
-              {item.guardResidual && (
-                <>
-                  , если <code>{formatExpression(item.guardResidual)}</code>
-                </>
-              )}
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  }
-
-  if (
-    element.kind === "value" &&
-    ids.length === 1 &&
-    ids[0] === element.variable
-  ) {
-    const nodeId = nodeKey({ [element.variable]: element.value }, ids);
-    const outgoing = projection.edges.filter((item) => item.source === nodeId);
-    const incoming = projection.edges.filter(
-      (item) => item.target === nodeId && !item.selfLoop,
-    );
-    const describe = (transitionId: string) =>
-      names.get(transitionId) ?? transitionId;
-    return (
-      <div className="pv-root pv-stage-section">
-        <dl className="pv-rows">
-          <div className="pv-row">
-            <dt>Выходы</dt>
-            <dd>
-              {outgoing.length === 0
-                ? "нет"
-                : outgoing
-                    .map(
-                      (item) =>
-                        `${describe(item.transitionId)} → ${item.selfLoop ? "тот же этап" : labels.get(item.target)}${item.guardResidual ? ` (если ${formatExpression(item.guardResidual)})` : ""}`,
-                    )
-                    .join("; ")}
-            </dd>
-          </div>
-          <div className="pv-row">
-            <dt>Входы</dt>
-            <dd>
-              {incoming.length === 0
-                ? "нет"
-                : incoming
-                    .map(
-                      (item) =>
-                        `${describe(item.transitionId)} ← ${labels.get(item.source)}`,
-                    )
-                    .join("; ")}
-            </dd>
-          </div>
-          {projection.hiddenVariables.length > 0 && (
-            <div className="pv-row">
-              <dt>Не зафиксированы</dt>
-              <dd>
-                {projection.hiddenVariables
-                  .map((variable) => variable.id)
-                  .join(", ")}
-              </dd>
-            </div>
-          )}
-        </dl>
-      </div>
-    );
-  }
-  return null;
 }
 
 /** Секция инспектора «Где реализовано»: строки сгенерированного проекта для элемента модели. */
@@ -409,21 +295,11 @@ export const workspaceViews: HostWorkspaceView[] = [
 
 export const inspectorSections: HostInspectorSection[] = [
   {
-    id: "diagram-stages",
-    label: "Этапы",
+    id: "diagram-idle",
+    label: "Почему действие не выполняется",
     order: 40,
-    matches: (context) => {
-      const element = context.selection.element;
-      if (!context.version || !element) return false;
-      if (element.kind === "transition") return true;
-      const ids = projectionFor(context);
-      return (
-        element.kind === "value" &&
-        ids.length === 1 &&
-        ids[0] === element.variable
-      );
-    },
-    component: StageSection,
+    matches: (context) => idleReason(context) !== null,
+    component: IdleSection,
   },
   {
     id: "implementation",

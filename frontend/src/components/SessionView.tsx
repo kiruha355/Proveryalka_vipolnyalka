@@ -266,6 +266,7 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
         go({modelId: created.model_id, version: created.number, check: undefined, property: undefined, step: undefined});
         return created;
       } : undefined,
+      approveVersion: version ? () => workspace.approve(version) : undefined,
       selectVersion: (versionId) => {
         const target = workspace.versions.find((v) => v.id === versionId);
         if (!target || target.id === version?.id) return;

@@ -67,14 +67,23 @@ def test_assumption_requires_explicit_decision_and_is_not_left_pending(source, d
     assert bool(second.analysis.requirements) == (decision == "confirmed")
 
 
-def test_unrelated_question_and_repeated_question_are_rejected(source):
+def test_answer_to_one_question_does_not_close_another_and_repeats_are_ignored(source):
     first = build_state([source], draft([], [question(), question("Кто отменяет запись?")]), None, None, 5)
     answer = Source(id="answer1", session_id=source.session_id, text="Да.")
     unrelated = draft([], resolutions=[{"question_id": first.questions[1].id, "decision": "answered", "quote": "Да."}])
-    with pytest.raises(ValueError, match="другому"):
-        build_state([source, answer], unrelated, first, first.questions[0].id, 5)
-    with pytest.raises(ValueError, match="уже был задан"):
-        build_state([source, answer], draft([], [question()]), first, None, 5)
+    state = build_state([source, answer], unrelated, first, first.questions[0].id, 5)
+    assert [item.status for item in state.questions] == ["open", "open"]
+    assert build_state([source, answer], draft([], [question()]), first, None, 5).questions == first.questions
+
+
+def test_one_message_closes_two_questions_only_with_separate_quotes(source):
+    first = build_state([source], draft([], [question(), question("Кто отменяет запись?")]), None, None, 5)
+    answer = Source(id="answer1", session_id=source.session_id, text="Да, можно. Отменяет клиент.")
+    for quotes, expected in ((("Да, можно.", "Отменяет клиент."), "answered"), ((answer.text, "Отменяет клиент."), "open")):
+        closing = draft([], resolutions=[{"question_id": item.id, "decision": "answered", "quote": quote}
+                                         for item, quote in zip(first.questions, quotes)])
+        state = build_state([source, answer], closing, first, first.questions[0].id, 5)
+        assert [item.status for item in state.questions] == ["answered", expected]
 
 
 def test_correction_keeps_old_source_and_new_identity_across_next_turn(source):
@@ -244,3 +253,27 @@ def test_provider_failure_preserves_pending_turn(tmp_path, monkeypatch):
         assert await dialogue.load_pending(session) is None
 
     asyncio.run(scenario())
+
+
+def test_filling_unknown_initial_value_does_not_require_new_requirement():
+    from proveryalka.agent.analysis import Variable
+    from proveryalka.agent.formalization import validate_revision
+
+    req = SimpleNamespace(id="req_1")
+    old_var = Variable(id="approved", name="Согласована", requirement_ids=["req_1"],
+                       domain={"kind": "boolean"}, initial_value=None, quote="Заявка согласована")
+    filled_var = old_var.model_copy(update={"initial_value": False})
+    overwritten = filled_var.model_copy(update={"initial_value": True})
+
+    # While no complete model version exists yet (behavior is None), refining draft expressions is allowed.
+    draft_previous = SimpleNamespace(behavior=None, requirements=[req], variables=[filled_var], events=[], properties=[])
+    validate_revision({"variables": [overwritten], "events": [], "properties": []}, draft_previous, [req], ())
+
+    # Once a model exists, filling a previously unknown (None) field is still allowed.
+    built_with_none = SimpleNamespace(behavior=object(), requirements=[req], variables=[old_var], events=[], properties=[])
+    validate_revision({"variables": [filled_var], "events": [], "properties": []}, built_with_none, [req], ())
+
+    # Silently overwriting an already-defined field of a built model without changing requirements is rejected.
+    built_defined = SimpleNamespace(behavior=object(), requirements=[req], variables=[filled_var], events=[], properties=[])
+    with pytest.raises(ValueError, match="Выражения изменены без изменения требования: approved"):
+        validate_revision({"variables": [overwritten], "events": [], "properties": []}, built_defined, [req], ())

@@ -11,7 +11,7 @@ from ..behavior.expressions import BinaryExpression, LiteralExpression, UnaryExp
 
 GENERATOR_NAME = "proveryalka-codegen"
 # Меняется при любом изменении выдаваемых файлов; входит в происхождение каждого файла.
-GENERATOR_VERSION = "1.1.0"
+GENERATOR_VERSION = "1.3.0"
 TARGET = "python-fastapi"
 TECHNICAL_CONDITIONS = {
     "language": "python",
@@ -115,5 +115,7 @@ def check_supported(model, target=TARGET):
         issues += expression_issues(transition.guard, f"transitions.{transition.id}.guard")
         for index, effect in enumerate(transition.effects):
             issues += expression_issues(effect.value, f"transitions.{transition.id}.effects[{index}].value")
+    for prop in model.properties:
+        issues += expression_issues(prop.predicate, f"properties.{prop.id}.predicate")
     if issues:
         raise UnsupportedModel(issues)

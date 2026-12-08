@@ -139,7 +139,7 @@ describe("UX [9] + F07: version checks discovery and direct check links", () => 
     expect(await screen.findByText("Модели не загружены")).toBeVisible();
     expect(screen.getByRole("button", { name: "Модель и проверка" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
-    expect(await screen.findByRole("button", { name: "Проверить версию 3" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Проверить правила" })).toBeVisible();
     expect(await screen.findByRole("list", { name: "Проверяемые правила" })).toBeVisible();
     const current = new URL(window.location.href);
     const sameRun = current.hash.replace(/&step=\d+/, "") + "&step=1";
@@ -291,7 +291,7 @@ describe("UX [5]: ModelView manual version warning and explicit guard diff", () 
     render(<App initialApi={api} />);
 
     const diff = await screen.findByRole("region", { name: "Изменения относительно версии 1" });
-    expect(diff.textContent).toContain("approved = true → approved = true и status = Approved");
+    expect(diff.textContent).toContain("Согласована: да → Согласована: да и Статус заявки: Approved");
     expect(diff.textContent).not.toContain("также условие");
     expect(screen.queryByText(/Агент (уточняет модель|предложил версию)/)).toBeNull();
     expect(screen.queryByText(/новая версия появится/)).toBeNull();
@@ -484,6 +484,28 @@ describe("F05 + F06: cancel races and check report fetch retry", () => {
     expect(result.current.lastAgentRun?.run?.state).toBe("completed");
   });
 
+  it("ignores a cancel failure that arrives after the agent run finished", async () => {
+    const api = makeApi();
+    let rejectCancel!: (error: Error) => void;
+    let finishStream!: () => void;
+    api.sendMessage = vi.fn(async (): Promise<Run> => ({
+      run_id: "agent_done", session_id: sid, state: "running", version_id: null, error_code: null,
+    }));
+    api.cancelRun = vi.fn(() => new Promise<Run>((_, reject) => { rejectCancel = reject; }));
+    api.streamEvents = async function* (id) {
+      await new Promise<void>((resolve) => { finishStream = resolve; });
+      yield runEvent(id, "run_finished");
+    };
+    const { result } = renderHook(() => useSessionWorkspace({ api, capabilities: baseCaps, sessionId: sid }));
+    await act(async () => { await result.current.sendMessage("Сообщение", null); });
+    act(() => { void result.current.cancelAgent(); });
+    await act(async () => finishStream());
+    await waitFor(() => expect(result.current.activeAgentRun).toBeNull());
+    await act(async () => rejectCancel(new ApiError("network", "Late failure")));
+    expect(result.current.lastAgentRun?.cancelError ?? null).toBeNull();
+    expect(result.current.send.error).toBeNull();
+  });
+
   it("keeps a completed check terminal while GET requests are pending and a stale cancel response arrives", async () => {
     const api = makeApi();
     const version = (await api.listVersions("demo_m_order"))[0]!;
@@ -581,24 +603,25 @@ describe("F05 + F06: cancel races and check report fetch retry", () => {
 });
 
 describe("UX [2] + [12]: pre-session file validation and friendly error messages", () => {
-  it("rejects PDF before calling createSession and displays friendly Russian message without raw HTTP 415 code", async () => {
+  it("sends any file to text extraction and pictures to image analysis from the same button", async () => {
     const api = makeApi();
-    const createSession = vi.fn<ProveryalkaApi["createSession"]>();
-    const uploadDocument = vi.fn<NonNullable<ProveryalkaApi["uploadDocument"]>>();
-    api.createSession = createSession;
+    api.createSession = vi.fn<ProveryalkaApi["createSession"]>(async ({ title }) => ({ id: "s_1", title, mode: "analyzer", created_at: "2026-11-21T00:00:00Z" }));
+    const uploadDocument = vi.fn<NonNullable<ProveryalkaApi["uploadDocument"]>>().mockRejectedValue(
+      new ApiError("http", "Archive is protected", { status: 422, code: "DOCUMENT_ENCRYPTED" }));
+    const uploadImage = vi.fn<NonNullable<ProveryalkaApi["uploadImage"]>>().mockRejectedValue(
+      new ApiError("http", "Broken", { status: 422, code: "IMAGE_INVALID" }));
     api.uploadDocument = uploadDocument;
+    api.uploadImage = uploadImage;
 
-    const { container } = render(<NewChat api={api} capabilities={baseCaps} onCreated={vi.fn()} />);
+    const { container } = render(<NewChat api={api} capabilities={{ ...baseCaps, images: true }} onCreated={vi.fn()} />);
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
-    const pdf = new File(["%PDF-1.4"], "spec.pdf", { type: "application/pdf" });
-    fireEvent.change(fileInput, { target: { files: [pdf] } });
-
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("Формат PDF не поддерживается. Выберите файл TXT, MD или DOCX.");
-    expect(alert.textContent).not.toContain("HTTP 415");
-    expect(alert.textContent).not.toContain("UNSUPPORTED_DOCUMENT");
-    expect(createSession).not.toHaveBeenCalled();
-    expect(uploadDocument).not.toHaveBeenCalled();
+    expect(fileInput.accept).toBe("");
+    fireEvent.change(fileInput, { target: { files: [new File(["PK"], "project.zip")] } });
+    expect((await screen.findByRole("alert")).textContent).toContain("Файл защищён паролем");
+    expect(uploadDocument).toHaveBeenCalledTimes(1);
+    fireEvent.change(fileInput, { target: { files: [new File(["x"], "scheme.PNG")] } });
+    await waitFor(() => expect(uploadImage).toHaveBeenCalledTimes(1));
+    expect(uploadDocument).toHaveBeenCalledTimes(1);
   });
 
   it("does not reuse an empty session created for a previously rejected file", async () => {
@@ -643,7 +666,7 @@ describe("UX [2] + [12]: pre-session file validation and friendly error messages
 
   it("formats server UNSUPPORTED_DOCUMENT errors cleanly without raw HTTP 415 text", () => {
     const message = describeError(new ApiError("http", "Supported documents: .txt, .md, .docx", { status: 415, code: "UNSUPPORTED_DOCUMENT" }));
-    expect(message).toContain("TXT, MD или DOCX");
+    expect(message).toContain("архивы ZIP или TAR");
     expect(message).not.toContain("HTTP 415");
     expect(message).not.toContain("UNSUPPORTED_DOCUMENT");
   });

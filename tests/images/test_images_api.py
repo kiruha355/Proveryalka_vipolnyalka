@@ -10,7 +10,6 @@ from PIL import Image, PngImagePlugin
 from proveryalka.agent.errors import AgentError
 from proveryalka.images.dto import ImageAnalysisCreate
 from proveryalka.images.ingest import ImageLimits
-from proveryalka.services import ServiceError
 from image_helpers import analyze, image_bytes, testapp, upload
 
 
@@ -164,19 +163,23 @@ def test_recovery_and_concurrency(client, provider, store):
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
         original = provider.analyze
+        started = 0
         async def blocked(png):
+            nonlocal started
+            started += 1
             entered.set()
             await release.wait()
             return await original(png)
         provider.analyze = blocked
         first = asyncio.create_task(service.analyze(client.sid, source["id"], ImageAnalysisCreate(), "first"))
         await entered.wait()
-        with pytest.raises(ServiceError) as error:
-            await service.analyze(client.sid, source["id"], ImageAnalysisCreate(), "second")
-        assert error.value.status == 429
+        others = [asyncio.create_task(service.analyze(client.sid, source["id"], ImageAnalysisCreate(), key))
+                  for key in ("second", "third")]
+        await asyncio.sleep(0.1)
+        assert started == service.limits.parallel
         release.set()
-        await first
-        assert service.active == 0
+        # Лишние разборы ждут очереди и завершаются без ошибки.
+        assert len(await asyncio.gather(first, *others)) == 3
     asyncio.run(scenario())
     service.store.reserve(source["id"], {"region": None}, "abandoned")
     service.store.recover()

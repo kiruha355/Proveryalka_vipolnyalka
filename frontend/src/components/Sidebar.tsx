@@ -1,8 +1,8 @@
-import { useMemo } from "react";
+import { useMemo, type Ref } from "react";
 import type { Session } from "../api/types";
 import type { Loadable } from "../state/types";
 import { ErrorNotice } from "./Notice";
-import { Chat, Menu, Plug, Plus } from "./icons";
+import { Chat, Menu, Plug, Plus, Trash } from "./icons";
 import { InterfaceUpdate } from "./InterfaceUpdate";
 import { AccountMenu } from "./auth/AccountMenu";
 import type { WorkspaceAccount } from "../app/AuthGate";
@@ -13,7 +13,9 @@ interface Props {
   sessions: Loadable<Session[]>;
   currentId: string | null;
   onSelect(id: string): void;
+  onDelete?(session: Session): void;
   onNew(): void;
+  newChatRef?: Ref<HTMLButtonElement>;
   onRetry(): void;
   connectionLabel: string;
   connectionTone: "ok" | "demo" | "error" | "pending";
@@ -62,11 +64,11 @@ export function Sidebar(props: Props) {
           <Menu />
         </button>
         {open ? (
-          <button type="button" className="button button--soft sidebar__new" onClick={props.onNew}>
+          <button ref={props.newChatRef} type="button" className="button button--soft sidebar__new" onClick={props.onNew}>
             <Plus size={16} /> Новый чат
           </button>
         ) : (
-          <button type="button" className="icon-button" onClick={props.onNew} aria-label="Новый чат" title="Новый чат">
+          <button ref={props.newChatRef} type="button" className="icon-button" onClick={props.onNew} aria-label="Новый чат" title="Новый чат">
             <Plus />
           </button>
         )}
@@ -85,13 +87,19 @@ export function Sidebar(props: Props) {
               <h2 className="sidebar__day">{group.label}</h2>
               <ul>
                 {group.items.map((session) => (
-                  <li key={session.id}>
+                  <li key={session.id} className="session-row">
                     <button type="button" className="session-link" aria-current={session.id === props.currentId ? "page" : undefined}
                       onClick={() => props.onSelect(session.id)}>
                       <Chat size={16} />
                       <span className="session-link__title">{session.title}</span>
                       <span className="session-link__time">{time(session.created_at)}</span>
                     </button>
+                    {props.onDelete && (
+                      <button type="button" className="icon-button session-delete" title="Удалить чат"
+                        aria-label={`Удалить чат «${session.title}»`} onClick={() => props.onDelete?.(session)}>
+                        <Trash size={16} />
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>

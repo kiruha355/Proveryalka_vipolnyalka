@@ -166,6 +166,12 @@ def create_app(
     def get_session(session_id: str):
         return adapter.call("get_session", session_id=session_id)
 
+    @app.delete("/api/sessions/{session_id}", status_code=204, response_class=Response,
+                responses={code: errors[code] for code in (404, 409, 422, 503)})
+    def delete_session(session_id: str):
+        adapter.call("delete_session", session_id=session_id)
+        return Response(status_code=204)
+
     @app.post("/api/sessions/{session_id}/sources", response_model=Source, status_code=201, responses=errors)
     def create_source(session_id: str, body: TextSourceCreate,
                       idempotency_key: str = Header(min_length=1, max_length=128)):
@@ -182,7 +188,7 @@ def create_app(
             return app.state.images.store.provenance(session_id, source_id)
 
     def document_body(**fields):
-        properties = {"file": {"type": "string", "format": "binary", "description": ".txt, .md (UTF-8) или .docx"}, **fields}
+        properties = {"file": {"type": "string", "format": "binary", "description": "Документ Office или OpenDocument, PDF, RTF, HTML, письмо, текстовый файл или архив ZIP, TAR, GZ, BZ2, XZ"}, **fields}
         return {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
             "type": "object", "required": list(properties), "properties": properties,
         }}}}}
@@ -339,6 +345,8 @@ def create_app(
         router = create_codegen_router(store, codegen_settings or CodegenSettings.from_env(), codegen_sandbox, codegen_planner)
         app.state.codegen = router.codegen
         app.include_router(router)
+        from .specification import create_specification_router
+        app.include_router(create_specification_router(store, app.state.codegen))
         from ..images import create_images_router
         images_router = create_images_router(store, image_limits, image_provider)
         app.state.images = images_router.images

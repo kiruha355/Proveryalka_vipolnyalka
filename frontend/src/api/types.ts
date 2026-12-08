@@ -316,6 +316,8 @@ export interface Analysis {
   missing_information: string[];
   behavior: BehavioralModel | null;
   model_issues: ModelIssue[];
+  variables?: { id: string; name: string }[];
+  events?: { id: string; name: string }[];
 }
 
 export interface AppliedCorrection {
@@ -365,6 +367,8 @@ export interface VerificationOutcome {
 }
 
 // Normalized document source. HttpApi maps the public {source, document} DTO.
+export interface SkippedFile { path: string; reason: string }
+
 export interface DocumentSource {
   id: string;
   session_id: string;
@@ -375,6 +379,7 @@ export interface DocumentSource {
   /** Extracted plain text; null when extraction failed. */
   text: string | null;
   error: { code: string; message: string } | null;
+  skipped?: SkippedFile[];
 }
 
 export interface ReadyInfo {
@@ -385,7 +390,7 @@ export interface ReadyInfo {
 }
 
 export interface DocumentInfo {
-  source_id: string; filename: string; format: "txt" | "md" | "docx";
+  source_id: string; filename: string; format: string; skipped?: SkippedFile[];
   media_type: string; size_bytes: number; sha256: string; characters: number;
 }
 export interface DocumentUpload { source: Source; document: DocumentInfo }
@@ -393,7 +398,7 @@ export interface FileContextRef {generation_id: string; version_id: string; path
 export interface DialogueEntry {
   file_context?: FileContextRef | null;
   id: string; sequence: number; created_at: string; kind: "user" | "assistant"; text: string;
-  source_id?: string | null; question_id?: string | null; status?: "processed" | "pending" | "discarded" | null;
+  source_id?: string | null; attachment_source_id?: string | null; question_id?: string | null; status?: "processed" | "pending" | "discarded" | null;
   questions?: Question[];
 }
 export interface DialogueView {

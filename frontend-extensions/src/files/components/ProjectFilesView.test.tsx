@@ -28,6 +28,9 @@ const supportedConditions = {
   integrations: [],
 };
 
+const openSandbox = async () =>
+  userEvent.click(await screen.findByText("Тесты кода и сравнение с репозиторием"));
+
 async function currentProvider() {
   const provider = createRecordedCodegenProvider();
   const available = await provider.status();
@@ -40,7 +43,7 @@ async function currentProvider() {
 }
 
 describe("project viewer реального контракта", () => {
-  it("показывает manifest/строки/модель/pytest с явным recording provenance", async () => {
+  it("показывает код, связь строк с моделью и по запросу результаты тестов", async () => {
     const onSelect = vi.fn();
     render(
       <ProjectFilesView
@@ -50,7 +53,6 @@ describe("project viewer реального контракта", () => {
         onRuleSelect={onSelect}
       />,
     );
-    expect(await screen.findByText(/Версия.*файлов/)).toBeInTheDocument();
     const content = await screen.findByLabelText("Содержимое app/rules.py");
     expect(content.querySelector('[data-line="34"]')).toHaveClass("is-marked");
     expect(
@@ -62,8 +64,10 @@ describe("project viewer реального контракта", () => {
     expect(onSelect).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "transition", id: "Cancel" }),
     );
+    expect(screen.queryByText(/пройдено 79 из 79/)).toBeNull();
+    await openSandbox();
     expect(await screen.findByText(/пройдено 79 из 79/)).toBeInTheDocument();
-    expect(screen.getByText(/^TLC: holds/)).toBeVisible();
+    expect(screen.queryByText(/Код создан/)).toBeNull();
   });
   it("требует явного подтверждения после VERIFICATION_REQUIRED и не запускает тесты автоматически", async () => {
     const p = await currentProvider();
@@ -91,20 +95,19 @@ describe("project viewer реального контракта", () => {
           acknowledged: true,
         },
       });
-    render(<ProjectFilesView provider={p} currentVersion={version} />);
-    await screen.findByText(/ещё нет сгенерированного/);
-    expect(screen.getByText(/Утверждённая версия .*TLC: violated/)).toBeVisible();
+    render(<ProjectFilesView provider={p} currentVersion={version} propertyName={() => "Отменённая не исполняется"} />);
+    expect(await screen.findByText(/Проверка нашла нарушение правила/)).toBeVisible();
     await userEvent.click(
-      screen.getByRole("button", { name: "Создать проект" }),
+      screen.getByRole("button", { name: "Создать код" }),
     );
-    expect(await screen.findByText("R: PROPERTY_VIOLATED")).toBeInTheDocument();
+    expect(await screen.findByText("Отменённая не исполняется: нарушено")).toBeInTheDocument();
     expect(p.createGeneration).toHaveBeenCalledTimes(1);
     await userEvent.click(
       screen.getByRole("button", {
-        name: "Создать с текущими результатами TLC",
+        name: "Всё равно создать код",
       }),
     );
-    expect(await screen.findByText(/^TLC: violated/)).toBeVisible();
+    expect(await screen.findByText(/Код создан по модели, в которой проверка нашла нарушение/)).toBeVisible();
     expect(p.createGeneration).toHaveBeenLastCalledWith(
       version,
       expect.objectContaining({
@@ -116,7 +119,6 @@ describe("project viewer реального контракта", () => {
       expect.any(AbortSignal),
     );
     expect(p.startTestRun).not.toHaveBeenCalled();
-    expect(await screen.findByText(/пройдено 79 из 79/)).toBeInTheDocument();
   });
   it("не превращает pending counts в нули и позволяет отменить тесты", async () => {
     const p = createRecordedCodegenProvider();
@@ -138,7 +140,7 @@ describe("project viewer реального контракта", () => {
       .fn()
       .mockResolvedValue({ ...pending, status: "cancelled" });
     render(<ProjectFilesView provider={p} currentVersion={version} />);
-    await screen.findByText(/Версия.*файлов/);
+    await openSandbox();
     await screen.findByText("не запускались");
     await userEvent.click(
       screen.getByRole("button", { name: "Запустить тесты" }),
@@ -157,7 +159,7 @@ describe("project viewer реального контракта", () => {
     });
     render(<ProjectFilesView provider={p} currentVersion={version} />);
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      /не совпадает с manifest/,
+      /не прошло проверку целостности/,
     );
   });
   it("не смешивает файлы после смены версии и запоздалого ответа", async () => {
@@ -177,7 +179,7 @@ describe("project viewer реального контракта", () => {
         currentVersion={{ ...version, id: "v_other", number: 88 }}
       />,
     );
-    await screen.findByText(/ещё нет сгенерированного/);
+    await screen.findByRole("form", { name: "Код на Python" });
     await act(async () => {
       resolve({ bytes: new TextEncoder().encode("LATE"), sha256Header: null });
     });
@@ -192,25 +194,31 @@ describe("project viewer реального контракта", () => {
     });
     render(<ProjectFilesView provider={p} currentVersion={version} />);
     expect(await screen.findByText(/не подключён/)).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Создать проект" }),
-    ).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Создать код" })).toBeNull();
   });
-  it("версия без подтверждения не генерируется", async () => {
-    render(
-      <ProjectFilesView
-        provider={createRecordedCodegenProvider()}
-        currentVersion={{ ...version, approved: false }}
-      />,
-    );
-    await screen.findByText(/Версия.*файлов/);
-    await userEvent.click(screen.getByRole("button", { name: "Новая генерация…" }));
-    expect(
-      screen.getByRole("button", { name: "Создать проект" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByText(/Подтверждение не является результатом TLC/),
-    ).toBeInTheDocument();
+  it("согласует модель вместе с созданием кода и не создаёт код после отказа", async () => {
+    const p = await currentProvider();
+    p.listGenerations = async () => [];
+    p.createGeneration = vi.fn(async () => g);
+    const onApprove = vi.fn()
+      .mockRejectedValueOnce(new ApiError(503, "STORAGE_UNAVAILABLE", "Хранилище недоступно"))
+      .mockResolvedValueOnce(undefined);
+    render(<ProjectFilesView provider={p} currentVersion={{ ...version, approved: false }} onApprove={onApprove} />);
+    const create = await screen.findByRole("button", { name: "Согласовать модель и создать код" });
+    expect(screen.getByText(/отменить согласование нельзя/)).toBeVisible();
+    await userEvent.click(create);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Хранилище недоступно");
+    expect(p.createGeneration).not.toHaveBeenCalled();
+    await userEvent.click(create);
+    expect(await screen.findByRole("tree")).toBeVisible();
+    expect(onApprove).toHaveBeenCalledTimes(2);
+    expect(p.createGeneration).toHaveBeenCalledTimes(1);
+  });
+  it("без права согласовать код не создаётся", async () => {
+    const p = await currentProvider();
+    p.listGenerations = async () => [];
+    render(<ProjectFilesView provider={p} currentVersion={{ ...version, approved: false }} />);
+    expect(await screen.findByRole("button", { name: "Согласовать модель и создать код" })).toBeDisabled();
   });
   it("разделитель сохраняет размер, ограничивает Home/End и работает при запрете localStorage", async () => {
     localStorage.clear();
@@ -264,135 +272,62 @@ it("сохраняет комбинацию и режим после отказ�
     .mockResolvedValueOnce(created);
   render(<ProjectFilesView provider={p} currentVersion={version} />);
 
-  const picker = await screen.findByRole("combobox", { name: "Генерация" });
-  expect(screen.queryByRole("form", { name: "Технические условия" })).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "Новая генерация…" }));
-  const form = within(screen.getByRole("form", { name: "Технические условия" }));
-  expect(form.getByText(/Утверждённая версия .*TLC: holds/)).toBeVisible();
-  expect(form.getByText("python-fastapi")).toBeVisible();
-  expect(form.getByRole("combobox", { name: "Язык" })).toHaveValue("python");
-  expect(form.getByRole("combobox", { name: "Платформа" })).toHaveValue("fastapi");
-  expect(form.getByText(/Внешние интеграции пока не поддерживаются/)).toBeVisible();
-  const storage = form.getByRole("combobox", { name: "Хранилище" });
-  const prefix = form.getByRole("combobox", { name: "Префикс API" });
-  const mode = form.getByRole("radio", { name: "Прикладной проект с агентом" });
+  await screen.findByRole("tree");
+  expect(screen.queryByRole("form", { name: "Код на Python" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Создать заново" }));
+  const form = within(screen.getByRole("form", { name: "Код на Python" }));
+  await userEvent.click(form.getByText("Другие настройки"));
+  // Язык и платформа поддерживаются в одном варианте, выбирать нечего.
+  expect(form.queryByRole("combobox", { name: "Язык" })).toBeNull();
+  const storage = form.getByRole("combobox", { name: "Где хранить данные" });
+  const prefix = form.getByRole("combobox", { name: "Префикс адресов API" });
+  const mode = form.getByRole("radio", { name: "Правила модели и прикладной план агента" });
   await userEvent.selectOptions(storage, "sqlite");
   await userEvent.selectOptions(prefix, "/api/v1");
   await userEvent.click(mode);
-  await userEvent.click(form.getByRole("button", { name: "Создать проект" }));
+  await userEvent.click(form.getByRole("button", { name: "Создать код" }));
   expect(await form.findByRole("alert")).toHaveTextContent("storage: SQLite временно недоступен");
   expect(storage).toHaveValue("sqlite");
   expect(prefix).toHaveValue("/api/v1");
   expect(mode).toBeChecked();
-  await userEvent.click(form.getByRole("button", { name: "Создать проект" }));
-  await waitFor(() => expect(picker).toHaveValue(created.generation_id));
+  await userEvent.click(form.getByRole("button", { name: "Создать код" }));
+  await waitFor(() => expect(screen.queryByRole("form", { name: "Код на Python" })).toBeNull());
   expect(p.createGeneration).toHaveBeenLastCalledWith(version, {
     target: "python-fastapi",
     applicationMode: "agent",
     technicalConditions: conditions,
     allowUnverified: false,
   }, expect.any(String), expect.any(AbortSignal));
-  expect(within(picker).getByRole("option", {
-    name: /Версия .*Прикладной проект с агентом.*\/api\/v1.*sqlite.*Без интеграций/,
-  })).toBeInTheDocument();
-  expect(screen.queryByRole("form", { name: "Технические условия" })).toBeNull();
-  await userEvent.selectOptions(picker, g.generation_id);
-  await screen.findByLabelText("Содержимое app/__init__.py");
-  expect(p.readFile).toHaveBeenLastCalledWith(g.generation_id, "app/__init__.py", expect.any(AbortSignal));
+  await screen.findByLabelText("Содержимое app/rules.py");
+  expect(p.readFile).toHaveBeenLastCalledWith("gen_agent", "app/rules.py", expect.any(AbortSignal));
 });
 
-it("блокирует комбинацию, исключённую из статуса сервера после обновления", async () => {
-  const p = await currentProvider();
-  const supported = await p.status();
-  if (!supported.available) throw new Error(supported.reason);
-  p.listGenerations = async () => [];
-  p.createGeneration = vi.fn();
-  render(<ProjectFilesView provider={p} currentVersion={version} />);
-  await screen.findByText(/ещё нет сгенерированного/);
-  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Хранилище" }), "sqlite");
-  p.status = async () => ({
-    available: true,
-    status: { ...supported.status, supported_conditions: { ...supportedConditions, storage: ["memory"] } },
-  });
-  await userEvent.click(screen.getByRole("button", { name: "Обновить" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Хранилище: доступно memory");
-  expect(screen.getByRole("button", { name: "Создать проект" })).toBeDisabled();
-  expect(p.createGeneration).not.toHaveBeenCalled();
-});
-
-it("сбрасывает согласие с прежней проверкой TLC при обновлении и сохраняет условия", async () => {
-  const p = await currentProvider();
-  let state: "not_checked" | "violated" = "not_checked";
-  p.listGenerations = async (_version, _signal, onVerification) => {
-    onVerification?.(state);
-    return [];
-  };
-  const gate = (property_id: string, status: string | null) =>
-    new ApiError(409, "VERIFICATION_REQUIRED", "Нужно подтверждение", [{ property_id, status, check_run_id: null }]);
-  p.createGeneration = vi.fn()
-    .mockRejectedValueOnce(gate("OldRule", null))
-    .mockRejectedValueOnce(gate("NewRule", "PROPERTY_VIOLATED"));
-  render(<ProjectFilesView provider={p} currentVersion={version} />);
-
-  const conditions = within(screen.getByRole("form", { name: "Технические условия" }));
-  await conditions.findByText(/TLC: not_checked/);
-  await userEvent.selectOptions(conditions.getByRole("combobox", { name: "Хранилище" }), "sqlite");
-  await userEvent.selectOptions(conditions.getByRole("combobox", { name: "Префикс API" }), "/api/v1");
-  await userEvent.click(conditions.getByRole("radio", { name: "Прикладной проект с агентом" }));
-  await userEvent.click(conditions.getByRole("button", { name: "Создать проект" }));
-  expect(await conditions.findByText(/OldRule/)).toBeVisible();
-  state = "violated";
-  await userEvent.click(screen.getByRole("button", { name: "Обновить" }));
-
-  expect(await conditions.findByText(/TLC: violated/)).toBeVisible();
-  expect(conditions.queryByText(/OldRule/)).toBeNull();
-  expect(conditions.queryByRole("button", { name: "Создать с текущими результатами TLC" })).toBeNull();
-  await userEvent.click(conditions.getByRole("button", { name: "Создать проект" }));
-  expect(await conditions.findByText(/NewRule.*PROPERTY_VIOLATED/)).toBeVisible();
-  expect(p.createGeneration).toHaveBeenLastCalledWith(version, expect.objectContaining({
-    allowUnverified: false,
-    applicationMode: "agent",
-    technicalConditions: expect.objectContaining({ storage: "sqlite", api_prefix: "/api/v1" }),
-  }), expect.any(String), expect.any(AbortSignal));
-});
-
-it("переключает сохранённую генерацию по ссылке и сообщает об отсутствующей", async () => {
+it("открывает по ссылке более ранний код, возвращает к последнему и сообщает о пропавшем", async () => {
   const p = createRecordedCodegenProvider();
   const newer = { ...g, generation_id: "gen_newer" };
   p.listGenerations = async (ref) => ref.number === version.number ? [g, newer] : [];
-  p.listTestRuns = async () => [];
   const readFile = p.readFile;
   p.readFile = vi.fn(async (_id, path, signal) => readFile(g.generation_id, path, signal));
   const view = render(<ProjectFilesView provider={p} currentVersion={version} />);
-  const picker = await screen.findByRole("combobox", { name: "Генерация" });
-  expect(picker).toHaveValue(newer.generation_id);
+  await screen.findByLabelText("Содержимое app/rules.py");
+  expect(p.readFile).toHaveBeenLastCalledWith(newer.generation_id, "app/rules.py", expect.any(AbortSignal));
 
   const focus = { generationId: g.generation_id, versionId: version.id, path: "app/rules.py", lines: { start: 34, end: 34 } };
   view.rerender(<ProjectFilesView provider={p} currentVersion={version} focus={focus} />);
-  expect(picker).toHaveValue(g.generation_id);
+  expect(await screen.findByText(/позже создан новый/)).toBeVisible();
   const code = await screen.findByLabelText("Содержимое app/rules.py");
   expect(code.querySelector('[data-line="34"]')).toHaveClass("is-marked");
   expect(p.readFile).toHaveBeenLastCalledWith(g.generation_id, focus.path, expect.any(AbortSignal));
-  await userEvent.selectOptions(picker, newer.generation_id);
-  expect(picker).toHaveValue(newer.generation_id);
-  view.rerender(<ProjectFilesView provider={p} currentVersion={version} focus={{ ...focus, generationId: "missing" }} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent(/missing.*не найдена/);
-  expect(picker).toHaveValue("");
-  expect(screen.queryByRole("tree")).toBeNull();
-  expect(screen.queryByLabelText(/Содержимое/)).toBeNull();
-  expect(screen.queryByRole("button", { name: "Скачать проект" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Запустить тесты" })).toBeNull();
-  await userEvent.selectOptions(picker, newer.generation_id);
-  expect(picker).toHaveValue(newer.generation_id);
-  expect(screen.getByRole("button", { name: "Скачать проект" })).toBeEnabled();
-  expect(screen.queryByRole("alert")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Показать последний" }));
+  expect(screen.queryByText(/позже создан новый/)).toBeNull();
 
-  view.rerender(<ProjectFilesView provider={p} currentVersion={{ ...version, id: "new_version", number: version.number + 1 }} focus={focus} />);
-  expect(await screen.findByText(/ещё нет сгенерированного/)).toBeVisible();
+  view.rerender(<ProjectFilesView provider={p} currentVersion={version} focus={{ ...focus, generationId: "missing" }} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/на который ведёт ссылка.*нет/);
+  expect(screen.queryByRole("tree")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Скачать" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Закрыть ссылку" }));
+  expect(await screen.findByRole("button", { name: "Скачать" })).toBeEnabled();
   expect(screen.queryByRole("alert")).toBeNull();
-  view.rerender(<ProjectFilesView provider={p} currentVersion={version} focus={focus} />);
-  expect(await screen.findByRole("combobox", { name: "Генерация" })).toHaveValue(g.generation_id);
-  expect(await screen.findByLabelText("Содержимое app/rules.py")).toBeVisible();
 });
 
 it("открывает файл из дерева после несовпадения хеша в ссылке", async () => {
@@ -401,7 +336,7 @@ it("открывает файл из дерева после несовпаде�
   const focus = { generationId: g.generation_id, path: "app/rules.py", sha256: "0".repeat(64) };
   const onFocusChange = vi.fn<NonNullable<ProjectFilesViewProps["onFocusChange"]>>();
   const first = render(<ProjectFilesView provider={provider} currentVersion={version} focus={focus} onFocusChange={onFocusChange} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent(/хешем в ссылке из чата/);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/отличается от того, на который ссылается чат/);
   expect(provider.readFile).not.toHaveBeenCalled();
 
   await userEvent.click(screen.getByRole("treeitem", { name: "rules.py" }));
@@ -416,7 +351,7 @@ it("открывает файл из дерева после несовпаде�
   const next = render(<ProjectFilesView provider={provider} currentVersion={version} focus={manualFocus} />);
   expect(await screen.findByLabelText("Содержимое app/rules.py")).toBeVisible();
   next.rerender(<ProjectFilesView provider={provider} currentVersion={version} focus={{ ...focus }} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent(/хешем в ссылке из чата/);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/отличается от того, на который ссылается чат/);
 });
 
 it("ответ генерации сохраняет более новую ссылку из чата", async () => {
@@ -432,13 +367,13 @@ it("ответ генерации сохраняет более новую сс�
   }
   const view = render(<ConnectedFiles />);
   try {
-    await userEvent.click(await screen.findByRole("button", { name: "Новая генерация…" }));
-    await userEvent.click(screen.getByRole("button", { name: "Создать проект" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Создать заново" }));
+    await userEvent.click(screen.getByRole("button", { name: "Создать код" }));
     expect(provider.createGeneration).toHaveBeenCalledTimes(1);
     act(() => setProjectFocus(chatLink));
-    expect(await screen.findByText(/хешем в ссылке из чата/)).toBeVisible();
+    expect(await screen.findByText(/отличается от того, на который ссылается чат/)).toBeVisible();
     await act(async () => complete({ ...g, generation_id: "gen_created_later" }));
-    expect(screen.getByText(/хешем в ссылке из чата/)).toBeVisible();
+    expect(screen.getByText(/отличается от того, на который ссылается чат/)).toBeVisible();
   } finally {
     view.unmount();
     setProjectFocus(null);
@@ -482,6 +417,7 @@ it("повторяет опрос по ID локального запуска п
     .mockResolvedValueOnce({ ...started, status: "running" })
     .mockResolvedValueOnce({ ...started, status: "passed" });
   render(<ProjectFilesView provider={p} currentVersion={version} />);
+  await openSandbox();
   const start = await screen.findByRole("button", { name: "Запустить тесты" });
   await waitFor(() => expect(p.listTestRuns).toHaveBeenCalled());
 
@@ -519,6 +455,7 @@ it.each(["ответ", "ошибка"])("оставляет запоздавши
   p.getTestLog = vi.fn().mockReturnValueOnce(oldLog).mockResolvedValueOnce("Журнал нового запуска");
   p.startTestRun = vi.fn().mockResolvedValue({ ...run, test_run_id: "new_run" });
   render(<ProjectFilesView provider={p} currentVersion={version} />);
+  await openSandbox();
   await userEvent.click(await screen.findByRole("button", { name: "Журнал pytest" }));
   expect(p.getTestLog).toHaveBeenCalledWith(run.test_run_id, expect.any(AbortSignal));
   await userEvent.click(screen.getByRole("button", { name: "Запустить тесты" }));
@@ -561,6 +498,7 @@ it("сравнивает выбранный снимок с выбранной �
   p.getTestRun = vi.fn(async () => mismatch);
   p.getTestLog = vi.fn(async () => "Код кандидата вернул 200");
   render(<ProjectFilesView provider={{ ...p, comparisons }} currentVersion={version} />);
+  await openSandbox();
   await userEvent.click(await screen.findByText("Сравнить с репозиторием"));
   const picker = await screen.findByRole("combobox", { name: "Снимок репозитория" });
   expect(comparisons.listSnapshots).toHaveBeenCalledWith(g.session_id, expect.any(AbortSignal));
@@ -608,7 +546,7 @@ it("сравнивает выбранный снимок с выбранной �
   }
 });
 
-it("недоступная Docker-песочница блокирует запуск, оставляя просмотр и экспорт", async () => {
+it("без Docker раздела с тестами нет, код доступен", async () => {
   const p = createRecordedCodegenProvider();
   const available = await p.status();
   if (!available.available) throw new Error();
@@ -621,11 +559,10 @@ it("недоступная Docker-песочница блокирует запу
     },
   });
   render(<ProjectFilesView provider={p} currentVersion={version} />);
-  expect(await screen.findByText("Нет Docker")).toBeInTheDocument();
-  expect(
-    screen.getByRole("button", { name: "Запустить тесты" }),
-  ).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Скачать проект" })).toBeEnabled();
+  expect(await screen.findByRole("button", { name: "Скачать" })).toBeEnabled();
+  expect(screen.queryByText("Тесты кода и сравнение с репозиторием")).toBeNull();
+  expect(screen.queryByText("Нет Docker")).toBeNull();
+  expect(screen.queryByRole("treeitem", { name: /test/ })).toBeNull();
 });
 it("сообщает о настоящем 404 файла и не показывает код", async () => {
   const p = createRecordedCodegenProvider();
@@ -633,7 +570,7 @@ it("сообщает о настоящем 404 файла и не показыв
     throw new ApiError(404, "FILE_NOT_FOUND", "missing");
   };
   render(<ProjectFilesView provider={p} currentVersion={version} />);
-  expect(await screen.findByText(/Файл указан в manifest/)).toBeInTheDocument();
+  expect(await screen.findByText(/на сервере его нет/)).toBeInTheDocument();
   expect(screen.queryByLabelText(/Содержимое/)).not.toBeInTheDocument();
 });
 it("pointer dragging ограничивается min/max и сохраняется", () => {
@@ -690,7 +627,7 @@ it("изменение callback загрузки не создаёт цикл у
       onManifestLoaded={(g) => callback(g)}
     />,
   );
-  await screen.findByText(/Версия.*файлов/);
+  await screen.findByRole("tree");
   expect(callback).toHaveBeenCalledTimes(1);
 });
 
@@ -701,4 +638,86 @@ it("asks about the verified selected file without submitting or generating",asyn
   await userEvent.click(screen.getByRole("button",{name:"Спросить агента о файле"}));
   expect(ask).toHaveBeenCalledWith(expect.objectContaining({generation_id:g.generation_id,version_id:g.version_id}),expect.objectContaining({path:"app/rules.py",sha256:g.files.find(f=>f.path==="app/rules.py")!.sha256}));
   expect(p.startTestRun).not.toHaveBeenCalled();expect(p.createGeneration).not.toHaveBeenCalled();
+});
+
+describe("спецификация TLA+", () => {
+  const specification = {
+    name: "order",
+    version_id: version.id,
+    spec_hash: version.spec_hash,
+    files: [
+      { path: "Spec.tla", content: "---- MODULE Spec ----\n\\* Отменить заявку\nCancel == cancelled' = TRUE\n====\n", explanation: "Действия и правила процесса." },
+      { path: "Spec.cfg", content: "INIT Init\n", explanation: "Что проверяет TLC." },
+    ],
+  };
+  const withSpecification = async () => ({
+    ...(await currentProvider()),
+    getSpecification: vi.fn(async () => specification),
+  });
+
+  it("открывается первой, без согласования модели и без кода на Python", async () => {
+    const p = await withSpecification();
+    p.listGenerations = async () => [];
+    render(<ProjectFilesView provider={p} currentVersion={{ ...version, approved: false }} />);
+    const code = await screen.findByLabelText("Содержимое Spec.tla");
+    expect(screen.getByText("Действия и правила процесса.")).toBeVisible();
+    expect(code.querySelector(".pv-tok-comment")).toHaveTextContent("\\* Отменить заявку");
+    await userEvent.click(screen.getByRole("treeitem", { name: "Spec.cfg" }));
+    expect(await screen.findByLabelText("Содержимое Spec.cfg")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Python" }));
+    expect(await screen.findByRole("form", { name: "Код на Python" })).toBeVisible();
+  });
+
+  it("ссылка на файл кода открывает Python", async () => {
+    render(<ProjectFilesView provider={await withSpecification()} currentVersion={version} focus={{ path: "app/rules.py" }} />);
+    expect(await screen.findByLabelText("Содержимое app/rules.py")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Python" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("сообщает об отказе и повторяет запрос", async () => {
+    const p = await withSpecification();
+    p.getSpecification.mockRejectedValueOnce(new ApiError(422, "UNSUPPORTED_MODEL", "Модель нельзя записать на TLA+."));
+    render(<ProjectFilesView provider={p} currentVersion={version} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Модель нельзя записать на TLA+.");
+    await userEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    expect(await screen.findByLabelText("Содержимое Spec.tla")).toBeVisible();
+  });
+
+  it("записывает файлы в репозиторий чата и не хранит токен после записи", async () => {
+    const publish = vi.fn()
+      .mockRejectedValueOnce(new ApiError(409, "BRANCH_EXISTS", "Ветка уже есть в репозитории."))
+      .mockResolvedValueOnce({
+        branch: "rules", commit_sha: "a".repeat(40), directory: "order",
+        branch_url: "https://example.test/tree/rules", review_url: "https://example.test/compare/rules",
+      });
+    const p = {
+      ...(await withSpecification()),
+      publish,
+      comparisons: {
+        listSnapshots: vi.fn(async () => [{ id: "s", remote_url: "https://example.test/team/app", commit_sha: "b", manifest_sha256: "c" }]),
+        list: vi.fn(), start: vi.fn(),
+      },
+    };
+    render(<ProjectFilesView provider={p} currentVersion={version} sessionId="s_1" />);
+    await userEvent.click(await screen.findByRole("button", { name: "Сохранить в репозиторий" }));
+    const remote = screen.getByLabelText("Адрес репозитория *");
+    await waitFor(() => expect(remote).toHaveValue("https://example.test/team/app"));
+    const branch = screen.getByLabelText("Новая ветка *");
+    expect(branch).toHaveValue(`proveryalka/v${version.number}`);
+    const token = screen.getByLabelText("Токен доступа *");
+    expect(token).toHaveAttribute("type", "password");
+    await userEvent.type(token, "token-for-test");
+    await userEvent.click(screen.getByRole("button", { name: "Записать файлы" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Ветка уже есть");
+    await userEvent.clear(branch);
+    await userEvent.type(branch, "rules");
+    await userEvent.click(screen.getByRole("button", { name: "Записать файлы" }));
+    expect(await screen.findByRole("link", { name: "Открыть ветку" })).toHaveAttribute("href", "https://example.test/tree/rules");
+    expect(publish).toHaveBeenLastCalledWith(version, {
+      remote_url: "https://example.test/team/app", branch: "rules", token: "token-for-test", generation_id: g.generation_id,
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+    await userEvent.click(screen.getByRole("button", { name: "Сохранить в репозиторий" }));
+    expect(screen.getByLabelText("Токен доступа *")).toHaveValue("");
+  });
 });

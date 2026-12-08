@@ -159,6 +159,37 @@ class SafeHTTPS:
                 timer.cancel()
                 connection.close()
 
+    def send(self, method, url, payload, deadline, authorization, max_bytes=4 * 1024 * 1024):
+        """Один запрос к API без перенаправлений; возвращает HTTP-статус и разобранный JSON."""
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.hostname != self.host_policy.api_host or parsed.netloc != parsed.hostname
+                or parsed.fragment or any(ord(c) < 33 or ord(c) == 127 for c in url)):
+            raise ServiceError(422, "REPOSITORY_URL_DENIED", "Repository API URL is not allowed")
+        connection = PinnedHTTPS(parsed.hostname, resolve_public(parsed.hostname, deadline), deadline)
+        timer = threading.Timer(deadline.remaining(), connection.abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            connection.request(method, parsed.path + ("?" + parsed.query if parsed.query else ""),
+                               body=None if payload is None else json.dumps(payload).encode(),
+                               headers={"User-Agent": "proveryalka-repository-export", "Accept": "application/json",
+                                        "Accept-Encoding": "identity", "Content-Type": "application/json",
+                                        "Authorization": authorization})
+            response = connection.getresponse()
+            data = response.read(max_bytes + 1)
+            deadline.remaining()
+            if len(data) > max_bytes:
+                raise ServiceError(502, "REPOSITORY_UNAVAILABLE", "Repository API response is too large")
+            if not 200 <= response.status < 300:
+                return response.status, None
+            return response.status, json.loads(data)
+        except (OSError, http.client.HTTPException, ValueError):
+            deadline.remaining()
+            raise ServiceError(502, "REPOSITORY_UNAVAILABLE", "Repository HTTPS request failed") from None
+        finally:
+            timer.cancel()
+            connection.close()
+
 
 class ArchiveTransport:
     def __init__(self, host_policy=RepositoryHost(), credential_provider: CredentialProvider | None = None):

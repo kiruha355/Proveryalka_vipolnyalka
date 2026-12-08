@@ -70,16 +70,13 @@ describe("подписи boolean-проекции заявки", () => {
     expect(forward.data!.chips[0]!.name).toBe("Согласовать заявку");
   });
 
-  it("сохраняет стороны петель при фильтрации условных рёбер и перестановке входа", () => {
+  it("не двигает петли при перестановке входа и убирает их по запросу", () => {
     const model = booleanRequest();
     const projection = projectionFor(model);
     const layout = layoutProjection(projection);
     const full = buildFlowElements(projection, layout, model.transitions).edges;
-    const filtered = buildFlowElements(projection, layout, model.transitions, { showConditional: false }).edges;
-    const execute = full.find(edge => edge.data!.chips[0]!.transitionId === "execute")!;
-    expect(filtered).toHaveLength(1);
-    expect(filtered[0]).toMatchObject({ id: execute.id, sourceHandle: execute.sourceHandle, targetHandle: execute.targetHandle,
-      data: { loopSide: execute.data!.loopSide, arcY: execute.data!.arcY } });
+    const straight = buildFlowElements(projection, layout, model.transitions, { hideLoops: true }).edges;
+    expect(straight.map(edge => edge.data!.chips.map(chip => chip.transitionId))).toEqual([["approve"]]);
     const geometry = (edges: typeof full) => edges.map(edge => ({ id: edge.id, side: edge.data!.loopSide, y: edge.data!.arcY })).sort((a, b) => a.id.localeCompare(b.id));
     expect(geometry(buildFlowElements({ ...projection, edges: [...projection.edges].reverse() }, layout, model.transitions).edges)).toEqual(geometry(full));
   });

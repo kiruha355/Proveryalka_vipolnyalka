@@ -67,7 +67,7 @@ describe("public HTTP contract", () => {
     const options=(fetcher.mock.calls[0] as unknown as [string,RequestInit])[1];
     expect(options.body).toBeInstanceOf(FormData);expect(options.headers).not.toHaveProperty("Content-Type");expect(fetcher).toHaveBeenCalledTimes(1);
   });
-  it.each([[415,"UNSUPPORTED_DOCUMENT"],[422,"DOCUMENT_ENCODING"],[413,"DOCUMENT_TOO_LARGE"]])("preserves document error %s",async(status,code)=>{
+  it.each([[415,"UNSUPPORTED_DOCUMENT"],[422,"DOCUMENT_ENCRYPTED"],[413,"DOCUMENT_TOO_LARGE"]])("preserves document error %s",async(status,code)=>{
     const api=new HttpApi("",vi.fn<typeof fetch>(async()=>json({error:{code,message:"Invalid document"}},status)));
     await expect(api.uploadDocument("s",new File(["x"],"bad.txt"),"u")).rejects.toMatchObject({code,status});
   });

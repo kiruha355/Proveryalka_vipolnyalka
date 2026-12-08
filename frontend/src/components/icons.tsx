@@ -16,6 +16,8 @@ function make(paths: ReactNode) {
 export const Menu = make(<><path d="M4 7h16" /><path d="M4 12h16" /><path d="M4 17h16" /></>);
 export const Chat = make(<path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H10l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z" />);
 export const Plus = make(<><path d="M12 5v14" /><path d="M5 12h14" /></>);
+export const Search = make(<><circle cx="11" cy="11" r="6" /><path d="m20 20-4.5-4.5" /></>);
+export const Trash = make(<path d="M4 6h16M9 6V4h6v2M6 6l1 14h10l1-14M10 10v6m4-6v6" />);
 export const Send = make(<><path d="M4 12 20 4l-6 16-3-7-7-1z" /></>);
 export const Play = make(<path d="M8 5.5v13l10-6.5-10-6.5z" />);
 export const Stop = make(<rect x="7" y="7" width="10" height="10" rx="1.5" />);

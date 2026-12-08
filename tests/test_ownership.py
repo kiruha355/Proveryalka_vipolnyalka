@@ -108,6 +108,10 @@ def test_chat_created_from_document_belongs_to_its_creator(users):
     users.switch('bob')
     assert users.get('/api/sessions').json() == []
     assert users.get('/api/sessions/' + session['id']).status_code == 404
+    assert users.delete('/api/sessions/' + session['id']).status_code == 404
+    users.switch('alice')
+    assert users.delete('/api/sessions/' + session['id']).status_code == 204
+    assert users.get('/api/sessions').json() == []
 
 
 def test_user_mcp_project_grants_and_revocation(users):

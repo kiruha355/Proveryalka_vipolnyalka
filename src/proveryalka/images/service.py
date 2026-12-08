@@ -14,7 +14,7 @@ class ImageService:
         self.store = ImageStore(store)
         self.limits = limits or ImageLimits()
         self.provider = provider or ImageProvider()
-        self.active = 0
+        self.slots = asyncio.Semaphore(self.limits.parallel)
 
     def upload(self, session_id, filename, data, content_type, key):
         metadata, pixels = ingest_image(filename, data, content_type, self.limits)
@@ -24,16 +24,13 @@ class ImageService:
         source, pixels = await asyncio.to_thread(self.store.get, session_id, source_id)
         png = await asyncio.to_thread(crop_image, pixels, body.region, source.width, source.height)
         provider = self.provider.name()
-        # No await between admission check and increment: one router per application event loop.
-        if self.active >= self.limits.parallel:
-            raise ServiceError(429, "IMAGE_ANALYSIS_BUSY", "Дождитесь завершения текущего разбора изображения")
-        self.active += 1
         aid = None
         try:
             aid, saved = self.store.reserve(source_id, {**body.model_dump(mode="json"), "provider": provider}, key)
             if saved is not None:
                 return ImageAnalysis.model_validate(saved)
-            draft = await asyncio.wait_for(self.provider.analyze(png), self.limits.analysis_timeout)
+            async with self.slots:
+                draft = await asyncio.wait_for(self.provider.analyze(png), self.limits.analysis_timeout)
             ref = ImageRef(source_id=source_id, sha256=source.sha256, canonical_sha256=source.canonical_sha256,
                            region=body.region, scope="selected_region" if body.region else "whole_image")
             requirements = [ImageRequirement(**item.model_dump(), source_refs=[ref],
@@ -52,5 +49,3 @@ class ImageService:
             if aid is not None:
                 self.store.finish(aid, code="IMAGE_ANALYSIS_INTERRUPTED")
             raise
-        finally:
-            self.active -= 1

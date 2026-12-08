@@ -4,24 +4,17 @@ import type {
   BehavioralModel,
   Transition,
   Value,
-  Variable,
 } from "../../contracts/model";
-import { domainSize } from "../../dsl/evaluate";
 import { formatExpression, formatValue } from "../../dsl/expression-text";
+import { readableCondition, readableEffects, requirementLabel } from "../../dsl/readable";
 import { cx } from "../../ui/cx";
 import { CloseIcon, CopyIcon, PencilIcon } from "../../ui/icons";
 import { formatEffects } from "../draft";
 import type { GraphSelection } from "../flow-elements";
-import type { ProjectionEdge, StateProjection } from "../projection";
+import type { StateProjection } from "../projection";
+import { pathTo } from "../reachable";
+import type { Reachability } from "../reachable";
 import type { AnalyzedStep, TraceAnalysis } from "../trace";
-
-export function domainText(variable: Variable): string {
-  const { domain } = variable;
-  if (domain.kind === "boolean") return "boolean";
-  if (domain.kind === "integer")
-    return `integer ${domain.minimum}…${domain.maximum}`;
-  return `enum, ${domainSize(domain)} знач.`;
-}
 
 function RequirementList({
   model,
@@ -45,10 +38,10 @@ function RequirementList({
                 className="pv-req-code"
                 onClick={() => onSelect(id)}
               >
-                {id}
+                {requirementLabel(model, id)}
               </button>
             ) : (
-              <span className="pv-req-code">{id}</span>
+              <span className="pv-req-code">{requirementLabel(model, id)}</span>
             )}
             <span className="pv-req-text">
               {requirement?.text ?? "Требования нет в этой версии"}
@@ -56,9 +49,7 @@ function RequirementList({
                 <small className="pv-muted">
                   {requirement.source_refs.map((ref, i) => (
                     <span key={i}>
-                      {" "}
-                      {ref.source_id}
-                      {ref.quote ? `: «${ref.quote}»` : ""}
+                      {ref.quote ? ` «${ref.quote}»` : ""}
                     </span>
                   ))}
                 </small>
@@ -84,95 +75,41 @@ function stageName(projection: StateProjection, id: string): string {
   return projection.nodes.find((node) => node.id === id)?.label ?? id;
 }
 
-function TransitionLinks({
-  edges,
-  projection,
-  names,
-  direction,
-  onSelect,
-}: {
-  edges: ProjectionEdge[];
-  projection: StateProjection;
-  names: Map<string, string>;
-  direction: "out" | "in";
-  onSelect: (selection: GraphSelection) => void;
-}) {
-  if (edges.length === 0) return <span className="pv-muted">нет</span>;
-  return (
-    <span className="pv-links">
-      {edges.map((edge) => {
-        const other = direction === "out" ? edge.target : edge.source;
-        const name = names.get(edge.transitionId) ?? edge.transitionId;
-        const condition = edge.guardResidual
-          ? `, если ${formatExpression(edge.guardResidual)}`
-          : "";
-        return (
-          <button
-            key={edge.id}
-            type="button"
-            className={cx(
-              "pv-link-chip",
-              edge.kind !== "unconditional" && "is-conditional",
-            )}
-            onClick={() =>
-              onSelect({
-                kind: "transition",
-                transitionId: edge.transitionId,
-                edgeId: edge.id,
-              })
-            }
-          >
-            {name} {direction === "out" ? "→" : "←"}{" "}
-            {edge.selfLoop ? "тот же этап" : stageName(projection, other)}
-            {condition && (
-              <span className="pv-link-chip__cond">{condition}</span>
-            )}
-          </button>
-        );
-      })}
-    </span>
-  );
+function join(names: string[]): string {
+  return names.map((name) => `«${name}»`).join(", затем ");
 }
 
+/** Состояние на схеме: как в него попасть и что из него можно сделать. */
 export function NodeInspector({
   model,
   projection,
+  reach,
   nodeId,
   onSelect,
   onClose,
-  onRequirementSelect,
   editSlot,
 }: {
   model: BehavioralModel;
   projection: StateProjection;
+  reach: Reachability | null;
   nodeId: string;
   onSelect: (selection: GraphSelection) => void;
   onClose: () => void;
-  onRequirementSelect?: ((id: string) => void) | undefined;
   editSlot?: ReactNode;
 }) {
   const node = projection.nodes.find((item) => item.id === nodeId);
   if (!node) return null;
-  const names = new Map(
-    model.transitions.map((transition) => [transition.id, transition.name]),
-  );
+  const byId = new Map(model.transitions.map((transition) => [transition.id, transition]));
+  const nameOf = (id: string) => byId.get(id)?.name ?? id;
   const outgoing = projection.edges.filter((edge) => edge.source === nodeId);
-  const incoming = projection.edges.filter(
-    (edge) => edge.target === nodeId && !edge.selfLoop,
-  );
-  const requirementIds = [
-    ...new Set(
-      projection.variables.flatMap((variable) => variable.requirement_ids),
-    ),
-  ];
+  const path = reach && !node.outOfDomain ? pathTo(reach, node.values) : null;
+  const sources = [...new Set(projection.edges
+    .filter((edge) => edge.target === nodeId && !edge.selfLoop)
+    .map((edge) => nameOf(edge.transitionId)))];
   return (
-    <section className="pv-inspector__card" aria-label={`Этап ${node.label}`}>
+    <section className="pv-inspector__card" aria-label={`Состояние ${node.label}`}>
       <header className="pv-inspector__head">
-        <span
-          className={cx("pv-inspector__dot", node.initial && "is-initial")}
-          aria-hidden="true"
-        />
-        <h3>{node.label}</h3>
+        <h3>{node.initial ? "Начало процесса" : node.rows.length ? "Выбранное состояние" : node.label}</h3>
         <button
           type="button"
           className="pv-icon-button"
@@ -182,61 +119,46 @@ export function NodeInspector({
           <CloseIcon />
         </button>
       </header>
-      <dl className="pv-rows">
-        {node.outOfDomain ? (
-          <Row label="Значение">
-            Присваивание выводит переменную за её область; проверка такой модели
-            вернёт MODEL_INVALID.
+      {node.outOfDomain ? (
+        <p className="pv-state-text">
+          Действие записывает значение, которого нет в списке допустимых. Такую модель проверка отклонит.
+        </p>
+      ) : (
+        <dl className="pv-rows">
+          {!node.initial && (
+            <Row label="Как сюда попасть">
+              {path ? join(path.map(nameOf)) : sources.map((name) => `«${name}»`).join(" или ") || "Никак"}
+            </Row>
+          )}
+          <Row label="Что можно сделать">
+            {outgoing.length === 0 ? "Ничего, процесс закончен" : (
+              <ul className="pv-actions">
+                {outgoing.map((edge) => {
+                  const transition = byId.get(edge.transitionId);
+                  const idle = edge.selfLoop && projection.hiddenVariables.length === 0;
+                  return (
+                    <li key={edge.id}>
+                      <button
+                        type="button"
+                        className="pv-link-button"
+                        onClick={() =>
+                          onSelect({ kind: "transition", transitionId: edge.transitionId, edgeId: edge.id })
+                        }
+                      >
+                        {nameOf(edge.transitionId)}
+                      </button>
+                      {idle
+                        ? ", состояние не изменится"
+                        : transition && `. Станет: ${readableEffects(model, transition.effects).join(", ") || "без изменений"}`}
+                      {edge.guardResidual && `. Нужно: ${readableCondition(model, edge.guardResidual)}`}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </Row>
-        ) : (
-          <Row label="Значения">
-            <code>
-              {projection.variables
-                .map(
-                  (variable) =>
-                    `${variable.id} = ${formatValue(node.values[variable.id]!)}`,
-                )
-                .join(", ") || "—"}
-            </code>
-            {node.initial && <span className="pv-tag">начальное</span>}
-          </Row>
-        )}
-        {projection.hiddenVariables.length > 0 && (
-          <Row label="Не зафиксированы">
-            {projection.hiddenVariables.map((variable) => (
-              <span key={variable.id} className="pv-var">
-                <code>{variable.id}</code>{" "}
-                <span className="pv-muted">{domainText(variable)}</span>
-              </span>
-            ))}
-          </Row>
-        )}
-        <Row label="Выходы">
-          <TransitionLinks
-            edges={outgoing}
-            projection={projection}
-            names={names}
-            direction="out"
-            onSelect={onSelect}
-          />
-        </Row>
-        <Row label="Входы">
-          <TransitionLinks
-            edges={incoming}
-            projection={projection}
-            names={names}
-            direction="in"
-            onSelect={onSelect}
-          />
-        </Row>
-        <Row label="Требования">
-          <RequirementList
-            model={model}
-            ids={requirementIds}
-            onSelect={onRequirementSelect}
-          />
-        </Row>
-      </dl>
+        </dl>
+      )}
       {editSlot}
     </section>
   );

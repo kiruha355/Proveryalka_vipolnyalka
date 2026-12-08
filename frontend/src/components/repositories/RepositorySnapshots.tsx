@@ -46,7 +46,7 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
   const [plan, setPlan] = useState<RepositoryPlan | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const [busy, setBusy] = useState<"plan" | "send" | null>(null);
-  const [error, setError] = useState<{ error: unknown; mode: "plan" | "analysis" } | null>(null);
+  const [error, setError] = useState<{ error: unknown; mode: "plan" | "extend" | "analysis" } | null>(null);
   const attempt = useRef<{ payload: RepositorySelection; intent: string; key: string } | null>(null);
   const ranges = draft ?? latest.data?.ranges ?? [];
   const invalid = ranges.some(range => !Number.isInteger(range.start_line) || !Number.isInteger(range.end_line)
@@ -57,18 +57,18 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
   const submissionsBlocked = Boolean(blocked || busy || runOngoing);
   const lines = snapshot.files.reduce((total, file) => total + file.lines, 0);
 
-  async function selectAutomatically() {
+  async function selectAutomatically(extend = false) {
     if (busy || runOngoing || !snapshot.files.length) return;
     setError(null);
     setBusy("plan");
     onBusy(true);
     try {
-      const proposed = await api.plan(sessionId, snapshot.id, { query: query.trim() });
+      const proposed = await api.plan(sessionId, snapshot.id, { query: query.trim(), ...(extend ? { extend } : {}) });
       setPlan(proposed);
       setDraft(proposed.selection.files);
       setQuery(proposed.selection.query ?? query);
     } catch (failure) {
-      setError({ error: failure, mode: "plan" });
+      setError({ error: failure, mode: extend ? "extend" : "plan" });
     } finally {
       setBusy(null);
       onBusy(false);
@@ -95,6 +95,8 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
       setRunId(accepted.run_id);
       latest.reload();
       attempt.current = null;
+      // Ход разбора, ответ и вопросы агента показывает чат под этим окном.
+      onClose();
     } catch (failure) {
       setError({ error: failure, mode: "analysis" });
     } finally {
@@ -135,6 +137,9 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
           <button type="button" className="button" disabled={!!busy || runOngoing || !snapshot.files.length} onClick={() => void selectAutomatically()}>
             {query.trim() ? "Подобрать файлы по запросу" : "Подобрать файлы по всему проекту"}
           </button>
+          {latest.data && <button type="button" className="button" disabled={!!busy || runOngoing} onClick={() => void selectAutomatically(true)}>
+            Подобрать ещё не разобранные файлы
+          </button>}
         </div>}
         <div className="repository-ranges">
           {ranges.length > 0 && <p className="muted small">
@@ -164,9 +169,9 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
         {run && (run.state === "failed" || run.state === "cancelled") && <ErrorNotice title="Анализ снимка не завершён"
           detail={describeCode(run.error_code) ?? run.error_code ?? undefined}
           action={blocked ? <button type="button" className="button button--small" onClick={onClose}>К чату</button> : undefined} />}
-        {error && <ErrorNotice title={error.mode === "plan" ? "Файлы не подобраны" : "Анализ не запущен"} error={error.error}
+        {error && <ErrorNotice title={error.mode === "analysis" ? "Анализ не запущен" : "Файлы не подобраны"} error={error.error}
           action={<button type="button" className="button button--small" disabled={busy !== null || runOngoing || (error.mode === "analysis" && Boolean(blocked))}
-            onClick={() => void (error.mode === "plan" ? selectAutomatically() : analyze())}>Повторить</button>} />}
+            onClick={() => void (error.mode === "analysis" ? analyze() : selectAutomatically(error.mode === "extend"))}>Повторить</button>} />}
         {!runOngoing && !busy && blocked && <p className="muted small">{blocked}</p>}
       </section>
     </div>

@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   CODEGEN_VERSION,
@@ -54,6 +54,10 @@ it("opens the saved generation referenced by chat on the configured backend and 
     if (pathname === versionPath(nextVersion.number)) {
       return Response.json([], { headers: { "X-TLC-Verification-State": "not_checked" } });
     }
+    if (pathname.endsWith("/specification")) {
+      return Response.json({ name: "order", version_id: version.id, spec_hash: version.spec_hash,
+        files: [{ path: "Spec.tla", content: "---- MODULE Spec ----\n", explanation: "" }] });
+    }
     if (pathname.endsWith("/test-runs")) return Response.json([]);
     const path = pathname.split("/files/")[1];
     if (path) {
@@ -69,7 +73,7 @@ it("opens the saved generation referenced by chat on the configured backend and 
   configureFilesForAdapter("http", base);
   const Files = workspaceViews().find((view) => view.id === "files")!.component;
   const view = render(<Files context={context} />);
-  expect(await screen.findByRole("combobox", { name: "Генерация" })).toHaveValue(latest.generation_id);
+  expect(await screen.findByLabelText("Содержимое Spec.tla")).toBeVisible();
 
   const path = "app/rules.py";
   const ref = {
@@ -82,14 +86,15 @@ it("opens the saved generation referenced by chat on the configured backend and 
     `${base}/api/generations/${generation.generation_id}/files/app/rules.py`,
     expect.objectContaining({ signal: expect.any(AbortSignal) }),
   );
-  expect(screen.getByRole("combobox", { name: "Генерация" })).toHaveValue(generation.generation_id);
+  expect(screen.getByText(/позже создан новый/)).toBeVisible();
 
   act(() => focusGeneratedFile({ ...ref, sha256: "0".repeat(64) }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("не совпадает с хешем в ссылке");
+  expect(await screen.findByRole("alert")).toHaveTextContent("отличается от того, на который ссылается чат");
   expect(screen.queryByLabelText("Содержимое app/rules.py")).toBeNull();
 
   view.rerender(<Files context={{ ...context, version: nextVersion }} />);
-  expect(await screen.findByText(/Утверждённая версия .*TLC: not_checked/)).toBeVisible();
+  fireEvent.click(await screen.findByRole("button", { name: "Python" }));
+  expect(await screen.findByText(/ещё не проверялись/)).toBeVisible();
   expect(screen.queryByLabelText("Содержимое app/rules.py")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
 });

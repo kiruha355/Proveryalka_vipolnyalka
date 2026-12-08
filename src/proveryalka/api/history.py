@@ -54,6 +54,9 @@ def dialogue_entries(rows, render_turn):
                     entries.append(last_user)
                 pending = last_user
                 pending.update(source_id=source.get("id"), question_id=turn.get("question_id"), status="pending")
+                attachment = turn.get("attachment")
+                if isinstance(attachment, dict) and isinstance(attachment.get("id"), str):
+                    pending["attachment_source_id"] = attachment["id"]
         elif "analyst_pending_cancelled" in payload:
             if pending is not None:
                 pending["status"] = "discarded"

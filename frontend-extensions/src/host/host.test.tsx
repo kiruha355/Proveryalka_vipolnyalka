@@ -28,9 +28,9 @@ import {
 import {
   DiagramView,
   FilesView,
+  IdleSection,
   ImplementationSection,
   inspectorSections,
-  StageSection,
   workspaceViews,
 } from "./views";
 
@@ -154,19 +154,12 @@ describe("подключение к рабочей области ядра", () 
     expect(screen.queryByText(/Нарушено:/)).not.toBeInTheDocument();
 
     const chip = await screen.findByRole("button", {
-      name: /«Исполнить» \(Execute\): Cancelled → Executed/,
+      name: /Действие «Исполнить»: Cancelled → Executed/,
     });
     await userEvent.click(chip);
     expect(selected.at(-1)).toEqual({ kind: "transition", id: "Execute" });
-    const stages = screen.getByRole("region", { name: "Этапы" });
-    expect(
-      within(stages).getByText(
-        /Срабатывает на любом этапе: условие не зависит от status/,
-      ),
-    ).toBeInTheDocument();
-    expect(
-      within(stages).getByText(/Cancelled → Executed/),
-    ).toBeInTheDocument();
+    // Действие выполняется, поэтому объяснять в инспекторе нечего.
+    expect(screen.queryByRole("region", { name: "Почему действие не выполняется" })).toBeNull();
 
     // Шаг трассы без выбранной в ядре трассы выбирает её через focusTrace.
     await userEvent.click(screen.getByRole("button", { name: /Назад/ }));
@@ -201,7 +194,7 @@ describe("подключение к рабочей области ядра", () 
     expect(calls.setTraceStep).toHaveBeenCalledWith(2);
   });
 
-  it("выбор этапа передаётся ядру как значение переменной", async () => {
+  it("состояние описывает карточка под схемой, инспектор ядра закрывается", async () => {
     const selected: Array<HostElementRef | null> = [];
     const { context } = makeContext({ checks: [] });
     render(
@@ -210,23 +203,16 @@ describe("подключение к рабочей области ядра", () 
     await userEvent.click(
       await screen.findByRole("button", { name: /Таблица/ }),
     );
-    await userEvent.click(screen.getByRole("button", { name: /Граф/ }));
+    await userEvent.click(screen.getByRole("button", { name: /Схема/ }));
     // Этап выбирается с клавиатуры (Enter на сфокусированном узле React Flow).
     const node = await screen.findByRole("group", { name: /Этап Cancelled/ });
     node.focus();
     await userEvent.keyboard("{Enter}");
-    expect(selected.at(-1)).toEqual({
-      kind: "value",
-      variable: "status",
-      value: "Cancelled",
-    });
-    const stages = screen.getByRole("region", { name: "Этапы" });
-    expect(
-      within(stages).getByText(
-        /Исполнить → Executed \(если approved == true\)/,
-      ),
-    ).toBeInTheDocument();
-    expect(within(stages).getByText("approved, cancelled")).toBeInTheDocument();
+    expect(selected.at(-1)).toBeNull();
+    const card = screen.getByRole("region", { name: "Состояние Cancelled" });
+    expect(within(card).getByText("«Отменить»")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Исполнить" })).toBeInTheDocument();
+    expect(within(card).getByText(/Нужно: .+: да/)).toBeInTheDocument();
   });
 
   it("без createVersion в ядре правка недоступна с причиной", async () => {
@@ -263,7 +249,7 @@ describe("подключение к рабочей области ядра", () 
     await user.click(screen.getByRole("button", { name: /Таблица/ }));
     await user.click(screen.getByRole("button", { name: "Отменить" }));
     await user.click(
-      screen.getByRole("button", { name: /Изменить guard и effects/ }),
+      screen.getByRole("button", { name: /Изменить условие и результат/ }),
     );
     const editor = screen.getByRole("region", {
       name: "Правка перехода Cancel",
@@ -307,7 +293,7 @@ describe("подключение к рабочей области ядра", () 
     await user.click(screen.getByRole("button", { name: /Таблица/ }));
     await user.click(screen.getByRole("button", { name: "Исполнить" }));
     await user.click(
-      screen.getByRole("button", { name: /Изменить guard и effects/ }),
+      screen.getByRole("button", { name: /Изменить условие и результат/ }),
     );
     const workspace = firstRender.container.querySelector(".pv-workspace");
     expect(workspace).toHaveClass("is-editing-transition");
@@ -395,13 +381,15 @@ describe("файлы проекта в ядре", () => {
       }),
     ).toEqual([]);
   });
-  it("секция «Этапы» для перехода, ложного на всех этапах", () => {
+  it("объясняет, чего не хватает действию, которое не выполняется", () => {
     const spec = structuredClone(ORDER_VERSIONS[0]!.spec);
     spec.transitions.push({
       ...spec.transitions[0]!,
       id: "Never",
       name: "Никогда",
-      guard: { kind: "literal", value: false },
+      guard: { kind: "binary", op: "and",
+        left: { kind: "variable", name: "approved" },
+        right: { kind: "binary", op: "eq", left: { kind: "variable", name: "status" }, right: { kind: "literal", value: "Created" } } },
     });
     const version = { ...ORDER_VERSIONS[0]!, spec };
     const { context } = makeContext({
@@ -413,10 +401,8 @@ describe("файлы проекта в ядре", () => {
         trace: null,
       },
     });
-    render(<StageSection context={context} />);
-    expect(
-      screen.getByText(/Условие ложно на каждом этапе status/),
-    ).toBeInTheDocument();
+    render(<IdleSection context={context} />);
+    expect(screen.getByText("Части условия наступают только по отдельности.")).toBeInTheDocument();
   });
 });
 it("FilesView подключает реальный provider без циклических уведомлений", async () => {
@@ -426,6 +412,5 @@ it("FilesView подключает реальный provider без циклич
     versions: [],
   });
   render(<FilesView context={context} />);
-  expect(await screen.findByText(/Версия.*файлов/)).toBeInTheDocument();
-  expect(await screen.findByText(/пройдено 79 из 79/)).toBeInTheDocument();
+  expect(await screen.findByLabelText("Содержимое app/rules.py")).toBeInTheDocument();
 });

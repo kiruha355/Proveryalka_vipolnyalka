@@ -1,12 +1,10 @@
-import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useRef, type KeyboardEvent, type ReactNode } from "react";
 import { useCore } from "../../app/core";
 import { workspaceViews, type WorkspaceViewDefinition } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
-import { describeError } from "../../api/errors";
 import type { ModelVersion } from "../../api/types";
 import type { VersionResolution } from "../SessionView";
 import { ErrorNotice, QuietStatus } from "../Notice";
-import { Check } from "../icons";
 import { useHorizontalScrollCue } from "../ScrollCue";
 import { ModelIssues } from "../views/ModelView";
 import { CheckLauncher } from "./CheckLauncher";
@@ -47,35 +45,13 @@ function VersionPicker({ context }: { context: WorkspaceContextValue }) {
         {groups.map((group) => {
           const options = group.versions.map((v) => (
             <option key={v.id} value={v.id}>
-              {multiple ? `${group.model.name} · ` : ""}версия {v.number}{v.approved ? " · модель подтверждена" : ""}
+              Версия {v.number}
             </option>
           ));
           return multiple ? <optgroup key={group.model.id} label={group.model.name}>{options}</optgroup> : options;
         })}
       </select>
     </label>
-  );
-}
-
-function Approval({ context }: { context: WorkspaceContextValue }) {
-  const core = useCore();
-  const [confirming, setConfirming] = useState(false);
-  const version = context.version;
-  if (!version) return null;
-  if (version.approved) {
-    return <span className="chip chip--holds"><Check size={14} /> Модель отражает требования</span>;
-  }
-  if (!confirming) {
-    return <button type="button" className="button button--ghost button--small" onClick={() => setConfirming(true)}>Согласовать для кода</button>;
-  }
-  return (
-    <span className="confirm" role="group" aria-label="Подтверждение модели">
-      <span className="small">Модель v{version.number} отражает требования? Это подтверждение для генерации кода; результат проверки хранится отдельно. Снять подтверждение нельзя.</span>
-      <button type="button" className="button button--small" autoFocus onClick={() => { setConfirming(false); void core.workspace.approve(version); }}>
-        Подтвердить v{version.number}
-      </button>
-      <button type="button" className="button button--small button--ghost" onClick={() => setConfirming(false)}>Отмена</button>
-    </span>
   );
 }
 
@@ -122,13 +98,9 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
         <div className="workspace__top">
         <div className="workspace__title-row">
           <h1 className="workspace__title">{title}</h1>
-
         </div>
         <div className="workspace__toolbar">
-          <div className="workspace__version">
-            <VersionPicker context={context} />
-            <Approval key={context.version?.id} context={context} />
-          </div>
+          <VersionPicker context={context} />
           {context.version && (
             <CheckLauncher version={context.version} busy={workspace.checkStart.starting} onRun={core.runCheck} />
           )}
@@ -140,7 +112,6 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
               ? <button type="button" className="button button--small" onClick={workspace.checkStart.retry}>Повторить запуск</button>
               : undefined} />
         )}
-        {workspace.approveError !== null && <p className="warn-text" role="alert">Модель не подтверждена: {describeError(workspace.approveError)}</p>}
         {isReady && views.length > 0 && !nothing && (
           <div className={`tabs-wrap${tabsScroll.canLeft ? " is-scroll-left" : ""}${tabsScroll.canRight ? " is-scroll-right" : ""}`}>
             {tabsScroll.canLeft && (
@@ -201,12 +172,13 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
           <div className="view view--empty">
             <div className="empty">
               <h2 className="empty__title">Модель появится здесь</h2>
-              <p className="empty__text">Агент построит её из описания; затем просмотрите процесс и правила и нажмите «Проверить».</p>
+              <p className="empty__text">Агент построит её из описания; затем посмотрите процесс и правила и нажмите «Проверить правила».</p>
             </div>
           </div>
         )}
         {isReady && !context.version && dialogue && (
-          <ModelIssues issues={dialogue.analysis.model_issues} missing={dialogue.analysis.missing_information} />
+          <ModelIssues issues={dialogue.analysis.model_issues} missing={dialogue.analysis.missing_information}
+            names={[...(dialogue.analysis.variables ?? []), ...(dialogue.analysis.events ?? []), ...dialogue.analysis.properties]} />
         )}
         {isReady && ActiveView && !nothing && !(fileOpenNotice && active?.id === "files") && (
           <div role="tabpanel" id={`panel-${active!.id}`} aria-labelledby={`tab-${active!.id}`} className={`workspace__view${active!.id === "files" ? " workspace__view--files" : active!.id === "diagram" ? " workspace__view--diagram" : ""}`}>

@@ -84,9 +84,9 @@ export function GitConnections({ api, initialRemote, fixedRemote, onCreated, onB
     {error && <ErrorNotice title={error.title} error={error.error} />}
     {editing ? (
       <form className="repository-form" autoComplete="off" onSubmit={create}>
-        <label>URL репозитория<input name="remote" type="url" className="input" defaultValue={initialRemote} readOnly={fixedRemote} required maxLength={500} /></label>
-        <label>Токен для чтения<input ref={token} type="password" className="input" autoComplete="off" required minLength={10} maxLength={4096} /></label>
-        <label>Действует до<input name="expires" type="datetime-local" className="input" required /></label>
+        <label>URL репозитория *<input name="remote" type="url" className="input" defaultValue={initialRemote} readOnly={fixedRemote} required maxLength={500} /></label>
+        <label>Токен для чтения *<input ref={token} type="password" className="input" autoComplete="off" required minLength={10} maxLength={4096} /></label>
+        <label>Действует до *<input name="expires" type="datetime-local" className="input" required /></label>
         <div className="repository-actions">
           <button className="button button--primary" disabled={busy}>Сохранить подключение</button>
           <button type="button" className="button button--ghost" disabled={busy} onClick={() => setEditing(false)}>Отмена</button>

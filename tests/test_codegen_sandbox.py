@@ -4,6 +4,7 @@
 при PROVERYALKA_REQUIRE_SANDBOX=1 отсутствие песочницы — ошибка, а не успешная проверка.
 """
 import asyncio
+import json
 import os
 import re
 import subprocess
@@ -17,7 +18,7 @@ from proveryalka.codegen.settings import CodegenSettings
 from proveryalka.codegen.application import render_application
 from proveryalka.codegen.project import Provenance, generate_project
 from proveryalka.verification import spec_hash
-from test_codegen import generate, load
+from test_codegen import MODELS, generate, load
 from test_codegen_api import HOLDS, add_version, build, complete_check
 
 
@@ -55,7 +56,7 @@ def no_container(run_id):
     return output.stdout.strip() == ""
 
 
-@pytest.mark.parametrize("name", ["order_fixed", "order_bug", "tickets", "counter_overflow", "swap"])
+@pytest.mark.parametrize("name", ["order_fixed", "counter_overflow", "swap"])
 def test_generated_project_passes_in_sandbox(name):
     result, log = run(project_files(name), f"trun_ok{name.replace('_', '')}")
     assert result["status"] == "passed", log
@@ -63,6 +64,19 @@ def test_generated_project_passes_in_sandbox(name):
     assert result["python"].startswith("3.11.")
     assert result["sandbox"]["network"] == "none" and result["sandbox"]["image_id"].startswith("sha256:")
     assert no_container(f"trun_ok{name.replace('_', '')}")
+
+
+@pytest.mark.parametrize("name", ["order_bug", "order_fixed", "tickets"])
+def test_generated_business_rules_agree_with_tlc(name):
+    """Упавшие тесты правил готового сервиса совпадают с нарушениями, которые находит TLC в модели."""
+    expected = json.loads((MODELS / "expected.json").read_text(encoding="utf-8"))[name]["properties"]
+    result, log = run(project_files(name), f"trun_rules{name.replace('_', '')}")
+    cases = {case["name"]: case for case in result["cases"]}
+    failed = {case for case, item in cases.items() if item["outcome"] == "failed"}
+    assert failed == {f"test_property_{key}" for key, item in expected.items() if item["status"] == "PROPERTY_VIOLATED"}, log
+    assert all(cases[f"test_property_{key}"]["outcome"] == "passed" for key in expected if f"test_property_{key}" not in failed)
+    if name == "order_bug":
+        assert "Approve, Cancel, Execute" in cases["test_property_NoCancelledExecution"]["message"]
 
 
 @pytest.mark.parametrize("name", ["order_fixed", "tickets"])
@@ -77,7 +91,8 @@ def test_named_actions_and_sqlite_projects_run_in_sandbox(name):
         application_files=render_application(plans, model),
     )
     result, log = run([(item.path, item.content) for item in project.files], f"trun_sqlite{name}")
-    assert result["status"] == "passed", log
+    assert result["status"] == ("passed" if name == "order_fixed" else "failed"), log
+    assert all(case["name"].startswith("test_property_") for case in result["cases"] if case["outcome"] != "passed"), log
     passed = {case["name"] for case in result["cases"] if case["outcome"] == "passed"}
     assert {"test_named_actions_use_event_api", "test_instances_survive_reopening_database",
             "test_concurrent_writes_serialize_across_app_instances"} <= passed
@@ -94,6 +109,7 @@ def test_wrong_implementation_fails():
     failed = {case["name"] for case in result["cases"] if case["outcome"] == "failed"}
     assert "test_Cancel_applies_effects_and_keeps_other_variables" in failed
     assert any(name.startswith("test_conformance_table[r1-Cancel") for name in failed)
+    assert "test_property_NoCancelledExecution" in failed
     assert not any("Approve" in name for name in failed)
 
 

@@ -43,10 +43,13 @@ LimitDepth == TLCGet("level") <= 8
 
 \* forbidden_state: Отменённая заявка не исполняется
 p_NoCancelledExecution == ~(v_cancelled /\ (v_status = "Executed"))
+b_NoCancelledExecution == TypeOK => p_NoCancelledExecution
 
 \* reachable: Заявку можно исполнить
 p_CanExecute == ~(v_status = "Executed")
+b_CanExecute == TypeOK => p_CanExecute
 
 \* deadlock_free: Завершение только отменой или исполнением
 p_EndsProperly == ((v_status = "Cancelled") \/ (v_status = "Executed")) \/ (v_status = "Created") \/ ((v_status = "Created") \/ (v_status = "Approved")) \/ (v_approved = TRUE)
+b_EndsProperly == TypeOK => p_EndsProperly
 ====

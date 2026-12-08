@@ -7,7 +7,7 @@ from ..services import ServiceError
 
 from ..checker import TLCChecker
 from .artifacts import ArtifactAPI
-from .documents import extract_document
+from ..sources.documents import extract_document
 from ..storage.session import StoredSession
 from ..storage.sqlite import SQLiteBackend
 from ..verification.checker import spec_hash, validate_report
@@ -433,6 +433,12 @@ class ApplicationBackend(SQLiteBackend):
         return self.store.create_session_from_document(title, document, text, key)
 
     def call(self, operation, **arguments):
+        if operation == "delete_session":
+            if arguments["session_id"] in self.review_sessions:
+                raise ServiceError(409, "SESSION_DELETE_BUSY", "Wait for the review to finish before deleting the chat")
+            for run_id in self.store.delete_session(finishing_runs=tuple(self.tasks.copy()), **arguments):
+                self.artifacts.remove_artifacts(run_id)
+            return None
         if operation in ("send_message", "create_check", "create_explanation", "retry_pending") and self.closing:
             raise ServiceError(503, "SHUTTING_DOWN", "Server is shutting down")
         if operation == "cancel_run":

@@ -157,14 +157,14 @@ def test_invalid_explanation_is_corrected_without_rechecking(monkeypatch):
     model = BehavioralModel.model_validate_json((ROOT / 'tests/fixtures/models/order.json').read_text(encoding='utf-8'))
     checker = FixtureChecker()
 
-    class DuplicateOnce(ScriptedModel):
+    class ForeignOnce(ScriptedModel):
         async def get_response(self, system_instructions, input, *args, **kwargs):
             if len(self.calls) < 2:
                 response = await super().get_response(system_instructions, input, *args, **kwargs)
                 if len(self.calls) == 2:
                     content = response.output[0].content[0]
                     data = json.loads(content.text)
-                    data['properties'].append(copy.deepcopy(data['properties'][0]))
+                    data['properties'][0]['property_id'] = 'Unknown'
                     content.text = json.dumps(data, ensure_ascii=False)
                 return response
             self.calls.append(copy.deepcopy(input))
@@ -180,11 +180,32 @@ def test_invalid_explanation_is_corrected_without_rechecking(monkeypatch):
                 content=[ResponseOutputText(type='output_text', text=narrative.model_dump_json(), annotations=[])],
             )], usage=Usage(), response_id='repair')
 
-    scripted = DuplicateOnce()
+    scripted = ForeignOnce()
     configure_sdk(monkeypatch, scripted)
     outcome = asyncio.run(verification.verify_and_explain(model, checker))
     assert len(checker.calls) == 1 and len(scripted.calls) == 3
     assert len(outcome.explanation.properties) == 1
+
+
+def test_repeated_property_keeps_the_item_that_matches_the_trace(monkeypatch):
+    model = BehavioralModel.model_validate_json((ROOT / 'tests/fixtures/models/order.json').read_text(encoding='utf-8'))
+
+    class Repeated(ScriptedModel):
+        async def get_response(self, system_instructions, input, *args, **kwargs):
+            response = await super().get_response(system_instructions, input, *args, **kwargs)
+            if len(self.calls) == 2:
+                content = response.output[0].content[0]
+                data = json.loads(content.text)
+                data['properties'].insert(0, {**data['properties'][0], 'steps': [{'number': 99, 'explanation': 'Лишний шаг'}]})
+                content.text = json.dumps(data, ensure_ascii=False)
+            return response
+
+    scripted = Repeated()
+    configure_sdk(monkeypatch, scripted)
+    outcome = asyncio.run(verification.verify_and_explain(model, FixtureChecker()))
+    assert len(scripted.calls) == 2
+    [explained] = outcome.explanation.properties
+    assert [step.number for step in explained.steps] == [step.number for step in outcome.report.results[0].trace]
 
 
 def test_interrupted_turn_can_be_resumed_without_repeating_user_message(tmp_path, monkeypatch):

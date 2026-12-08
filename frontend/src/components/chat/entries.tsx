@@ -10,7 +10,7 @@ import { sameJson } from "../../domain/versionDiff";
 import type { CheckRunView } from "../../state/types";
 import { boundResults } from "../views/CheckView";
 import { QuestionStatusTag } from "../views/RequirementsView";
-import { Expr, Val } from "../Expr";
+import { Expr, Val, VariableName } from "../Expr";
 import { StatusBadge } from "../StatusBadge";
 import { ErrorNotice } from "../Notice";
 import { Doc, Shield, Stop } from "../icons";
@@ -19,7 +19,7 @@ export function UserBubble({ text, time, children }: { text: ReactNode; time?: s
   return (
     <li className="msg msg--user">
       <div className="msg__bubble">
-        <p className="msg__text">{text}</p>
+        <div className="msg__text">{text}</div>
         {time && <span className="msg__time">{time}</span>}
       </div>
       {children}
@@ -177,7 +177,7 @@ export function CheckCard({ check, version, modelName, context, onCancel }: Chec
         {steps.length === 1 && <p>Нарушение уже в начальном состоянии.</p>}
         {end?.transition && facts.map((f) => (
           <p key={f.variable} className="callout">
-            «{end.transition!.name}» разрешён условием <Expr value={end.transition!.guard} />, а <code>{f.variable}</code> = <Val value={f.value} />
+            «{end.transition!.name}» разрешён условием <Expr value={end.transition!.guard} />, а <VariableName id={f.variable} />: <Val value={f.value} />
             {f.keptBy.length > 0 ? <> остаётся после «{f.keptBy.map((s) => s.transition?.name ?? s.transitionId).join("», «")}»</> : null}.
           </p>
         ))}

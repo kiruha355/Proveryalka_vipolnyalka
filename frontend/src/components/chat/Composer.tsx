@@ -1,7 +1,7 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { DOCUMENT_TYPES, newKey } from "../../api/api";
+import { newKey } from "../../api/api";
 import { ApiError, describeError, requiresSignIn } from "../../api/errors";
-import { IMAGE_ACCEPT, imageFileError } from "../images/imageFile";
+import { IMAGE_ACCEPT, imageFileError, isImageFile } from "../images/imageFile";
 import { Close, Paperclip, Picture, Send } from "../icons";
 
 export interface ComposerHandle {
@@ -18,6 +18,7 @@ interface Props {
   /** Why sending is unavailable; shown under the field. */
   blockedReason?: string | null;
   busy?: boolean;
+  canSendEmpty?: boolean;
   reply?: { text: string; onClear(): void } | null;
   attach?: { onFile(file: File): void; busy: boolean } | null;
   attachImage?: (file: File, key: string) => Promise<void>;
@@ -30,6 +31,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
   const file = useRef<HTMLInputElement>(null);
   const image = useRef<HTMLInputElement>(null);
   const uploading = useRef(false);
+  const [dragging, setDragging] = useState(false);
   const [imageBusy, setImageBusy] = useState(false);
   const [imageError, setImageError] = useState<{ text: string; retry?: { file: File; key: string } } | null>(null);
 
@@ -50,6 +52,13 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
       setImageBusy(false);
     }
   };
+  /** One entry point for the button, drop and paste: pictures go to image analysis, everything else to text extraction. */
+  const attachFile = (chosen: File) => {
+    if (busy || imageBusy || attach?.busy) return;
+    if (props.attachImage && isImageFile(chosen)) void uploadImage(chosen, newKey());
+    else attach?.onFile(chosen);
+  };
+  const canAttach = Boolean(attach || props.attachImage);
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
     prefill: (text) => {
@@ -66,7 +75,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
     el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.4))}px`;
   }, [value]);
 
-  const canSend = !blockedReason && !busy && value.trim().length > 0;
+  const canSend = !blockedReason && !busy && (value.trim().length > 0 || Boolean(props.canSendEmpty));
   const submit = () => {
     if (canSend) onSubmit();
   };
@@ -84,17 +93,30 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
           </button>
         </div>
       )}
-      <div className={`composer__box${busy ? " composer__box--busy" : ""}`}>
+      <div className={`composer__box${busy ? " composer__box--busy" : ""}${dragging ? " composer__box--drop" : ""}`}
+        onDragOver={(event) => {
+          if (!canAttach || !event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          setDragging(false);
+          const dropped = event.dataTransfer.files[0];
+          if (!canAttach || !dropped) return;
+          event.preventDefault();
+          attachFile(dropped);
+        }}>
         {attach && (
           <>
             <button type="button" className="icon-button" onClick={() => file.current?.click()} disabled={attach.busy || imageBusy}
-              aria-label="Приложить документ TXT, MD или DOCX" title="Приложить документ TXT, MD или DOCX">
+              aria-label="Приложить файл" title="Приложить файл">
               <Paperclip />
             </button>
-            <input ref={file} type="file" hidden accept={DOCUMENT_TYPES.join(",")}
+            <input ref={file} type="file" hidden
               onChange={(e) => {
                 const chosen = e.target.files?.[0];
-                if (chosen) attach.onFile(chosen);
+                if (chosen) attachFile(chosen);
                 e.target.value = "";
               }} />
           </>
@@ -120,6 +142,13 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
           aria-label={props.label}
           placeholder={props.placeholder}
           onChange={(e) => onChange(e.target.value)}
+          onPaste={(e) => {
+            const pasted = e.clipboardData.files[0];
+            // Office puts a picture of the copied text next to the text itself.
+            if (!canAttach || !pasted || e.clipboardData.types.includes("text/plain")) return;
+            e.preventDefault();
+            attachFile(pasted);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();

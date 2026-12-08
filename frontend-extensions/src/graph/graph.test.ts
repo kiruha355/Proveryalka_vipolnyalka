@@ -134,11 +134,10 @@ describe("проекция модели на этапы", () => {
       .filter((edge) => edge.transitionId === "Execute")
       .map(
         (edge) =>
-          projection.nodes.find((node) => node.id === edge.source)!.label,
+          projection.nodes.find((node) => node.id === edge.source)!.values.approved,
       );
-    expect(
-      executeSources.every((label) => label.endsWith("approved = true")),
-    ).toBe(true);
+    expect(executeSources.length).toBeGreaterThan(0);
+    expect(executeSources.every((approved) => approved === true)).toBe(true);
     expect(
       projection.edges
         .filter((edge) => edge.transitionId === "Execute")

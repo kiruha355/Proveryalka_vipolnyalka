@@ -93,6 +93,8 @@ export interface HostWorkspaceContext {
     body: { spec: BehavioralModel; parent_id: string },
     key: string,
   ): Promise<HostModelVersion>;
+  /** Согласует выбранную версию; отказ сервера приходит исключением. */
+  approveVersion?(): Promise<void>;
 }
 
 export interface HostViewProps {

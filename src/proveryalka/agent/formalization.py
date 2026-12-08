@@ -5,17 +5,27 @@ from ..behavior.validation import validate_elements
 from .analysis import ModelIssue
 
 
-def semantics(item):
+def _normalized_semantics(item):
     data = item.model_dump(exclude={"name", "quote", "requirement_ids", "explanation", "origin", "assumption"})
     if data.get("effects") is not None:
         data["effects"] = sorted(data["effects"], key=lambda effect: effect["variable"])
     if data.get("domain") is not None and data["domain"]["kind"] == "enum":
         data["domain"]["values"] = sorted(data["domain"]["values"])
-    return json.dumps(data, sort_keys=True, ensure_ascii=False)
+    return data
+
+
+def semantics(item):
+    return json.dumps(_normalized_semantics(item), sort_keys=True, ensure_ascii=False)
+
+
+def _only_fills_unknowns(old, item):
+    old_data = _normalized_semantics(old)
+    new_data = _normalized_semantics(item)
+    return all(old_val is None or old_val == new_data.get(key) for key, old_val in old_data.items())
 
 
 def validate_revision(elements, previous, requirements, dismissed):
-    if previous is None:
+    if previous is None or getattr(previous, "behavior", None) is None:
         return
     old_ids = {item.id for item in previous.requirements}
     new_ids = {item.id for item in requirements}
@@ -29,13 +39,15 @@ def validate_revision(elements, previous, requirements, dismissed):
                 continue
             if item is None:
                 raise ValueError(f"Элемент модели удалён без изменения требования: {old.id}")
-            if semantics(old) != semantics(item) and not set(item.requirement_ids) - old_ids:
+            if semantics(old) != semantics(item) and not set(item.requirement_ids) - old_ids and not _only_fills_unknowns(old, item):
                 raise ValueError(f"Выражения изменены без изменения требования: {old.id}")
 
 
 def formalize(draft, requirements, sources, blocked, previous=None, approvals=None, dismissed=()):
     known_ids = {item.id for item in requirements}
-    links = {f"R{index}": item.id for index, item in enumerate(requirements, 1)}
+    links = {fact.id: item.id for fact, item in zip(draft.requirements, requirements) if fact.id is not None}
+    if not links:
+        links = {f"R{index}": item.id for index, item in enumerate(requirements, 1)}
     links.update({identifier: identifier for identifier in known_ids})
     links.update({
         fact.previous_id: item.id for fact, item in zip(draft.requirements, requirements)
@@ -46,8 +58,10 @@ def formalize(draft, requirements, sources, blocked, previous=None, approvals=No
     for section in ("variables", "events", "properties"):
         elements[section] = []
         for item in getattr(draft, section):
-            if set(item.requirement_ids) - set(links):
-                raise ValueError(f"Неизвестная ссылка на требование: {item.id}")
+            unknown = set(item.requirement_ids) - set(links)
+            if unknown:
+                raise ValueError(f"Неизвестная ссылка на требование: {item.id} ссылается на {', '.join(sorted(unknown))}. "
+                                 "Указывай в requirement_ids номера требований: прежних из previous и новых из поля id")
             elements[section].append(item.model_copy(update={
                 "requirement_ids": [links[key] for key in item.requirement_ids],
             }))

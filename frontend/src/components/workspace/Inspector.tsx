@@ -2,9 +2,9 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { inspectorSections } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import type { BehavioralModel, ExtractedRequirement } from "../../api/types";
-import { domainKindLabel, formatDomain, variablesOf } from "../../domain/expression";
+import { formatDomain, formatValue, variablesOf } from "../../domain/expression";
 import { PROPERTY_KIND } from "../../domain/status";
-import { Expr, Val } from "../Expr";
+import { Effect, Expr, Val } from "../Expr";
 import { RequirementChips } from "../RequirementChips";
 import { StatusBadge } from "../StatusBadge";
 import { Close } from "../icons";
@@ -88,43 +88,41 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
   if (element.kind === "variable") {
     const v = model.variables.find((x) => x.id === element.id);
     if (!v) return null;
-    title = v.name; kind = "Переменная";
+    title = v.name; kind = "Признак";
     body = (
       <dl>
-        <Row label="Идентификатор"><code>{v.id}</code></Row>
-        <Row label="Тип">{domainKindLabel(v.domain)}: <code className="expr">{formatDomain(v.domain)}</code></Row>
-        <Row label="Начальное значение"><Val value={v.initial_value} /></Row>
-        <Row label="Проверяется в условиях"><ElementLinks context={context} items={model.transitions.filter((t) => variablesOf(t.guard).has(v.id)).map((t) => ({ kind: "transition", id: t.id, name: t.name }))} /></Row>
-        <Row label="Меняется переходами"><ElementLinks context={context} items={model.transitions.filter((t) => t.effects.some((e) => e.variable === v.id)).map((t) => ({ kind: "transition", id: t.id, name: t.name }))} /></Row>
+        <Row label="Допустимые значения">{formatDomain(v.domain)}</Row>
+        <Row label="В начале"><Val value={v.initial_value} /></Row>
+        <Row label="Нужен действиям"><ElementLinks context={context} items={model.transitions.filter((t) => variablesOf(t.guard).has(v.id)).map((t) => ({ kind: "transition", id: t.id, name: t.name }))} /></Row>
+        <Row label="Меняют действия"><ElementLinks context={context} items={model.transitions.filter((t) => t.effects.some((e) => e.variable === v.id)).map((t) => ({ kind: "transition", id: t.id, name: t.name }))} /></Row>
         <Row label="Требования"><RequirementTexts ids={v.requirement_ids} context={context} /></Row>
+        <Row label="Имя в коде"><code>{v.id}</code></Row>
       </dl>
     );
   } else if (element.kind === "transition") {
     const t = model.transitions.find((x) => x.id === element.id);
     if (!t) return null;
-    title = t.name; kind = "Переход";
+    title = t.name; kind = "Действие";
     body = (
       <dl>
-        <Row label="Идентификатор"><code>{t.id}</code></Row>
-        <Row label="Разрешено, если"><Expr value={t.guard} /></Row>
-        <Row label="Изменения">
+        <Row label="Когда возможно"><Expr value={t.guard} /></Row>
+        <Row label="Что станет">
           {t.effects.length === 0 ? <span className="muted">ничего не меняет</span> : (
-            <ul className="effects">{t.effects.map((e) => <li key={e.variable}><code>{e.variable}</code> := <Expr value={e.value} /></li>)}</ul>
+            <ul className="effects">{t.effects.map((e) => <li key={e.variable}><Effect variable={e.variable} value={e.value} /></li>)}</ul>
           )}
         </Row>
         <Row label="Требования"><RequirementTexts ids={t.requirement_ids} context={context} /></Row>
+        <Row label="Имя в коде"><code>{t.id}</code></Row>
       </dl>
     );
   } else if (element.kind === "property") {
     const p = model.properties.find((x) => x.id === element.id);
     if (!p) return null;
-    title = p.name; kind = "Свойство";
+    title = p.name; kind = "Правило";
     const latest = context.checks.flatMap((c) => c.results ?? []).find((r) => r.property_id === p.id && r.version_id === context.version?.id);
     body = (
       <dl>
-        <Row label="Идентификатор"><code>{p.id}</code></Row>
-        <Row label="Тип">{PROPERTY_KIND[p.kind].label}. {PROPERTY_KIND[p.kind].meaning}</Row>
-        <Row label="Условие"><Expr value={p.predicate} /></Row>
+        <Row label={PROPERTY_KIND[p.kind].condition}><Expr value={p.predicate} /></Row>
         <Row label="Смысл">{p.explanation}</Row>
         {p.origin === "proposal" && (
           <Row label="Происхождение">
@@ -133,6 +131,7 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
         )}
         <Row label="Последний результат">{latest ? <StatusBadge status={latest.status} size="sm" /> : <span className="muted">не проверялось</span>}</Row>
         <Row label="Требования"><RequirementTexts ids={p.requirement_ids} context={context} /></Row>
+        <Row label="Имя в коде"><code>{p.id}</code></Row>
       </dl>
     );
   } else if (element.kind === "requirement") {
@@ -156,13 +155,12 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
     }
   } else {
     const v = model.variables.find((x) => x.id === element.variable);
-    title = `${v?.name ?? element.variable}: ${String(element.value)}`; kind = "Значение";
+    title = `${v?.name ?? element.variable}: ${formatValue(element.value)}`; kind = "Значение";
     const sets = model.transitions.filter((t) => t.effects.some((e) => e.variable === element.variable && e.value.kind === "literal" && e.value.value === element.value));
     body = (
       <dl>
-        <Row label="Переменная"><code>{element.variable}</code> = <Val value={element.value} /></Row>
-        <Row label="Устанавливают"><ElementLinks context={context} items={sets.map((t) => ({ kind: "transition", id: t.id, name: t.name }))} /></Row>
-        <Row label="Начальное">{v && v.initial_value === element.value ? "да" : "нет"}</Row>
+        <Row label="Приводят действия"><ElementLinks context={context} items={sets.map((t) => ({ kind: "transition", id: t.id, name: t.name }))} /></Row>
+        <Row label="Так в начале">{v && v.initial_value === element.value ? "да" : "нет"}</Row>
       </dl>
     );
   }

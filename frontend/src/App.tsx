@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ApiCapabilities, ProveryalkaApi } from "./api/api";
 import { DemoApi } from "./api/demo";
-import { isAbort } from "./api/errors";
+import { ApiError, isAbort } from "./api/errors";
 import { HttpApi } from "./api/http";
 import type { ReadyInfo, Session } from "./api/types";
 import { configureFilesForAdapter } from "./extensions/load";
 import { AuthGate, type WorkspaceAccount } from "./app/AuthGate";
-import { useRoute } from "./app/route";
+import { parseRoute, useRoute } from "./app/route";
 import { ConnectionDialog } from "./components/ConnectionDialog";
+import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { NewChat } from "./components/NewChat";
 import { ErrorNotice, QuietStatus } from "./components/Notice";
 import { SessionView } from "./components/SessionView";
@@ -15,7 +16,7 @@ import { PaneSeparator, usePaneWidth } from "./components/PaneSeparator";
 import { Sidebar } from "./components/Sidebar";
 import { GitConnections } from "./components/repositories/GitConnections";
 import { RepositoryDialog } from "./components/repositories/RepositoryDialog";
-import { loadLastSession, loadPrefs, saveLastSession, savePrefs, type Prefs } from "./state/persist";
+import { clearLocal, loadLastSession, loadPrefs, saveLastSession, savePrefs, type Prefs } from "./state/persist";
 import type { Loadable } from "./state/types";
 
 const DEFAULT_PREFS: Prefs = {
@@ -174,10 +175,14 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
     return () => query.removeEventListener("change", onChange);
   }, []);
   const sidebarOpen = narrow ? overlayOpen : prefs.sidebarOpen;
+  const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
+  const [deleted, setDeleted] = useState<string[]>([]);
+  const newChatButton = useRef<HTMLButtonElement>(null);
   const [gitConnectionsOpen, setGitConnectionsOpen] = useState(false);
   const [gitConnectionsBusy, setGitConnectionsBusy] = useState(false);
   const [capabilities, retryCapabilities] = useLoad<ApiCapabilities>((signal) => api.capabilities(signal), [api]);
-  const [sessions, reloadSessions] = useLoad<Session[]>((signal) => api.listSessions(signal), [api, resume]);
+  const [loadedSessions, reloadSessions] = useLoad<Session[]>((signal) => api.listSessions(signal), [api, resume]);
+  const sessions = useMemo(() => ({ ...loadedSessions, data: loadedSessions.data?.filter((item) => !deleted.includes(item.id)) ?? null }), [loadedSessions, deleted]);
 
   // Reopen only this owner's last session when there is no explicit route.
   useEffect(() => {
@@ -189,6 +194,23 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
   useEffect(() => {
     if (!route.error && route.sessionId && (knownSession || !api.ownerId)) saveLastSession(api, route.sessionId);
   }, [route.error, route.sessionId, api, knownSession]);
+
+  const deleteSession = async (id: string) => {
+    try {
+      await api.deleteSession!(id);
+    } catch (failure) {
+      // Already deleted in another tab: the goal is reached.
+      if (!(failure instanceof ApiError && failure.status === 404)) throw failure;
+    }
+  };
+  const onSessionDeleted = (id: string) => {
+    clearLocal(api, id);
+    if (parseRoute(window.location.hash).sessionId === id) navigate({ sessionId: null }, { replace: true });
+    setDeleted((current) => [...current, id]);
+    reloadSessions();
+    setDeleteTarget(null);
+    newChatButton.current?.focus();
+  };
 
   const returnToChats = () => {
     if (narrow) setOverlayOpen(true);
@@ -255,11 +277,16 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
       <Sidebar open={sidebarOpen} onToggle={() => (narrow ? setOverlayOpen((v) => !v) : onToggleSidebar())}
         sessions={sessions} currentId={route.error ? null : route.sessionId} onRetry={reloadSessions}
         onSelect={(id) => { setOverlayOpen(false); navigate({ sessionId: id }); }}
+        onDelete={caps?.deleteSessions && api.deleteSession ? setDeleteTarget : undefined} newChatRef={newChatButton}
         onNew={() => { setOverlayOpen(false); navigate({ sessionId: null }); }}
         onGitConnections={caps?.gitConnections && api.gitConnections ? () => setGitConnectionsOpen(true) : undefined}
         connectionLabel={connectionLabel} connectionTone={tone} onConnection={onConnection} account={account} />
       {sidebarOpen && <PaneSeparator pane={sidebarPane} label="Ширина списка сессий"/>}
       <main className="main">{main}</main>
+      {deleteTarget && (
+        <DeleteSessionDialog title={deleteTarget.title} onDelete={() => deleteSession(deleteTarget.id)}
+          onDeleted={() => onSessionDeleted(deleteTarget.id)} onDismiss={() => setDeleteTarget(null)} />
+      )}
       {gitConnectionsOpen && caps?.gitConnections && api.gitConnections && (
         <RepositoryDialog title="Приватные подключения" busy={gitConnectionsBusy} onClose={() => setGitConnectionsOpen(false)}>
           <GitConnections api={api.gitConnections} onBusy={setGitConnectionsBusy} />

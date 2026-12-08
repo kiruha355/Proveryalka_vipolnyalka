@@ -41,7 +41,7 @@ it("double send is one request, network retry reuses the key and addressed quest
 it("invalid upload preserves draft; successful upload waits for explicit source analysis",async()=>{
   const api=fake();updateLocal(api.id,sid,s=>({...s,draft:"Не потерять"}));
   const send=vi.fn<ProveryalkaApi["sendMessage"]>(async()=>({run_id:"a",session_id:sid,state:"completed",version_id:null,error_code:null}));api.sendMessage=send;
-  const upload=vi.fn<NonNullable<ProveryalkaApi["uploadDocument"]>>().mockRejectedValueOnce(new ApiError("http","Encoding",{status:422,code:"DOCUMENT_ENCODING"})).mockResolvedValue({id:"src",session_id:sid,filename:"rules.txt",media_type:"text/plain",size:10,status:"extracted",text:"Правила",error:null});api.uploadDocument=upload;
+  const upload=vi.fn<NonNullable<ProveryalkaApi["uploadDocument"]>>().mockRejectedValueOnce(new ApiError("http","Encoding",{status:422,code:"DOCUMENT_INVALID"})).mockResolvedValue({id:"src",session_id:sid,filename:"rules.txt",media_type:"text/plain",size:10,status:"extracted",text:"Правила",error:null});api.uploadDocument=upload;
   const {result}=renderHook(()=>useSessionWorkspace({api,capabilities:caps,sessionId:sid}));await waitFor(()=>expect(result.current.detail.loading).toBe(false));
   await act(async()=>{await result.current.uploadDocument(new File(["bad"],"bad.txt"));});
   expect(loadLocal(api.id,sid).draft).toBe("Не потерять");expect(result.current.upload.error).toBeInstanceOf(ApiError);

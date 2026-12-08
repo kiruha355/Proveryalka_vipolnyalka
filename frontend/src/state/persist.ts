@@ -1,4 +1,5 @@
 import type {FileContextRef} from "../api/types";
+import type {ImageRegion} from "../api/images";
 import type {ProveryalkaApi} from "../api/api";
 // Client-side records the backend has no listing endpoint for: run ids of a
 // session, an unsent message with its idempotency key, and the draft text.
@@ -22,10 +23,18 @@ export interface CheckRunRecord {
   startedAt: string;
 }
 
+export interface DraftImageAttachment {
+  sourceId: string;
+  analysisId: string;
+  filename: string;
+  region: ImageRegion | null;
+}
+
 export interface Outbox {
   fileContext?: FileContextRef | null;
   sourceId?: string;
-  imageAnalysis?: { sourceId: string; analysisId: string };
+  baseVersionId?: string;
+  imageAnalysis?: { sourceId: string; analysisId: string; withText?: boolean };
   pendingRetry?: boolean;
   draftRevision?: number;
   text: string;
@@ -43,6 +52,7 @@ export interface SessionLocal {
   openImageId?: string | null;
   draftQuestionId?: string | null;
   draftFileContext?: FileContextRef | null;
+  draftImageAttachment?: DraftImageAttachment | null;
   agentRuns: AgentRunRecord[];
   checkRuns: CheckRunRecord[];
   draft: string;
@@ -88,6 +98,8 @@ export function loadLocal(scope: StorageScope, sessionId: string): SessionLocal 
       agentRuns: Array.isArray(value.agentRuns) ? value.agentRuns : [],
       checkRuns: Array.isArray(value.checkRuns) ? value.checkRuns : [],
       draftFileContext: value.draftFileContext ?? null,
+      draftImageAttachment: value.draftImageAttachment && typeof value.draftImageAttachment.sourceId === "string"
+        && typeof value.draftImageAttachment.analysisId === "string" ? value.draftImageAttachment : null,
       openImageId: typeof value.openImageId === "string" ? value.openImageId : null,
       draftQuestionId: typeof value.draftQuestionId === "string" ? value.draftQuestionId : null,
       draft: typeof value.draft === "string" ? value.draft : "",
@@ -117,10 +129,17 @@ export function updateLocal(scope: StorageScope, sessionId: string, change: (cur
 export function moveLocal(scope: StorageScope, from: string, to: string) {
   const value = loadLocal(scope, from);
   updateLocal(scope, to, () => value);
-  unsavedSessions.delete(storageKey(scope, from));
+  clearLocal(scope, from);
+}
+
+/** Forgets drafts and run ids of a session and the pointer to it as the last opened one. */
+export function clearLocal(scope: StorageScope, sessionId: string) {
+  unsavedSessions.delete(storageKey(scope, sessionId));
   try {
-    if (isAnonymous(scope)) localStorage.removeItem(legacyKey(scope, from));
-    localStorage.removeItem(storageKey(scope, from));
+    if (isAnonymous(scope)) localStorage.removeItem(legacyKey(scope, sessionId));
+    localStorage.removeItem(storageKey(scope, sessionId));
+    const last = `${prefix(scope)}:lastSession`;
+    if (localStorage.getItem(last) === sessionId) localStorage.removeItem(last);
   } catch {
     // ignore
   }

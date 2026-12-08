@@ -9,11 +9,15 @@ from starlette.concurrency import run_in_threadpool
 
 from ..agent.analysis import reference
 from ..agent.errors import AgentError
+from ..agent.quotes import exact_quote
 from ..agent.review import review_model
 from ..behavior import BehavioralModel
 from ..contracts import Contract, ErrorResponse, Run, Source
 from ..services import ServiceError
 from ..storage.sqlite import encode, identifier, now
+
+
+MAX_ATTEMPTS = 3
 
 
 class ReviewRequest(Contract):
@@ -80,29 +84,44 @@ class VersionReviews:
             source = Source.model_validate(context["source"])
             sources[source.id] = source
         mode = "impact" if body.feature else "review"
-        async with self.backend.semaphores["agent"]:
-            draft = await review_model({
-                "mode": mode, "feature": body.feature, "model": model.model_dump(mode="json"),
-                "repository_sources": [context["source"]] if context else [],
-            })
-        ids = {item.id for section in (model.requirements, model.variables, model.transitions, model.properties) for item in section}
-        findings = []
-        for item in draft.findings:
-            if item.source_id not in sources or (item.element_id is not None and item.element_id not in ids):
-                raise ValueError("Unknown source or model element")
-            ref = reference(sources[item.source_id], item.quote)
-            location = None
-            if await run_in_threadpool(self.repositories.repositories.has_context, session_id, item.source_id):
-                location = await run_in_threadpool(self.repositories.locate_reference, session_id, ref.source_id, ref.start, ref.end)
-            if mode == "impact" and item.kind == "impact" and location is None:
-                raise ValueError("An implementation change needs a repository location")
-            findings.append({**item.model_dump(), "source_ref": ref.model_dump(), "location": location})
+        payload = {
+            "mode": mode, "feature": body.feature, "model": model.model_dump(mode="json"),
+            "repository_sources": [context["source"]] if context else [],
+        }
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            async with self.backend.semaphores["agent"]:
+                draft = await review_model(payload)
+            try:
+                findings = [await self.finding(session_id, item, mode, model, sources) for item in draft.findings]
+                break
+            except ValueError as error:
+                if attempt == MAX_ATTEMPTS:
+                    raise
+                payload["validation_feedback"] = str(error)
         return {
             "id": identifier("review"), "session_id": session_id, "version_id": version["id"],
             "spec_hash": version["spec_hash"], "created_at": now(), "mode": mode, "feature": body.feature,
             "source_id": context["source"]["id"] if context else None, "summary": draft.summary,
-            "findings": findings, "model_calls": 1,
+            "findings": findings, "model_calls": attempt,
         }
+
+    async def finding(self, session_id, item, mode, model, sources):
+        ids = {element.id for section in (model.requirements, model.variables, model.transitions, model.properties) for element in section}
+        if item.source_id not in sources:
+            raise ValueError(f"Неизвестный source_id {item.source_id!r}. Доступны: {', '.join(sources)}")
+        if item.element_id is not None and item.element_id not in ids:
+            raise ValueError(f"В модели нет элемента {item.element_id!r}. Укажи существующий id или null")
+        source = sources[item.source_id]
+        quote = await run_in_threadpool(exact_quote, item.quote, [source.text])
+        if quote is None:
+            raise ValueError(f"В источнике {source.id} нет цитаты {item.quote[:200]!r}. Скопируй фрагмент дословно")
+        ref = reference(source, quote)
+        location = None
+        if await run_in_threadpool(self.repositories.repositories.has_context, session_id, source.id):
+            location = await run_in_threadpool(self.repositories.locate_reference, session_id, ref.source_id, ref.start, ref.end)
+        if mode == "impact" and item.kind == "impact" and location is None:
+            raise ValueError(f"Изменение «{item.text[:120]}» должно цитировать код из repository_sources")
+        return {**item.model_dump(), "quote": quote, "source_ref": ref.model_dump(), "location": location}
 
     def save(self, scope, key, request, record):
         with self.store.transaction(write=True) as db:

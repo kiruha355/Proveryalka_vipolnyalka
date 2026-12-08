@@ -30,6 +30,10 @@ def property_name(identifier):
     return f"p_{identifier}"
 
 
+def bounded_name(identifier):
+    return f"b_{identifier}"
+
+
 def string(value, path="value"):
     if any(ord(char) < 32 and char not in ESCAPES for char in value):
         raise UnsupportedConstruct(path, "управляющие символы в строке не поддерживаются")

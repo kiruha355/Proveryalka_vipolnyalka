@@ -72,4 +72,5 @@ export const isDialogueView: Guard<DialogueView> = (v): v is DialogueView =>
 export const isDocumentUpload: Guard<DocumentUpload> = (v): v is DocumentUpload =>
   isObject(v) && isObject(v.source) && isString(v.source.id) && isString(v.source.text) && v.source.text.trim().length > 0
   && isObject(v.document) && v.document.source_id === v.source.id && isString(v.document.filename)
-  && typeof v.document.size_bytes === "number" && typeof v.document.characters === "number";
+  && typeof v.document.size_bytes === "number" && typeof v.document.characters === "number"
+  && (v.document.skipped === undefined || Array.isArray(v.document.skipped));

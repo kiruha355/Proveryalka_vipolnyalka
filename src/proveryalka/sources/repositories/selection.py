@@ -9,7 +9,20 @@ from .index import file_lines
 CODE = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".cs", ".rb", ".php", ".swift", ".c", ".cpp", ".sql", ".tla"}
 DOCS = {".md", ".rst", ".txt"}
 ENTRY_WORDS = {"api", "route", "controller", "handler", "service", "domain", "model", "main"}
-ANCILLARY = {"test", "migration", "alembic", "generated", "fixture"}
+# Слова поведения процесса: такие файлы важнее при одинаковом совпадении с запросом.
+BEHAVIOR_WORDS = {"state", "status", "transition", "workflow", "lifecycle", "fsm"}
+ANCILLARY = {"test", "conftest", "migration", "alembic", "generated", "fixture", "setup", "noxfile", "tox", "github", "changelog"}
+# Запрос пишут по-русски, а идентификаторы в коде английские. Ключ — начало русского слова.
+GLOSSARY = {
+    "состояни": "state", "статус": "status", "переход": "transition", "услови": "condition", "событи": "event",
+    "заказ": "order", "заявк": "request", "оплат": "payment", "платеж": "payment", "платёж": "payment", "возврат": "refund",
+    "отмен": "cancel", "согласов": "approve", "подтвержд": "confirm", "утвержд": "approve", "исполн": "execute",
+    "создани": "create", "удалени": "delete", "доставк": "delivery", "склад": "warehouse", "товар": "product",
+    "корзин": "cart", "бронир": "booking", "пользовател": "user", "авториз": "auth", "вход": "login",
+    "регистрац": "register", "провер": "check", "валидац": "validation", "загрузк": "upload", "файл": "file",
+    "задач": "task", "очеред": "queue", "ошибк": "error", "уведомлен": "notification", "документ": "document",
+    "подписк": "subscription", "клиент": "client", "сервер": "backend", "интерфейс": "frontend",
+}
 SCOPES = {"backend", "frontend"}
 
 
@@ -42,6 +55,7 @@ def imported_modules(path, source):
 
 def select_files(snapshot, contents, query, limits, header_size, reserved_bytes, excluded=()):
     query_words = words(query)
+    query_words |= {english for word in query_words for stem, english in GLOSSARY.items() if word.startswith(stem)}
     scope = query_words & SCOPES
     terms = query_words - scope
     candidates = []
@@ -56,6 +70,7 @@ def select_files(snapshot, contents, query, limits, header_size, reserved_bytes,
         best = max(matches)
         score = 18 * len(path_words & terms) + 6 * best + min(sum(matches), 8)
         score += 6 * len(path_words & ENTRY_WORDS) + (8 if suffix in CODE else 0)
+        score += 6 * len((path_words | words(contents[path])) & BEHAVIOR_WORDS)
         score += 16 * len(path_words & scope)
         if scope and (path_words & (SCOPES - scope)):
             score -= 32

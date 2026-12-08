@@ -47,7 +47,7 @@ interface LibraryProps {
   sessionId: string;
   library: ReturnType<typeof useSessionImages>;
   blocked: boolean;
-  onUse(image: ImageSource, analysisId: string): void;
+  onUse(image: ImageSource, analysisId: string, region: ImageRegion | null): void;
 }
 
 export function SessionImages({ api, sessionId, library, blocked, onUse }: LibraryProps) {
@@ -70,7 +70,7 @@ export function SessionImages({ api, sessionId, library, blocked, onUse }: Libra
           </select>}
           <ImageAnalyses key={selected.id} api={api} sessionId={sessionId} image={selected} blocked={blocked}
             analysisKeys={library.analysisKeys}
-            onUse={id => { library.select(null); onUse(selected, id); }} />
+            onUse={(id, region) => { library.select(null); onUse(selected, id, region); }} />
         </ImageDialog>
       )}
     </>
@@ -78,7 +78,7 @@ export function SessionImages({ api, sessionId, library, blocked, onUse }: Libra
 }
 
 function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: {
-  api: ProveryalkaApi; sessionId: string; image: ImageSource; blocked: boolean; onUse(id: string): void;
+  api: ProveryalkaApi; sessionId: string; image: ImageSource; blocked: boolean; onUse(id: string, region: ImageRegion | null): void;
   analysisKeys: Map<string, string>;
 }) {
   const [drawing, setDrawing] = useState(false);
@@ -186,8 +186,8 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
               <strong>Неуверенно распознано</strong>
               <ul>{result.uncertainties.map((item, index) => <li key={index}>{item}</li>)}</ul>
             </div>}
-            <button type="button" className="button button--small" disabled={blocked || busy} onClick={() => onUse(result.id)}>
-              Использовать в диалоге
+            <button type="button" className="button button--small" disabled={blocked || busy} onClick={() => onUse(result.id, savedRegion)}>
+              Прикрепить к сообщению
             </button>
           </li>;
         })}

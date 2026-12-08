@@ -1,16 +1,20 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useCore } from "../../app/core";
 import type { WorkspaceViewProps } from "../../app/extensions";
 import type { ProveryalkaApi } from "../../api/api";
 import { describeCode, describeError, isAbort } from "../../api/errors";
-import { isTerminal, type VerificationResult } from "../../api/types";
+import { isTerminal, type ModelVersion, type VerificationResult } from "../../api/types";
 import { discussionPrompt } from "../../domain/discussion";
+import { idleActions } from "../../domain/idle";
+import { readableCondition } from "../../domain/readable";
 import { RUN_STATE, statusInfo, summarizeResults } from "../../domain/status";
 import type { CheckRunView } from "../../state/types";
 import { findNarrative, ResultDetail } from "../check/ResultDetail";
+import { sameJson } from "../../domain/versionDiff";
+import { useVariableName } from "../Expr";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { StatusBadge } from "../StatusBadge";
-import { Download, Play, Stop } from "../icons";
+import { Download, Stop } from "../icons";
 
 function ArtifactDownload({ api, runId, name }: { api: ProveryalkaApi; runId: string; name: string }) {
   const [busy, setBusy] = useState(false);
@@ -54,12 +58,36 @@ function ArtifactDownload({ api, runId, name }: { api: ProveryalkaApi; runId: st
   </div>;
 }
 
-function when(check: CheckRunView, demo: boolean): string {
-  const limits = check.results?.[0]?.limits;
-  const suffix = limits ? ` · ${limits.timeout_seconds} с, ${limits.max_states.toLocaleString("ru-RU")} сост.` : "";
-  if (!check.startedAt) return `${demo ? "Записанный прогон" : "Прогон"}${suffix}`;
-  const date = new Date(check.startedAt);
-  return date.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) + suffix;
+function when(check: CheckRunView, demo: boolean, order: number): string {
+  if (!check.startedAt) return `${demo ? "Записанная проверка" : "Проверка"} ${order}`;
+  return new Date(check.startedAt).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+/** Правило над действием, которое никогда не происходит, выполняется без всякой защиты. */
+function IdleActions({ version }: { version: ModelVersion }) {
+  const core = useCore();
+  const name = useVariableName();
+  const idle = useMemo(() => idleActions(version.spec), [version.spec]);
+  if (idle.length === 0) return null;
+  return (
+    <section className="idle-actions" aria-label="Действия, которые не выполняются">
+      {idle.map(({ transition, missing }) => {
+        const conditions = missing.map((part) => `«${readableCondition(part, name)}»`).join(", ");
+        const reason = missing.length > 0
+          ? `В модели нет действия, после которого наступает ${conditions}.`
+          : "Части его условия наступают только по отдельности.";
+        return (
+          <div key={transition.id}>
+            <p>Действие «{transition.name}» ни разу не выполняется. {reason} Правила о нём проверены без этого действия.</p>
+            <button type="button" className="button button--small" onClick={() => core.composeMessage(
+              `Действие «${transition.name}» в модели никогда не выполняется. ${reason} Уточни у меня, чего не хватает, и дополни модель.`)}>
+              Попросить агента дополнить модель
+            </button>
+          </div>
+        );
+      })}
+    </section>
+  );
 }
 
 /** Results whose version or model hash differ from the selected version are not shown as its results. */
@@ -72,6 +100,40 @@ export function boundResults(check: CheckRunView, versionId: string, specHash: s
 function sortForReading(results: VerificationResult[]): VerificationResult[] {
   const rank = (r: VerificationResult) => (r.status === "PROPERTY_VIOLATED" ? 0 : statusInfo(r.status).conclusive ? 2 : 1);
   return [...results].sort((a, b) => rank(a) - rank(b));
+}
+
+/** Verdicts of the parent version next to the current ones; a changed condition makes them incomparable, so it is named. */
+function PreviousResults({ parent, version, checks, current }: {
+  parent: ModelVersion; version: ModelVersion; checks: CheckRunView[]; current: VerificationResult[];
+}) {
+  const before = checks.filter((check) => check.versionId === parent.id)
+    .map((check) => boundResults(check, parent.id, parent.spec_hash).own).find((results) => results.length > 0);
+  if (!before || current.length === 0) return null;
+  const ids = [...new Set([...current, ...before].map((result) => result.property_id))];
+  return (
+    <details className="version-results">
+      <summary>Сравнить с версией {parent.number}</summary>
+      <table>
+        <thead><tr><th scope="col">Правило</th><th scope="col">Версия {parent.number}</th><th scope="col">Версия {version.number}</th></tr></thead>
+        <tbody>
+          {ids.map((id) => {
+            const from = parent.spec.properties.find((item) => item.id === id);
+            const to = version.spec.properties.find((item) => item.id === id);
+            const changed = from && to && (from.kind !== to.kind || !sameJson(from.predicate, to.predicate));
+            const verdict = (results: VerificationResult[], exists: boolean) => {
+              const result = results.find((item) => item.property_id === id);
+              return result ? <StatusBadge status={result.status} size="sm" /> : exists ? "Не проверено" : "Правила нет";
+            };
+            return <tr key={id}>
+              <th scope="row">{to?.name ?? from?.name ?? id}{changed && ". Условие изменилось"}</th>
+              <td>{verdict(before, Boolean(from))}</td>
+              <td>{verdict(current, Boolean(to))}</td>
+            </tr>;
+          })}
+        </tbody>
+      </table>
+    </details>
+  );
 }
 
 export function CheckView({ context }: WorkspaceViewProps) {
@@ -130,30 +192,31 @@ export function CheckView({ context }: WorkspaceViewProps) {
       <div className="view view--empty">
         <div className="empty">
           <h2 className="empty__title">Версия {version.number} ещё не проверялась</h2>
-          <p className="empty__text">Просмотрите процесс и проверяемые правила, затем нажмите «Проверить».</p>
-          <button type="button" className="button button--primary" onClick={core.runCheck} disabled={core.selectedProperties.length === 0}>
-            <Play size={16} /> Проверить версию {version.number}
-          </button>
+          <p className="empty__text">{version.spec.properties.length === 0
+            ? "В модели нет правил для проверки. Опишите в чате, что должно выполняться или что запрещено."
+            : "Проверка перебирает все возможные последовательности действий и ищет ту, что нарушает правило. Запустите её кнопкой «Проверить правила»."}</p>
         </div>
       </div>
     );
   }
 
   const run = selected?.run ?? null;
+  const parent = context.versions.find((item) => item.id === version.parent_id);
   const active = run ? !isTerminal(run.state) : Boolean(selected && selected.results === null && selected.resultsError === null);
 
   return (
     <div className="view check-view">
       {listError}
+      {parent && <PreviousResults parent={parent} version={version} checks={core.workspace.checks} current={ordered} />}
       {checks.length > 1 && (
         <nav className="runs" aria-label="Проверки версии">
-          {checks.map((check) => {
+          {checks.map((check, index) => {
             const summary = summarizeResults(boundResults(check, version.id, version.spec_hash).own);
             const current = check.runId === selected?.runId;
             return (
               <button key={check.runId} type="button" className="run-chip" aria-pressed={current}
                 onClick={() => context.focusTrace({ checkRunId: check.runId, propertyId: "" })}>
-                <span>{when(check, demo)}</span>
+                <span>{when(check, demo, checks.length - index)}</span>
                 <span className={`run-chip__state tone--${check.run && !isTerminal(check.run.state) ? "pending" : summary.tone}`}>
                   {check.run && !isTerminal(check.run.state) ? RUN_STATE[check.run.state] : summary.label}
                 </span>
@@ -165,16 +228,15 @@ export function CheckView({ context }: WorkspaceViewProps) {
 
       {selected && (
         <section className="run-panel" aria-label="Проверка">
-          <div className="run-panel__line">
-            <span className="muted">{when(selected, demo)}</span>
-            {run && <span className={`run-state run-state--${run.state}`}>{RUN_STATE[run.state]}</span>}
+          {run && run.state !== "completed" && <div className="run-panel__line">
+            <span className={`run-state run-state--${run.state}`}>{RUN_STATE[run.state]}</span>
             {active && run && (run.state === "queued" || run.state === "running") && (
               <button type="button" className="button button--small button--ghost" onClick={() => void core.workspace.cancelCheck(selected.runId)}
                 disabled={selected.cancelRequested}>
                 <Stop size={14} /> {selected.cancelRequested ? "Останавливается" : "Остановить"}
               </button>
             )}
-          </div>
+          </div>}
 
           {selected.stream.kind === "reconnecting" && (
             <QuietStatus>Связь с сервером прервана · повтор {selected.stream.attempt}/{selected.stream.maxAttempts}</QuietStatus>
@@ -197,14 +259,14 @@ export function CheckView({ context }: WorkspaceViewProps) {
             <QuietStatus busy>Загрузка результата проверки</QuietStatus>
           )}
           {active && selected.results !== null && selected.results.length === 0 && (
-            <QuietStatus busy>TLC проверяет версию {version.number}</QuietStatus>
+            <QuietStatus busy>Идёт проверка версии {version.number}</QuietStatus>
           )}
           {!active && run?.state === "completed" && !selected.resultsLoading && selected.resultsError === null && selected.results?.length === 0 && (
             <ErrorNotice error={new Error("Сервер завершил проверку без отчёта")} title="Нет результатов" />
           )}
           {bound && bound.foreign > 0 && (
             <p className="warn-text" role="note">
-              {bound.foreign} результат(а) относятся к другой версии или другому хешу модели и скрыты.
+              Часть результатов относится к другой версии модели и скрыта.
             </p>
           )}
 
@@ -216,9 +278,10 @@ export function CheckView({ context }: WorkspaceViewProps) {
               </>}
             </div>
           )}
+          {ordered.length > 0 && <IdleActions version={version} />}
           {ordered.length > 0 && (
             <div className="results">
-              <ul className="results__list" aria-label="Проверяемые правила">
+              {ordered.length > 1 && <ul className="results__list" aria-label="Проверяемые правила">
                 {ordered.map((r) => {
                   const property = version.spec.properties.find((p) => p.id === r.property_id);
                   return (
@@ -231,7 +294,7 @@ export function CheckView({ context }: WorkspaceViewProps) {
                     </li>
                   );
                 })}
-              </ul>
+              </ul>}
           {result?.status === "PROPERTY_VIOLATED" && <div className="discussion-actions" role="group" aria-label="Обсудить контрпример в чате">
             <button type="button" className="button button--small" onClick={() => core.composeMessage(discussionPrompt(version, selected.runId, result, "cause"))}>Объяснить причину</button>
             <button type="button" className="button button--small" onClick={() => core.composeMessage(discussionPrompt(version, selected.runId, result, "correction"))}>Обсудить исправление</button>
@@ -246,10 +309,9 @@ export function CheckView({ context }: WorkspaceViewProps) {
             </div>
           )}
 
-
           {context.capabilities.artifacts && run?.state === "completed" && (
-            <section className="artifacts" aria-label="Файлы прогона">
-              <h4>Файлы прогона</h4>
+            <details className="artifacts">
+              <summary>Файлы проверки</summary>
               {selected.artifacts.loading && <QuietStatus busy>Загрузка списка</QuietStatus>}
               {selected.artifacts.error !== null && <p className="muted">{describeError(selected.artifacts.error)}</p>}
               {selected.artifacts.data && (
@@ -262,7 +324,7 @@ export function CheckView({ context }: WorkspaceViewProps) {
                   ))}
                 </ul>
               )}
-            </section>
+            </details>
           )}
         </section>
       )}

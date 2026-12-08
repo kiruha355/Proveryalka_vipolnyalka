@@ -135,16 +135,27 @@ class TLCChecker:
             return {identifier: outcome for identifier in pending}
         semaphore = asyncio.Semaphore(max(1, self.settings.tlc_parallel))
 
+        async def explore(prop, directory, name, bounded=False):
+            bundle.write(f"{directory}/{MODULE}.cfg", spec.config(prop.id, bounded))
+            arguments = [
+                "-tool", "-workers", "1", "-fp", "1", "-deadlock", "-noGenerateSpecTE",
+                "-metadir", f"{directory}/states", "-dumpTrace", "json", f"{directory}/trace.json",
+                "-config", f"{directory}/{MODULE}.cfg", f"{MODULE}.tla",
+            ]
+            result = await self.process(engine, "tlc2.TLC", arguments, bundle, f"{directory}/tlc", deadline, stop)
+            remove_tree(bundle.file(f"{directory}/states"))
+            outcome = interpret(result, prop, request.model, spec, bundle.file(f"{directory}/trace.json"), request.limits)
+            outcome = self.confirm(request, prop, outcome)
+            step = self.step(name, result)
+            step.update(status=outcome.status, reason=outcome.reason)
+            manifest["steps"].append(step)
+            if outcome.trace:
+                bundle.write(f"{directory}/changes.json", json.dumps(trace_changes(outcome.trace), ensure_ascii=False, indent=2))
+            return outcome
+
         async def check_property(identifier):
             async with semaphore:
                 prop = properties[identifier]
-                directory = f"properties/{identifier}"
-                bundle.write(f"{directory}/{MODULE}.cfg", spec.config(identifier))
-                arguments = [
-                    "-tool", "-workers", "1", "-fp", "1", "-deadlock", "-noGenerateSpecTE",
-                    "-metadir", f"{directory}/states", "-dumpTrace", "json", f"{directory}/trace.json",
-                    "-config", f"{directory}/{MODULE}.cfg", f"{MODULE}.tla",
-                ]
                 if stop.is_set() or asyncio.get_running_loop().time() >= deadline:
                     reason = "cancelled" if stop.is_set() else "timeout"
                     return identifier, Outcome(
@@ -152,15 +163,13 @@ class TLCChecker:
                         "CANCELLED: проверка остановлена до запуска TLC" if stop.is_set() else "Время истекло до запуска TLC для этого свойства",
                         reason=reason,
                     )
-                result = await self.process(engine, "tlc2.TLC", arguments, bundle, f"{directory}/tlc", deadline, stop)
-                remove_tree(bundle.file(f"{directory}/states"))
-                outcome = interpret(result, prop, request.model, spec, bundle.file(f"{directory}/trace.json"), request.limits)
-                outcome = self.confirm(request, prop, outcome)
-                step = self.step(f"tlc:{identifier}", result)
-                step.update(status=outcome.status, reason=outcome.reason)
-                manifest["steps"].append(step)
-                if outcome.trace:
-                    bundle.write(f"{directory}/changes.json", json.dumps(trace_changes(outcome.trace), ensure_ascii=False, indent=2))
+                outcome = await explore(prop, f"properties/{identifier}", f"tlc:{identifier}")
+                if outcome.reason == "domain":
+                    # Выход за область останавливает поиск раньше, чем найдено нарушение внутри областей.
+                    # Найденный путь — окончательный вывод; его отсутствие выводом не считается.
+                    inside = await explore(prop, f"properties/{identifier}/bounded", f"tlc:{identifier}:bounded", bounded=True)
+                    if inside.trace:
+                        outcome = inside
                 return identifier, outcome
 
         return dict(await asyncio.gather(*(check_property(identifier) for identifier in pending)))

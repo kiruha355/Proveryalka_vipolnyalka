@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from proveryalka.agent import dialogue
 from proveryalka.api.app import create_app
 from proveryalka.config import Settings
+from proveryalka.services import ServiceError
 from test_analyst_http import TEXT, Script
 from test_check_api import FakeChecker, wait_run
 
@@ -46,7 +47,7 @@ def test_text_and_markdown_become_sources_with_provenance(client, tmp_path):
     assert body["source"]["text"] == "Заявку можно отменить.\nОтменённую заявку нельзя исполнить."
     assert body["document"] == {
         "source_id": body["source"]["id"], "filename": "Правила.txt", "format": "txt", "media_type": "text/plain",
-        "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "characters": len(body["source"]["text"]),
+        "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "characters": len(body["source"]["text"]), "skipped": [],
     }
     assert upload(client, "../../etc/Правила.txt", data).json() == body
     assert upload(client, "Другое.txt", b"x", "d").json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
@@ -71,9 +72,16 @@ def test_docx_text_extraction_ignores_deleted_text(client):
 
 
 @pytest.mark.parametrize("name,data,status,code", [
-    ("scan.pdf", b"%PDF-1.7", 415, "UNSUPPORTED_DOCUMENT"),
-    ("latin.txt", "Заявка".encode("cp1251"), 422, "DOCUMENT_ENCODING"),
-    ("nul.txt", b"a\x00b", 422, "DOCUMENT_ENCODING"),
+    ("broken.pdf", b"%PDF-1.7", 422, "DOCUMENT_INVALID"),
+    ("nul.txt", b"a\x00b", 415, "UNSUPPORTED_DOCUMENT"),
+    ("program.exe", b"MZ\x90\x00\x03\x00\x00\x00", 415, "UNSUPPORTED_DOCUMENT"),
+    ("old.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 600, 415, "DOCUMENT_LEGACY_OFFICE"),
+    ("locked.docx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 600, 422, "DOCUMENT_ENCRYPTED"),
+    ("rules.rar", b"Rar!\x1a\x07\x01\x00", 415, "DOCUMENT_ARCHIVE_UNSUPPORTED"),
+    ("rules.7z", b"7z\xbc\xaf\x27\x1c\x00\x04", 415, "DOCUMENT_ARCHIVE_UNSUPPORTED"),
+    ("photo.txt", b"\x89PNG\r\n\x1a\n", 415, "DOCUMENT_IS_IMAGE"),
+    ("broken.zip", b"PK\x03\x04 not a zip", 422, "DOCUMENT_INVALID"),
+    ("broken.gz", b"\x1f\x8b\x08broken", 422, "DOCUMENT_INVALID"),
     ("blank.md", b" \n\t", 422, "DOCUMENT_EMPTY"),
     pytest.param("long.txt", b"x" * 5_001, 422, "INPUT_LIMIT", id="text-length-limit"),
     pytest.param("big.txt", b"x" * 200_001, 413, "DOCUMENT_TOO_LARGE", id="document-size-limit"),
@@ -137,7 +145,7 @@ def test_document_source_starts_the_dialogue(tmp_path, monkeypatch):
         source = client.post(f"/api/sessions/{sid}/documents", files={"file": ("case.txt", TEXT.encode(), "text/plain")}, headers={"Idempotency-Key": "d"}).json()["source"]
         foreign = client.post(f"/api/sessions/{other}/messages", json={"source_id": source["id"]}, headers={"Idempotency-Key": "f"})
         assert foreign.status_code == 404
-        assert client.post(f"/api/sessions/{sid}/messages", json={"source_id": source["id"], "text": "x"}, headers={"Idempotency-Key": "both"}).status_code == 422
+        assert client.post(f"/api/sessions/{sid}/messages", json={}, headers={"Idempotency-Key": "empty"}).status_code == 422
         run = client.post(f"/api/sessions/{sid}/messages", json={"source_id": source["id"]}, headers={"Idempotency-Key": "m"}).json()
         assert wait_run(client, run["run_id"])["state"] == "completed"
         assert script.payloads[0]["sources"] == [source]
@@ -170,3 +178,24 @@ def test_normal_utf16_docx_remains_readable(client):
     response = upload(client, "normal.docx", docx("", xml=xml.encode("utf-16")))
     assert response.status_code == 201, response.text
     assert response.json()["source"]["text"] == "Отмена заявки"
+
+
+def test_first_document_write_failure_rolls_back_the_session_and_key(client, monkeypatch):
+    store = client.app.state.backend.store
+    insert_document = store._insert_document
+
+    def create(data):
+        return client.post("/api/sessions/from-document", data={"title": "Правила"}, files={"file": ("rules.txt", data)},
+                           headers={"Idempotency-Key": "first-document"})
+
+    before = client.get("/api/sessions").json()
+
+    def fail_after_insert(*args):
+        insert_document(*args)
+        raise ServiceError(503, "STORAGE_UNAVAILABLE", "Test write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_insert_document", fail_after_insert)
+        assert create(b"original").status_code == 503
+    assert client.get("/api/sessions").json() == before
+    assert create(b"recovered").status_code == 201

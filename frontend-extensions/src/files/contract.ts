@@ -25,7 +25,7 @@ export type GenerationOptions = {
 };
 
 export type GeneratedElement = {
-  kind: "transition" | "variable" | "requirement";
+  kind: "transition" | "variable" | "requirement" | "property";
   id: string;
   name: string;
   requirement_ids: string[];
@@ -231,6 +231,31 @@ export type LineRange = { start: number; end: number };
 
 /** Ссылка из файла на элемент модели — то, что хост умеет выбрать. */
 export type ModelElementRef = { kind: GeneratedElement["kind"]; id: string };
+
+/** Спецификация TLA+ версии: GET /api/models/{id}/versions/{n}/specification. */
+export type Specification = {
+  /** Имя папки при выгрузке. */
+  name: string;
+  version_id: string;
+  spec_hash: string;
+  files: Array<{ path: string; content: string; explanation: string }>;
+};
+
+/** Запись файлов в репозиторий. Токен уходит одним запросом и не сохраняется. */
+export type PublicationRequest = {
+  remote_url: string;
+  token: string;
+  branch: string;
+  generation_id?: string;
+};
+
+export type Publication = {
+  branch: string;
+  commit_sha: string;
+  branch_url: string;
+  review_url: string;
+  directory: string;
+};
 
 /** Версия модели, для которой показываются проекты. */
 export type VersionRef = {

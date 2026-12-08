@@ -336,7 +336,7 @@ def test_cache_separates_engine_property_model_and_compiler(tmp_path, monkeypatc
     assert cache.get(request, "Other", "v1", spec_hash(model)) is None
     assert cache.get(request, "Nonnegative", "v1", "0" * 64) is None
     key = cache_key(spec_hash(model), "Nonnegative", "v1")
-    monkeypatch.setattr("proveryalka.checker.cache.COMPILER_VERSION", "2")
+    monkeypatch.setattr("proveryalka.checker.cache.COMPILER_VERSION", "other")
     assert cache_key(spec_hash(model), "Nonnegative", "v1") != key
     assert cache.get(request, "Nonnegative", "v1", spec_hash(model)) is None
 

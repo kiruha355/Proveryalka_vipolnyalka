@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState, type FormEvent } from "react";
 import { newKey } from "../../api/api";
+import { ApiError } from "../../api/errors";
 import type { GitConnectionsApi, RepositoryImport as ImportBody } from "../../api/repositories";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { GitConnections } from "./GitConnections";
@@ -57,7 +58,7 @@ export function RepositoryImport({ connections, refreshUrl, submit, onBusy }: {
     onBack={() => { setManage(false); list.reload(); }} />;
 
   return <form className="repository-form" onSubmit={event => void send(event)}>
-    <label>URL репозитория<input type="url" className="input" required maxLength={500} value={remote} readOnly={Boolean(refreshUrl)}
+    <label>URL репозитория *<input type="url" className="input" required maxLength={500} value={remote} readOnly={Boolean(refreshUrl)}
       onChange={event => { setRemote(event.target.value); setCredential(""); }} /></label>
     <label>Ветка или commit<input className="input" value={ref} maxLength={200} placeholder="HEAD" onChange={event => setRef(event.target.value)} /></label>
     {connections && <>
@@ -76,6 +77,9 @@ export function RepositoryImport({ connections, refreshUrl, submit, onBusy }: {
       <button type="button" className="button button--small" disabled={busy} onClick={() => setManage(true)}>+ Добавить подключение</button>
     </>}
     {error !== null && <ErrorNotice title={refreshUrl ? "Снимок не обновлён" : "Репозиторий не загружен"} error={error} />}
+    {error instanceof ApiError && error.code === "REPOSITORY_ACCESS_REQUIRED" && <p>{connections
+      ? "Для закрытого репозитория выберите или добавьте подключение."
+      : "Для закрытого репозитория скачайте его архив ZIP и приложите к чату как файл."}</p>}
     {busy ? <QuietStatus busy>Загрузка снимка</QuietStatus>
       : <button className="button button--primary" disabled={!!credential && list.loading}>{error !== null ? "Повторить" : refreshUrl ? "Создать новый снимок" : "Загрузить снимок"}</button>}
   </form>;

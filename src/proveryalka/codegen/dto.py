@@ -69,7 +69,7 @@ class CandidateComparison(Contract):
 
 
 class FileElement(Contract):
-    kind: Literal["requirement", "variable", "transition"]
+    kind: Literal["requirement", "variable", "transition", "property"]
     id: str
     name: str
     requirement_ids: list[str]

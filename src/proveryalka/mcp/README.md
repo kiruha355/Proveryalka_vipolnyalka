@@ -1,4 +1,4 @@
-# MCP Streamable HTTP (#47)
+# MCP Streamable HTTP
 
 Опциональный сервер четырёх инструментов использует официальный Python SDK `mcp==2.3.0`
 и `mcp-types==2.3.0` (уже зафиксированы в `requirements-runtime.lock`). Это адаптер над

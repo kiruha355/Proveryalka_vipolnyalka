@@ -4,7 +4,7 @@
 
 ## Подключение и общие правила
 
-- Сервер: `http://127.0.0.1:8000`, один процесс на одну SQLite-базу. CORS и раздача статики не подключены: для отдельного dev-сервера фронтенда нужен proxy на `/api`, `/health`, `/ready`.
+- Сервер: `http://127.0.0.1:8000`, один процесс на одну SQLite-базу. `scripts/run-stack.sh` отдаёт собранный интерфейс на том же адресе. Для dev-сервера фронтенда нужен proxy на `/api`, `/health`, `/ready`.
 - Тела JSON запрещают неизвестные поля. Ошибка: `{"error":{"code","message","details"}}`; у `422 INVALID_REQUEST` в `details` — `path`, `type`, `message` без введённых данных.
 - Создающие POST требуют `Idempotency-Key` (1–128 символов). Повтор того же ключа с тем же телом возвращает первоначальный ответ без повторного выполнения, даже если состояние диалога уже изменилось; другое тело с тем же ключом — `409 IDEMPOTENCY_CONFLICT`. Для нового действия нужен новый ключ.
 - `202` означает, что запуск принят. Результат приходит через `GET /api/runs/{run_id}` и SSE. Асинхронная ошибка видна в `Run.error_code`, а не в HTTP-статусе исходного POST.
@@ -12,28 +12,36 @@
 
 ## Маршруты
 
-Новые и изменённые отмечены **жирным**.
-
 | Метод и путь | Запрос | Ответ |
 |---|---|---|
 | `POST /api/sessions` | `{title, mode?}` + ключ | `201 Session` |
-| `GET /api/sessions/{sid}` | — | `200 SessionDetail` (**+ `documents: DocumentInfo[]`**) |
+| `GET /api/sessions/{sid}` | — | `200 SessionDetail` с полем `documents` |
+| `GET /api/sessions` | — | `200 Session[]` |
+| `DELETE /api/sessions/{sid}` | — | `204`; `409 SESSION_DELETE_BUSY` при активном запуске |
 | `POST /api/sessions/{sid}/sources` | `{text, requirements?}` + ключ | `201 Source` |
-| **`POST /api/sessions/{sid}/documents`** | `multipart/form-data`, поле `file` + ключ | `201 DocumentUpload` |
-| **`POST /api/sessions/{sid}/messages`** | **`MessageCreate`** + ключ | `202 Run` (agent) |
-| **`GET /api/sessions/{sid}/dialogue`** | — | `200 DialogueView` |
-| **`POST /api/sessions/{sid}/pending/retry`** | без тела + ключ | `202 Run` (agent) |
-| **`POST /api/sessions/{sid}/pending/discard`** | без тела | `200 DialogueView` |
+| `POST /api/sessions/{sid}/documents` | `multipart/form-data`, поле `file` + ключ | `201 DocumentUpload` |
+| `POST /api/sessions/{sid}/messages` | `MessageCreate` + ключ | `202 Run` (agent) |
+| `GET /api/sessions/{sid}/dialogue` | — | `200 DialogueView` |
+| `POST /api/sessions/{sid}/pending/retry` | без тела + ключ | `202 Run` (agent) |
+| `POST /api/sessions/{sid}/pending/discard` | без тела | `200 DialogueView` |
 | `GET /api/runs/{run_id}` | — | `200 Run` |
 | `POST /api/runs/{run_id}/cancel` | без тела | `202 Run`; повтор допустим |
 | `GET /api/runs/{run_id}/events` | `Last-Event-ID?` | `200 text/event-stream` |
 | `GET /api/sessions/{sid}/models` | — | `200 Model[]` |
 | `GET /api/models/{mid}/versions[/{n}]` | — | `200 ModelVersion[]` / `ModelVersion` |
 | `POST /api/models/{mid}/versions` | `{spec, parent_id?}` + ключ | `201 ModelVersion` (ручная правка) |
-| **`POST /api/models/{mid}/versions/{n}/checks`** | `{property_ids?, limits?, explain?}` + ключ | `202 Run` (check) |
-| **`GET /api/checks/{run_id}`** | — | `200 {run, results, explanation}` |
-| **`POST /api/checks/{run_id}/explanation`** | без тела + ключ | `202 Run` (explain) |
+| `GET /api/models/{mid}/versions/{n}/specification` | — | `200 {name, version_id, spec_hash, files:[{path, content, explanation}]}`, файлы TLA+ |
+| `POST /api/models/{mid}/versions/{n}/publications` | `{remote_url, branch, token, generation_id?}` | `201 {branch, commit_sha, branch_url, review_url, directory}`, запись в новую ветку |
+| `POST /api/models/{mid}/versions/{n}/checks` | `{property_ids?, limits?, explain?}` + ключ | `202 Run` (check) |
+| `GET /api/checks/{run_id}` | — | `200 {run, results, explanation}` |
+| `POST /api/checks/{run_id}/explanation` | без тела + ключ | `202 Run` (explain) |
 | `GET /api/checks/{run_id}/artifacts[/{name}]` | — | список файлов / bytes |
+| `POST /api/sessions/from-document` | `multipart/form-data`: `title`, `file` + ключ | `201`, чат и документ одним запросом |
+| `GET /api/sessions/{sid}/versions/{vid}/reviews` | — | `200`, сохранённые ревью версии |
+| `POST /api/sessions/{sid}/versions/{vid}/reviews` | `{snapshot_id?, feature?}` + ключ | `201`, ревью модели или оценка влияния функции |
+| `POST /api/sessions/{sid}/versions/{vid}/reviews/{rid}/apply` | без тела + ключ | `202 Run`, подготовка новой версии |
+
+Маршруты репозиториев, изображений, генерации и аккаунтов описаны в README [репозиториев](../sources/repositories/README.md), [изображений](../images/README.md), [генератора](../codegen/README.md) и в [контракте аккаунтов](../../../reports/auth-contract.md).
 
 ## DTO
 
@@ -42,8 +50,9 @@ type MessageCreate =
   | {text: string; question_id?: string}   // ответ в диалоге; question_id — адресный ответ одному открытому вопросу
   | {source_id: string};                   // начать разбор с сохранённого источника (документа или POST /sources)
 
-type DocumentInfo = {source_id: string; filename: string; format: "txt"|"md"|"docx";
-  media_type: string; size_bytes: number; sha256: string; characters: number};
+type DocumentInfo = {source_id: string; filename: string; format: string;
+  media_type: string; size_bytes: number; sha256: string; characters: number;
+  skipped: {path: string; reason: string}[]};
 type DocumentUpload = {source: Source; document: DocumentInfo};
 
 type Question = {id: string; text: string; reason: string; kind: "missing"|"conflict"|"assumption";
@@ -101,9 +110,9 @@ type VerificationNarrative = {summary: string; question: string|null;
 3. Подписаться на SSE agent run. По `run_finished` прочитать `GET /dialogue`.
 4. Пока `status = needs_clarification`: показать `open_question_ids`; ответ на конкретный вопрос — `POST /messages {text, question_id}`; общий ответ — без `question_id`.
 5. `status = ready` и `model != null`: показать модель (`GET /models/{model_id}/versions/{number}`). TLC не запускается автоматически.
-6. Кнопка «Проверить»: `POST /models/{mid}/versions/{n}/checks {"explain": true}` + ключ. SSE check run: `check_started`, `check_finished` (статусы свойств), `explanation_queued` (`explanation_run_id`), `run_finished`. Затем `GET /checks/{id}`: `results` уже окончательны; `explanation.state` идёт `queued → running → ready|failed`. За объяснением можно следить по SSE `explanation_run_id` либо опросом `GET /checks/{id}`.
+6. Кнопка «Проверить правила»: `POST /models/{mid}/versions/{n}/checks {"explain": true}` + ключ. SSE check run: `check_started`, `check_finished` (статусы свойств), `explanation_queued` (`explanation_run_id`), `run_finished`. Затем `GET /checks/{id}`: `results` уже окончательны; `explanation.state` идёт `queued → running → ready|failed`. За объяснением можно следить по SSE `explanation_run_id` либо опросом `GET /checks/{id}`.
 7. Вопрос о результате в чате (`POST /messages {text}`) получает отчёт проверки текущей версии и сохранённое объяснение; ответ — в `message_delta`/`reply`.
-8. Правка правила только явной фразой пользователя; аналитик записывает её в `corrections` с цитатой, создаётся новая версия (`model_proposed.changed = true`). Далее снова кнопка «Проверить» для новой версии. Результаты прежней версии сохраняются в её check run.
+8. Правка правила только явной фразой пользователя; аналитик записывает её в `corrections` с цитатой, создаётся новая версия (`model_proposed.changed = true`). Далее снова кнопка «Проверить правила» для новой версии. Результаты прежней версии сохраняются в её check run.
 
 ## SSE
 
@@ -131,7 +140,7 @@ type VerificationNarrative = {summary: string; question: string|null;
 - Объясняется отчёт неизменяемой проверенной версии: запрос к LLM строится из сохранённого запроса проверки, а не из текущего состояния диалога или новых версий.
 - Повтор: `POST /api/checks/{id}/explanation` с новым ключом. TLC не запускается. Коды: `409 CHECK_PENDING` (нет отчёта или проверка не `completed`), `409 NOT_EXPLAINABLE` (ядро не запускалось: `executed=false`), `409 EXPLANATION_ACTIVE`, `409 EXPLANATION_READY`, `429 QUEUE_FULL`.
 - `explain:true` после отчёта ставит объяснение в очередь автоматически. Если очередь заполнена, `explanation.state = not_requested` — кнопка «Объяснить» делает тот же POST.
-- Ошибки объяснения в `explanation.error_code`: `EXPLANATION_FAILED`, `INVALID_EXPLANATION` (LLM дважды вернул объяснение, не совпадающее с отчётом), `PROVIDER_*`, `RUN_TIMEOUT`, `SERVER_RESTARTED`, `CANCELLED`.
+- Ошибки объяснения в `explanation.error_code`: `EXPLANATION_FAILED`, `INVALID_EXPLANATION` (LLM трижды вернул объяснение, не совпадающее с отчётом), `PROVIDER_*`, `RUN_TIMEOUT`, `SERVER_RESTARTED`, `CANCELLED`.
 
 ## Незавершённый ход, отмена и восстановление
 
@@ -152,9 +161,8 @@ type VerificationNarrative = {summary: string; question: string|null;
 
 ## Ошибки отправки сообщения
 
-`source_id` прикрепляет сохранённый источник к новому или начатому диалогу.
+`source_id` прикрепляет сохранённый источник к новому или начатому диалогу, отдельно или вместе с `text`.
 `base_version_id` задаёт неизменяемую базу анализа в рамках текущей сессии.
-Для запроса с `text` и `source_id` одновременно базовая версия обязательна.
 `question_id` допустим с текстом и относится к открытому вопросу этой версии.
 
 `409 SESSION_BUSY` означает активный ход, `409 PENDING_MESSAGE` требует завершить
@@ -167,9 +175,12 @@ type VerificationNarrative = {summary: string; question: string|null;
 
 `POST /api/sessions/{sid}/documents`, `multipart/form-data`, одно поле `file`, `Idempotency-Key`. Файл не сохраняется на диск: извлечённый текст становится обычным `Source`, происхождение — в `DocumentInfo`.
 
-- Формат по расширению имени: `.txt`, `.md`/`.markdown` — UTF-8 (BOM допускается, переводы строк приводятся к `\n`); `.docx` — текст абзацев, табуляций, переносов и ячеек таблиц из `word/document.xml`; удалённый в рецензировании текст не включается.
-- Ограничения: тело до `PROVERYALKA_MAX_DOCUMENT_BYTES` (5 МиБ) — проверяется по `Content-Length` до разбора, иначе `413 DOCUMENT_TOO_LARGE` (`411 LENGTH_REQUIRED` без заголовка); текст до `PROVERYALKA_MAX_INPUT_CHARS`; в DOCX не более 2000 частей и 20 МиБ распакованного `document.xml`; DTD и сущности запрещены; зашифрованный DOCX не поддерживается.
-- Ошибки: `415 UNSUPPORTED_DOCUMENT`, `422 DOCUMENT_ENCODING`, `422 DOCUMENT_EMPTY`, `422 DOCUMENT_INVALID`, `422 INPUT_LIMIT`, `413 DOCUMENT_TOO_LARGE`.
+- Документы: DOCX, XLSX, PPTX, ODT, ODS, ODP, PDF с текстовым слоем, RTF, HTML, EML, MHTML (в том числе выгрузка Confluence с расширением `.doc`).
+- Текстовые файлы с любым расширением: код, CSV, JSON, YAML, XML, BPMN, PlantUML, журналы. Кодировки: UTF-8, UTF-16 и UTF-32 с BOM, Windows-1251, KOI8-R, CP866.
+- Архивы ZIP, TAR, GZ, BZ2, XZ, до трёх уровней вложенности. Тексты файлов объединяются под строками `Файл: путь`. Если они не помещаются в `PROVERYALKA_MAX_INPUT_CHARS`, сначала берутся документы и схемы, затем код о состояниях, в конце тесты.
+- `DocumentInfo.skipped` перечисляет с причиной всё, что не вошло в текст: изображения и двоичные файлы архива, служебные папки, файлы с секретами, страницы PDF без текста, вложения писем.
+- Ограничения: файл до `PROVERYALKA_MAX_DOCUMENT_BYTES` (20 МиБ), проверяется по `Content-Length` до разбора; в распакованном архиве до 100 МиБ и 2000 файлов; извлечение до 60 секунд; DTD и сущности XML запрещены. Архив читается в памяти и не распаковывается на диск.
+- Ошибки: `415 UNSUPPORTED_DOCUMENT`, `415 DOCUMENT_IS_IMAGE`, `415 DOCUMENT_LEGACY_OFFICE` (DOC, XLS, PPT), `415 DOCUMENT_ARCHIVE_UNSUPPORTED` (RAR, 7Z), `422 DOCUMENT_ENCRYPTED`, `422 DOCUMENT_NO_TEXT`, `422 DOCUMENT_EMPTY`, `422 DOCUMENT_INVALID`, `422 ARCHIVE_NO_TEXT`, `422 INPUT_LIMIT`, `413 DOCUMENT_TOO_LARGE`, `413 ARCHIVE_TOO_LARGE`, `413 DOCUMENT_TIME_LIMIT`, `411 LENGTH_REQUIRED`.
 - `filename` — только подпись: путь клиента отбрасывается, непечатаемые символы удаляются, до 200 символов.
 - Повтор ключа с тем же файлом возвращает тот же `source`; другой файл с тем же ключом — `409`.
 
@@ -178,7 +189,7 @@ type VerificationNarrative = {summary: string; question: string|null;
 `PROVERYALKA_LLM_PROVIDER` выбирает исполнителя аналитика; клиенту выбор не виден, кроме `/ready.llm_provider`.
 
 - `codex` (локальный вариант по умолчанию в `.env.example`): приложение само запускает отдельный `codex app-server --listen stdio://` на время запроса, авторизация — уже выполненный `codex login` с подпиской ChatGPT. Токены приложение не читает. Поток эфемерный, рабочий каталог — пустой временный, sandbox `read-only` без сети, MCP-серверы, плагины, hooks, память, shell и браузер отключены только для этого процесса; изоляция проверяется до запроса к модели. Любая попытка действия вместо ответа прерывает ход (`PROVIDER_TOOL_USE`). Настройки: `PROVERYALKA_CODEX_BIN`, `PROVERYALKA_CODEX_MODEL`, `PROVERYALKA_CODEX_EFFORT` (по умолчанию — значения из конфигурации Codex пользователя).
-- `openai`: OpenAI-совместимый Responses API по `OPENAI_BASE_URL`/`OPENAI_API_KEY`/`OPENAI_MODEL`. Endpoint МАИ отложен: TLS-цепочка `Russian Trusted Root CA` не проходит проверку на этом Mac, автоматического переключения на него нет.
+- `openai`: OpenAI-совместимый Responses API по `OPENAI_BASE_URL`/`OPENAI_API_KEY`/`OPENAI_MODEL`; `OPENAI_REASONING_EFFORT` передаётся в `reasoning.effort`, пустое значение не передаётся. С endpoint `https://api-ai.mai.ru/v1` и моделью `deepseek-v4.1-flash` проверены диалог, ревью и разбор репозиториев.
 
 Ответ любого провайдера проходит ту же Pydantic-валидацию, строится BehavioralModel, проверку выполняет только TLC.
 

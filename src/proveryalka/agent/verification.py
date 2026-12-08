@@ -99,16 +99,30 @@ async def check_behavior_tool(ctx: RunContextWrapper[VerificationContext]) -> st
     return check_context(await perform_check(ctx.context), used_chars=ctx.context.input_chars)
 
 
+def drop_repeated_properties(report, narrative):
+    """LLM иногда повторяет элемент того же свойства: остаётся первый, чьи шаги совпадают с трассой."""
+    traces = {result.property_id: [step.number for step in result.trace] for result in report.results}
+    chosen = {}
+    for item in narrative.properties:
+        def matches(candidate):
+            return [step.number for step in candidate.steps] == traces.get(candidate.property_id)
+        current = chosen.get(item.property_id)
+        if current is None or matches(item) and not matches(current):
+            chosen[item.property_id] = item
+    return narrative.model_copy(update={"properties": list(chosen.values())})
+
+
 def validate_explanation(report, narrative):
     known = {result.property_id: result for result in report.results}
     ids = [item.property_id for item in narrative.properties]
     if len(set(ids)) != len(ids) or set(ids) != set(known):
-        raise ValueError("Объяснение относится к другим свойствам")
+        raise ValueError(f"Объяснение относится к другим свойствам. Нужен один элемент для каждого из {list(known)}, получены {ids}")
     for item in narrative.properties:
         expected = [step.number for step in known[item.property_id].trace]
         actual = [step.number for step in item.steps]
         if actual != expected:
-            raise ValueError("Объяснение содержит неверные или пропущенные шаги трассы")
+            raise ValueError("Объяснение содержит неверные или пропущенные шаги трассы. "
+                             f"Для {item.property_id} нужны шаги {expected}, получены {actual}")
 
 
 def model_context(request: VerificationRequest):
@@ -134,12 +148,13 @@ async def explain_report(request: VerificationRequest, report: VerificationRepor
             agent, input=json.dumps(payload, ensure_ascii=False), max_turns=1,
             run_config=RunConfig(tracing_disabled=True, model_settings=ModelSettings(store=False)),
         )
-    validate_explanation(report, result.final_output)
-    return result.final_output
+    narrative = drop_repeated_properties(report, result.final_output)
+    validate_explanation(report, narrative)
+    return narrative
 
 
-async def explain_saved_report(request: VerificationRequest, report: VerificationReport, attempts: int = 2) -> VerificationNarrative:
-    """Объяснение уже сохранённого отчёта без повторной проверки; неверная структура исправляется один раз."""
+async def explain_saved_report(request: VerificationRequest, report: VerificationReport, attempts: int = 3) -> VerificationNarrative:
+    """Объяснение уже сохранённого отчёта без повторной проверки; неверная структура исправляется до двух раз."""
     report = validate_report(request, report)
     problem = None
     for _ in range(attempts):
@@ -192,13 +207,14 @@ async def verify_and_explain(
                 else:
                     if context.report is None:
                         raise ValueError("Агент не вызвал проверяющий инструмент")
+                    narrative = drop_repeated_properties(context.report, result.final_output)
                     try:
-                        validate_explanation(context.report, result.final_output)
+                        validate_explanation(context.report, narrative)
                     except ValueError as error:
                         problem = str(error)
                         rejected = result.final_output.model_dump(mode="json")
                     else:
-                        explanation = result.final_output
+                        explanation = narrative
             if problem is not None:
                 explanation = await explain_report(request, context.report, problem, rejected)
         return VerificationOutcome(request=request, report=context.report, explanation=explanation, check_id=context.check_id)

@@ -14,57 +14,57 @@ export interface StatusInfo {
 export const STATUS: Record<VerificationStatus, StatusInfo> = {
   PROPERTY_HOLDS: {
     label: "Выполняется",
-    meaning: "Свойство выполнено во всех состояниях этой конечной модели при заданных лимитах.",
+    meaning: "Правило выполняется во всех состояниях, в которые может прийти процесс.",
     tone: "holds",
     conclusive: true,
   },
   PROPERTY_VIOLATED: {
     label: "Нарушено",
-    meaning: "Движок нашёл допустимую последовательность, нарушающую свойство.",
+    meaning: "Найдена последовательность действий, после которой правило нарушено.",
     tone: "violated",
     conclusive: true,
   },
   MODEL_INVALID: {
-    label: "Модель отклонена",
-    meaning: "Проверяющее ядро не приняло модель. Вывода о свойстве нет; исправьте модель.",
+    label: "Не проверено",
+    meaning: "Модель не позволила закончить проверку, поэтому вывода о правиле нет.",
     tone: "invalid",
     conclusive: false,
   },
   TIMEOUT: {
     label: "Время истекло",
-    meaning: "Проверка не завершена: перебор остановлен по лимиту времени. Это не означает, что свойство выполняется.",
+    meaning: "Проверка не успела перебрать все состояния, поэтому вывода о правиле нет.",
     tone: "incomplete",
     conclusive: false,
   },
   STATE_LIMIT_REACHED: {
     label: "Лимит состояний",
-    meaning: "Проверка не завершена: перебор остановлен по лимиту состояний или глубины. Это не означает, что свойство выполняется.",
+    meaning: "Состояний больше, чем проверка успевает перебрать, поэтому вывода о правиле нет.",
     tone: "incomplete",
     conclusive: false,
   },
   ENGINE_ERROR: {
-    label: "Ошибка движка",
-    meaning: "Проверка не выполнена или прервана сбоем. Вывода о свойстве нет.",
+    label: "Сбой проверки",
+    meaning: "Проверка прервалась из-за сбоя, вывода о правиле нет.",
     tone: "error",
     conclusive: false,
   },
 };
 
 export const NEXT_STEP: Partial<Record<VerificationStatus, string>> = {
-  MODEL_INVALID: "Исправьте модель по сообщению движка и запустите проверку заново.",
-  TIMEOUT: "Увеличьте время проверки или уменьшите области значений модели.",
-  STATE_LIMIT_REACHED: "Увеличьте лимит состояний или уменьшите области значений модели.",
-  ENGINE_ERROR: "Проверьте Java/TLC на сервере (/ready) и запустите проверку заново.",
+  MODEL_INVALID: "Если рядом есть нарушенные правила, исправьте сначала их. Иначе опишите агенту, когда это действие запрещено.",
+  TIMEOUT: "Попросите агента сократить число значений в модели.",
+  STATE_LIMIT_REACHED: "Попросите агента сократить число значений в модели.",
+  ENGINE_ERROR: "Запустите проверку заново. Если сбой повторится, проверьте Java на сервере.",
 };
 
 const KIND_MEANING: Partial<Record<PropertyKind, Partial<Record<VerificationStatus, string>>>> = {
   reachable: {
-    PROPERTY_HOLDS: "Движок нашёл допустимый путь к целевому состоянию.",
-    PROPERTY_VIOLATED: "Движок перебрал все достижимые состояния: цель недостижима.",
+    PROPERTY_HOLDS: "Найдена последовательность действий, которая приводит к цели.",
+    PROPERTY_VIOLATED: "Перебраны все состояния процесса, ни одно из них не соответствует цели.",
   },
   deadlock_free: {
-    PROPERTY_HOLDS: "Во всех достижимых состояниях есть разрешённый переход или допустимая остановка.",
-    PROPERTY_VIOLATED: "Найдено достижимое состояние без разрешённых переходов, где останавливаться нельзя.",
+    PROPERTY_HOLDS: "Из каждого состояния есть разрешённое действие, или остановка в нём допустима.",
+    PROPERTY_VIOLATED: "Найдено состояние, где останавливаться нельзя, а разрешённых действий нет.",
   },
 };
 
@@ -82,11 +82,11 @@ export function statusInfo(status: string): StatusInfo {
   };
 }
 
-export const PROPERTY_KIND: Record<PropertyKind, { label: string; meaning: string }> = {
-  invariant: { label: "Инвариант", meaning: "Условие истинно во всех достижимых состояниях." },
-  forbidden_state: { label: "Запрещённое состояние", meaning: "Состояние с этим условием недостижимо." },
-  reachable: { label: "Достижимость", meaning: "Существует путь к состоянию с этим условием." },
-  deadlock_free: { label: "Без тупиков", meaning: "Остановиться можно только в состояниях с этим условием." },
+export const PROPERTY_KIND: Record<PropertyKind, { label: string; meaning: string; condition: string }> = {
+  invariant: { label: "Инвариант", meaning: "Условие выполняется в каждом состоянии процесса.", condition: "Всегда" },
+  forbidden_state: { label: "Запрещённое состояние", meaning: "Состояние с этим условием никогда не наступает.", condition: "Запрещено" },
+  reachable: { label: "Достижимость", meaning: "К состоянию с этим условием можно прийти.", condition: "Должно быть возможно" },
+  deadlock_free: { label: "Без тупиков", meaning: "Остановиться можно только в состояниях с этим условием.", condition: "Остановка допустима" },
 };
 
 export type TraceRole = "counterexample" | "witness" | "unreachable" | "none";
@@ -125,7 +125,7 @@ export function summarizeResults(results: VerificationResult[]): CheckSummary {
   if (violated > 0) return { tone: "violated", label: violated === 1 ? "Найдено нарушение" : `Нарушений: ${violated}` };
   if (rest > 0) {
     const invalid = results.some((r) => r.status === "MODEL_INVALID");
-    return { tone: invalid ? "invalid" : "incomplete", label: invalid ? "Модель отклонена" : "Проверка не завершена" };
+    return { tone: invalid ? "invalid" : "incomplete", label: invalid ? "Проверены не все правила" : "Проверка не завершена" };
   }
-  return { tone: "holds", label: holds === 1 ? "Свойство выполняется" : `Выполняются все ${holds}` };
+  return { tone: "holds", label: holds === 1 ? "Правило выполняется" : `Выполняются все ${holds}` };
 }

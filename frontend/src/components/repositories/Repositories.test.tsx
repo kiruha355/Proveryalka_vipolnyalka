@@ -8,6 +8,7 @@ import type { GitConnection, GitConnectionsApi, RepositoryApi, RepositorySnapsho
 import type { Run } from "../../api/types";
 import { parseRoute } from "../../app/route";
 import { GitConnections } from "./GitConnections";
+import { NewRepository } from "./NewRepository";
 import { RepositoryCitations, RepositoryQuote } from "./RepositoryCitation";
 import { RepositorySnapshots } from "./RepositorySnapshots";
 
@@ -81,7 +82,7 @@ it("imports a private repository into a new chat once, reuses the key after a lo
   const { unmount } = render(<App initialApi={api} />);
   fireEvent.click(await screen.findByRole("button", { name: "Подключить репозиторий" }));
   const dialog = screen.getByRole("dialog", { name: "Подключить репозиторий" });
-  fireEvent.change(within(dialog).getByLabelText("URL репозитория"), { target: { value: REMOTE } });
+  fireEvent.change(within(dialog).getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
   fireEvent.change(within(dialog).getByLabelText("Ветка или commit"), { target: { value: "develop" } });
   await within(dialog).findByRole("option", { name: REMOTE });
   fireEvent.change(within(dialog).getByLabelText("Приватное подключение"), { target: { value: connection.id } });
@@ -102,6 +103,26 @@ it("imports a private repository into a new chat once, reuses the key after a lo
   expect(repositories.get).toHaveBeenCalledWith(session.id, snapshot.id, expect.any(AbortSignal));
 });
 
+it("gives the corrected repository its own chat after a failed import", async () => {
+  const repositories = repositoryApi();
+  repositories.import.mockRejectedValueOnce(new ApiError("http", "denied", { status: 403, code: "REPOSITORY_ACCESS_REQUIRED" }));
+  const failed = { ...session, id: "failed-session" };
+  const api = Object.assign(new DemoApi(), {
+    createSession: vi.fn().mockResolvedValueOnce(failed).mockResolvedValueOnce(session), deleteSession: vi.fn().mockResolvedValue(undefined),
+  });
+  const onImported = vi.fn();
+  render(<NewRepository api={api} repositories={repositories} disabled={false} onImported={onImported} />);
+  fireEvent.click(screen.getByRole("button", { name: "Подключить репозиторий" }));
+  fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: "https://github.com/team/closed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Загрузить снимок" }));
+  expect(await screen.findByText(/скачайте его архив ZIP/)).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
+  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+  await waitFor(() => expect(onImported).toHaveBeenCalledWith(session, snapshot.id));
+  expect(api.createSession).toHaveBeenCalledTimes(2);
+  expect(api.deleteSession).toHaveBeenCalledExactlyOnceWith(failed.id);
+});
+
 it("clears the token before the server responds and supports access check and revoke", async () => {
   const api = connectionsApi();
   let finish!: (connection: GitConnection) => void;
@@ -109,10 +130,10 @@ it("clears the token before the server responds and supports access check and re
   const token = "fixture-secret-read-only";
   render(<GitConnections api={api} />);
   fireEvent.click(await screen.findByRole("button", { name: "+ Добавить подключение" }));
-  fireEvent.change(screen.getByLabelText("URL репозитория"), { target: { value: REMOTE } });
-  const tokenInput = screen.getByLabelText("Токен для чтения");
+  fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
+  const tokenInput = screen.getByLabelText("Токен для чтения *");
   fireEvent.change(tokenInput, { target: { value: token } });
-  fireEvent.change(screen.getByLabelText("Действует до"), { target: { value: "2030-11-21T12:30" } });
+  fireEvent.change(screen.getByLabelText("Действует до *"), { target: { value: "2030-11-21T12:30" } });
   fireEvent.click(screen.getByRole("button", { name: "Сохранить подключение" }));
   expect(api.create).toHaveBeenCalledWith({ remote_url: REMOTE, token, expires_at: expect.any(Number) });
   expect(tokenInput).toHaveValue("");
@@ -143,10 +164,15 @@ it("uses the server selection, shows context coverage and refreshes to a new sel
   fireEvent.click(screen.getByRole("button", { name: "Подобрать файлы по запросу" }));
   await waitFor(() => expect(screen.queryByText("Отбор файлов")).toBeNull());
   expect(api.plan).toHaveBeenCalledWith(session.id, snapshot.id, { query: "Резервирование" });
+  fireEvent.click(screen.getByRole("button", { name: "Подобрать ещё не разобранные файлы" }));
+  await waitFor(() => expect(api.plan).toHaveBeenLastCalledWith(session.id, snapshot.id, { query: "Резервирование заказа", extend: true }));
+  await waitFor(() => expect(screen.queryByText("Отбор файлов")).toBeNull());
+  fireEvent.change(screen.getByLabelText("Область анализа"), { target: { value: "Резервирование заказа" } });
   expect(api.analyze).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Анализировать выбранные файлы" }));
   await waitFor(() => expect(onRun).toHaveBeenCalledWith(accepted, expect.stringContaining(COMMIT.slice(0, 12))));
   expect(api.analyze).toHaveBeenCalledWith(session.id, snapshot.id, { ...selection, query: "Резервирование заказа" }, expect.any(String));
+  await waitFor(() => expect(props.onClose).toHaveBeenCalledTimes(1));
   expect(await screen.findByText("Идёт анализ снимка")).toBeInTheDocument();
   rerender(<RepositorySnapshots {...props} runs={new Map([[accepted.run_id, { ...accepted, state: "completed" }]])} snapshotId={snapshot.id} />);
   fireEvent.change(screen.getByLabelText(`Конец диапазона ${PATH}`), { target: { value: "3" } });
@@ -218,7 +244,7 @@ it("adds a document and a repository in an existing chat and retries a denied im
   window.location.hash = `#/s/${session.id}`;
   const { container } = render(<App initialApi={api} />);
   expect(await screen.findByText("Предыдущий ответ")).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Приложить документ TXT, MD или DOCX" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Приложить файл" })).toBeEnabled();
   const file = new File(["test"], "rules.docx");
   fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [file] } });
   fireEvent.click(await screen.findByRole("button", { name: "Разобрать документ" }));
@@ -226,7 +252,7 @@ it("adds a document and a repository in an existing chat and retries a denied im
   expect(uploadDocument).toHaveBeenCalledWith(session.id, file, expect.any(String), expect.any(AbortSignal));
   fireEvent.click(screen.getByRole("button", { name: "Репозитории" }));
   fireEvent.click(await screen.findByRole("button", { name: "Подключить репозиторий" }));
-  fireEvent.change(screen.getByLabelText("URL репозитория"), { target: { value: REMOTE } });
+  fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
   fireEvent.click(screen.getByRole("button", { name: "Загрузить снимок" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Хостинг отказал в чтении");
   fireEvent.click(screen.getByRole("button", { name: "Повторить" }));

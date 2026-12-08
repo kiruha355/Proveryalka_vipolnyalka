@@ -6,6 +6,7 @@ from ..behavior.runtime import initial_state, step
 from ..behavior.validation import contains
 from ..verification.contracts import CheckStatistics, TraceStep
 from .spec import LIMIT_DEPTH, LIMIT_STATES, TYPE_OK
+from .tla import bounded_name
 
 
 MESSAGE = re.compile(r"@!@!@STARTMSG (\d+):(\d+) @!@!@\n(.*?)@!@!@ENDMSG \1 @!@!@", re.S)
@@ -133,12 +134,14 @@ def trace_changes(trace):
 
 def domain_violation(model, states):
     *_, (transition, state) = states
+    names = {item.id: item.name for item in model.transitions}
     broken = [
-        f"{v.id}={state[v.id]!r}" for v in model.variables
+        f"«{v.name}» ({v.id}={state[v.id]!r})" for v in model.variables
         if v.id in state and not contains(v.domain, state[v.id])
     ]
-    path = " → ".join(item for item, _ in states[1:]) or "начальное состояние"
-    return f"переход {transition} выводит {', '.join(broken) or 'значение'} за область (путь: {path})"
+    path = " → ".join(f"«{names[item]}»" for item, _ in states[1:]) or "начальное состояние"
+    return (f"действие «{names.get(transition, transition)}» выводит {', '.join(broken) or 'значение'} "
+            f"за область допустимых значений (путь: {path})")
 
 
 def interpret(result, prop, model, spec, trace_path, limits):
@@ -161,7 +164,7 @@ def interpret(result, prop, model, spec, trace_path, limits):
             if name in {LIMIT_STATES, LIMIT_DEPTH}:
                 limit = f"max_states={limits.max_states}" if name == LIMIT_STATES else f"max_depth={limits.max_depth}"
                 return Outcome("STATE_LIMIT_REACHED", f"Достигнут лимит {limit}; исследование неполное", statistics=stats, reason=name)
-            if name != spec.properties[prop.id]:
+            if name not in {spec.properties[prop.id], bounded_name(prop.id)}:
                 raise TraceError(f"TLC нарушил неизвестный инвариант {name}")
             trace = build_trace(model, states)
         except TraceError as error:

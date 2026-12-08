@@ -8,6 +8,7 @@ import type {
 import { ApiError, describeApiError } from "../../api/http";
 import type { ModelVersionsPort } from "../../api/http";
 import { computeSpecHash } from "../../dsl/spec-hash";
+import { readableCondition } from "../../dsl/readable";
 import { validateModel } from "../../dsl/validate";
 import { cx } from "../../ui/cx";
 import {
@@ -43,10 +44,11 @@ import {
   defaultProjection,
   projectionCandidates,
   projectModel,
+  projectReachable,
 } from "../projection";
+import { exploreModel, idleActions } from "../reachable";
 import { analyzeTrace, bindReportToVersion, pickTraceResult } from "../trace";
 import {
-  domainText,
   NodeInspector,
   StepState,
   TransitionInspector,
@@ -202,7 +204,6 @@ export function StateGraphWorkspace({
     () => loadTransitionForm(draftStorageKey, draft?.revision)?.transitionId ?? null,
   );
   const [view, setView] = useState<"graph" | "table">("graph");
-  const [showConditional, setShowConditional] = useState(true);
   const [positionsByKey, setPositionsByKey] = useState<
     Record<string, Record<string, { x: number; y: number }>>
   >({});
@@ -214,9 +215,14 @@ export function StateGraphWorkspace({
   useEffect(() => () => saveController.current?.abort(), []);
 
   const spec = draft?.spec ?? version?.spec ?? null;
+  const reach = useMemo(() => (spec ? exploreModel(spec) : null), [spec]);
+  const idle = useMemo(
+    () => (spec && reach ? idleActions(spec, reach) : []),
+    [spec, reach],
+  );
 
   const [projectionIds, setProjectionIds] = useState<string[]>(() =>
-    spec ? defaultProjection(spec, maxNodes) : [],
+    spec ? defaultProjection(spec, maxNodes, reach) : [],
   );
   const variableSignature =
     spec?.variables.map((variable) => variable.id).join("|") ?? "";
@@ -226,7 +232,7 @@ export function StateGraphWorkspace({
       const valid = current.filter((id) =>
         spec.variables.some((variable) => variable.id === id),
       );
-      return valid.length > 0 ? valid : defaultProjection(spec, maxNodes);
+      return valid.length > 0 ? valid : defaultProjection(spec, maxNodes, reach);
     });
     // Пересчитываем только при смене набора переменных, а не при каждой правке.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -268,8 +274,15 @@ export function StateGraphWorkspace({
 
 
   const projectionResult = useMemo(
-    () => (spec ? projectModel(spec, projectionIds, maxNodes) : null),
-    [spec, projectionIds, maxNodes],
+    () => {
+      if (!spec) return null;
+      // В черновике нужны и недостижимые этапы: к ним ещё добавляют действия.
+      const full = projectModel(spec, projectionIds, maxNodes);
+      return reach && !(draft && full.ok)
+        ? projectReachable(spec, projectionIds, reach, maxNodes)
+        : full;
+    },
+    [spec, projectionIds, maxNodes, reach, draft],
   );
   const projection = projectionResult?.ok ? projectionResult.projection : null;
   const layout = useMemo(
@@ -527,15 +540,14 @@ export function StateGraphWorkspace({
           aria-label={`Правка ${selectedTransition.name}`}
         >
           <span>
-            Переход «{selectedTransition.name}»{" "}
-            <span className="pv-muted pv-mono">{selectedTransition.id}</span>
+            Действие «{selectedTransition.name}»
           </span>
           <button
             type="button"
             className="pv-button"
             onClick={() => setEditingTransition(selectedTransition.id)}
           >
-            <PencilIcon /> Изменить guard и effects
+            <PencilIcon /> Изменить условие и результат
           </button>
         </section>
       ) : null;
@@ -570,15 +582,14 @@ export function StateGraphWorkspace({
         draft && singleEnum && value !== null
           ? enumValueUsages(draft.spec, singleEnum.id, value)
           : [];
-      if (inspector === "edit-only" && !draft) return null;
       return (
         <NodeInspector
           model={spec}
           projection={projection}
+          reach={reach}
           nodeId={selection.nodeId}
           onSelect={select}
           onClose={() => select(null)}
-          onRequirementSelect={onRequirementSelect}
           editSlot={
             draft && node && !node.outOfDomain ? (
               <div className="pv-edit-slot">
@@ -769,14 +780,11 @@ export function StateGraphWorkspace({
         )}
 
         <details className="pv-popover">
-          <summary className="pv-button">
-            Этапы:{" "}
-            {projectionIds.length ? projectionIds.join(" × ") : "все состояния"}
-          </summary>
+          <summary className="pv-button">Что показывать</summary>
           <div
             className="pv-popover__body"
             role="group"
-            aria-label="Переменные, задающие этапы"
+            aria-label="Признаки на схеме"
           >
             {projectionCandidates(spec, maxNodes).map((candidate) => {
               const checked = projectionIds.includes(candidate.variable.id);
@@ -800,11 +808,8 @@ export function StateGraphWorkspace({
                       )
                     }
                   />
-                  <code>{candidate.variable.id}</code>
-                  <span className="pv-muted">
-                    {domainText(candidate.variable)}
-                    {!candidate.allowed && ` — больше ${maxNodes} значений`}
-                  </span>
+                  {candidate.variable.name}
+                  {!candidate.allowed && `: больше ${maxNodes} значений`}
                 </label>
               );
             })}
@@ -812,7 +817,7 @@ export function StateGraphWorkspace({
               type="button"
               className="pv-button pv-button--quiet"
               onClick={() =>
-                setProjectionIds(defaultProjection(spec, maxNodes))
+                setProjectionIds(defaultProjection(spec, maxNodes, reach))
               }
             >
               По умолчанию
@@ -826,7 +831,7 @@ export function StateGraphWorkspace({
             aria-pressed={view === "graph"}
             onClick={() => setView("graph")}
           >
-            <GraphIcon /> Граф
+            <GraphIcon /> Схема
           </button>
           <button
             type="button"
@@ -836,17 +841,6 @@ export function StateGraphWorkspace({
             <ListIcon /> Таблица
           </button>
         </div>
-        {view === "graph" && (
-          <label className="pv-check">
-            <input
-              type="checkbox"
-              checked={showConditional}
-              onChange={(event) => setShowConditional(event.target.checked)}
-            />
-            Условные переходы
-          </label>
-        )}
-
         <span className="pv-toolbar__spacer" />
 
         {showStatus &&
@@ -880,7 +874,7 @@ export function StateGraphWorkspace({
                   .filter((result) => result.trace.length > 0)
                   .map((result) => (
                     <option key={result.property_id} value={result.property_id}>
-                      {result.property_id}
+                      {spec.properties.find((item) => item.id === result.property_id)?.name ?? result.property_id}
                     </option>
                   ))}
               </select>
@@ -997,14 +991,14 @@ export function StateGraphWorkspace({
         {view === "table" ? (
           <TransitionTable
             model={spec}
-            projection={projection}
+            idle={new Set(idle.map((item) => item.transition.id))}
             selection={selection}
             trace={trace?.analysis ?? null}
             onSelect={select}
           />
         ) : !projectionResult?.ok ? (
           <div className="pv-empty">
-            <p className="pv-empty__title">Проекция не построена</p>
+            <p className="pv-empty__title">Схема слишком большая</p>
             <p>
               {projectionResult && !projectionResult.ok
                 ? projectionResult.reason
@@ -1015,7 +1009,7 @@ export function StateGraphWorkspace({
               className="pv-button"
               onClick={() => setView("table")}
             >
-              Открыть таблицу переходов
+              Открыть таблицу
             </button>
           </div>
         ) : (
@@ -1028,7 +1022,7 @@ export function StateGraphWorkspace({
               selection={selection}
               onSelect={select}
               trace={trace}
-              showConditional={showConditional}
+              hideLoops={!draft && projection.hiddenVariables.length === 0}
               positions={positions}
               onPositionsChange={(next) =>
                 setPositionsByKey((current) => ({
@@ -1037,29 +1031,26 @@ export function StateGraphWorkspace({
                 }))
               }
               fitToken={`${version.id}|${projectionIds.join("+")}|${draft ? "draft" : "version"}`}
-              ariaLabel={`Диаграмма этапов модели ${spec.name}, версия ${version.number}`}
+              ariaLabel={`Схема процесса ${spec.name}, версия ${version.number}`}
               footer={traceBar}
             >
-              {projection && (
+              {(projection.edges.some((edge) => edge.guardResidual) || Object.keys(positions).length > 0) && (
                 <Panel position="top-left">
                   <div className="pv-legend" aria-label="Обозначения">
-                    <span className="pv-legend__item">
-                      <svg width="26" height="8" aria-hidden="true">
-                        <path d="M1 4h24" className="pv-legend__solid" />
-                      </svg>
-                      условие задаёт этап
-                    </span>
-                    {projection.hiddenVariables.length > 0 && (
+                    {projection.edges.some((edge) => edge.guardResidual) && <>
+                      <span className="pv-legend__item">
+                        <svg width="26" height="8" aria-hidden="true">
+                          <path d="M1 4h24" className="pv-legend__solid" />
+                        </svg>
+                        можно всегда
+                      </span>
                       <span className="pv-legend__item">
                         <svg width="26" height="8" aria-hidden="true">
                           <path d="M1 4h24" className="pv-legend__dashed" />
                         </svg>
-                        зависит от{" "}
-                        {projection.hiddenVariables
-                          .map((variable) => variable.id)
-                          .join(", ")}
+                        можно при условии
                       </span>
-                    )}
+                    </>}
                     {Object.keys(positions).length > 0 && (
                       <button
                         type="button"
@@ -1083,16 +1074,16 @@ export function StateGraphWorkspace({
         )}
       </div>
 
-      {projection && projection.neverEnabled.length > 0 && (
-        <p className="pv-note">
-          Не срабатывают ни на одном этапе:{" "}
-          {projection.neverEnabled
-            .map(
-              (id) =>
-                spec.transitions.find((item) => item.id === id)?.name ?? id,
-            )
-            .join(", ")}
-        </p>
+      {idle.length > 0 && view === "graph" && (
+        <div className="pv-idle" role="note">
+          {idle.map(({ transition, missing }) => (
+            <p key={transition.id}>
+              Действие «{transition.name}» никогда не выполняется, поэтому его нет на схеме.
+              {missing.length > 0 &&
+                ` Не наступает условие ${missing.map((part) => `«${readableCondition(spec, part)}»`).join(", ")}.`}
+            </p>
+          ))}
+        </div>
       )}
 
       {(inspectorContent || stepCard) && (

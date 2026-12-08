@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from ..api.documents import clean_filename
+from ..sources.documents import clean_filename
 from ..services import ServiceError
 
 
@@ -17,7 +17,7 @@ class ImageLimits:
     max_edge: int = 8192
     max_canonical_bytes: int = 32 * 1024 * 1024
     analysis_timeout: float = 180
-    parallel: int = 1
+    parallel: int = 2
 
 
 FORMATS = {

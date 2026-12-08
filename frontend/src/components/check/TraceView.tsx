@@ -3,7 +3,7 @@ import type { ElementRef, TraceFocus } from "../../app/workspace";
 import type { BehavioralModel } from "../../api/types";
 import type { RequirementIndex } from "../../domain/requirements";
 import { guardFacts, type StepView } from "../../domain/trace";
-import { Expr, Val } from "../Expr";
+import { Expr, Val, VariableName } from "../Expr";
 import { RequirementChips } from "../RequirementChips";
 import { ChevronLeft, ChevronRight, Reset } from "../icons";
 
@@ -24,7 +24,7 @@ export function TraceView({ focus, model, requirements, onStep, onSelect }: Prop
   const { steps, step: current, focus: target, role } = focus;
   const last = steps.length - 1;
   const variables = model.variables;
-  const caption = role === "witness" ? "Путь к цели, найденный движком" : "Контрпример, найденный движком";
+  const caption = role === "witness" ? "Путь к цели" : "Как нарушается правило";
 
   return (
     <section className="trace" aria-label={caption}>
@@ -47,16 +47,13 @@ export function TraceView({ focus, model, requirements, onStep, onSelect }: Prop
 
       <div className="table-wrap">
         <table className="table trace__table">
-          <caption className="visually-hidden">{caption}: шаги, действия и значения переменных</caption>
+          <caption className="visually-hidden">{caption}: шаги, действия и значения признаков</caption>
           <thead>
             <tr>
               <th scope="col" className="trace__num">Шаг</th>
               <th scope="col">Действие</th>
               {variables.map((v) => (
-                <th scope="col" key={v.id} title={v.name}>
-                  <span className="th-name">{v.name}</span>
-                  <code className="th-id">{v.id}</code>
-                </th>
+                <th scope="col" key={v.id}>{v.name}</th>
               ))}
               <th scope="col">Требования</th>
             </tr>
@@ -124,7 +121,7 @@ export function FactualExplanation({ focus, requirements }: { focus: TraceFocus;
   if (role === "unreachable") {
     return (
       <div className="facts">
-        <p>Движок перебрал все достижимые состояния и не нашёл пути к цели{property ? <> <Expr value={property.predicate} /></> : null}.</p>
+        <p>Проверка перебрала все состояния процесса и не нашла пути к цели{property ? <> <Expr value={property.predicate} /></> : null}.</p>
       </div>
     );
   }
@@ -143,7 +140,7 @@ export function FactualExplanation({ focus, requirements }: { focus: TraceFocus;
               <>
                 Начальное состояние:{" "}
                 {Object.entries(step.state).map(([k, v], i) => (
-                  <Fragment key={k}>{i > 0 && ", "}<code>{k}</code> = <Val value={v} /></Fragment>
+                  <Fragment key={k}>{i > 0 && ", "}<VariableName id={k} />: <Val value={v} /></Fragment>
                 ))}
                 .
               </>
@@ -151,10 +148,10 @@ export function FactualExplanation({ focus, requirements }: { focus: TraceFocus;
               <>
                 <strong>{stepTitle(step)}</strong>
                 {step.requirementIds.length > 0 && <span className="muted"> ({step.requirementIds.map(label).join(", ")})</span>}
-                {step.changes.length === 0 ? ": значения переменных не меняются." : ": "}
+                {step.changes.length === 0 ? ": ничего не меняется." : ": "}
                 {step.changes.map((c, i) => (
                   <Fragment key={c.variable}>
-                    {i > 0 && ", "}<code>{c.variable}</code> <Val value={c.before} /> → <Val value={c.after} />
+                    {i > 0 && ", "}<VariableName id={c.variable} />: <Val value={c.before} /> → <Val value={c.after} />
                   </Fragment>
                 ))}
                 {step.changes.length > 0 && "."}
@@ -166,9 +163,9 @@ export function FactualExplanation({ focus, requirements }: { focus: TraceFocus;
 
       {role === "counterexample" && property && (
         <p className="facts__verdict">
-          {target === 0 ? "Свойство нарушено уже в начальном состоянии" : `Шаг ${end.number} нарушает свойство «${property.name}»`}
+          {target === 0 ? "Правило нарушено уже в начальном состоянии" : `Шаг ${end.number} нарушает правило «${property.name}»`}
           {property.kind === "deadlock_free"
-            ? <>: из этого состояния не разрешён ни один переход, а условие допустимой остановки <Expr value={property.predicate} /> ложно.</>
+            ? <>: из этого состояния не разрешено ни одно действие, а условие допустимой остановки <Expr value={property.predicate} /> ложно.</>
             : property.kind === "invariant"
               ? <>: условие <Expr value={property.predicate} /> становится ложным.</>
               : <>: достигнуто запрещённое состояние <Expr value={property.predicate} />.</>}
@@ -188,7 +185,7 @@ export function FactualExplanation({ focus, requirements }: { focus: TraceFocus;
               : "";
             return (
               <Fragment key={fact.variable}>
-                {i > 0 && "; "}<code>{fact.variable}</code> = <Val value={fact.value} /> {origin}{kept}
+                {i > 0 && "; "}<VariableName id={fact.variable} />: <Val value={fact.value} /> {origin}{kept}
               </Fragment>
             );
           })}

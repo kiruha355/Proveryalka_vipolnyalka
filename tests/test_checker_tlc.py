@@ -271,3 +271,64 @@ def test_agent_path_carries_statuses_requirements_and_steps(checker):
         assert step in text
     assert bug.report.results[0].related_requirements == ["R2", "R3", "R4", "R5"]
     assert fixed.report.results[0].status == "PROPERTY_HOLDS" and "Шаг 1" not in render_verification(fixed)
+
+
+@pytest.mark.parametrize("name", sorted(name for name in EXPECTED if not name.startswith("_")))
+def test_exported_specification_gives_the_same_verdicts(name, tmp_path, settings, checker):
+    """Файлы для пользователя запускаются обычной командой TLC и дают те же ответы, что и проверка в приложении."""
+    from proveryalka.checker.export import export_specification
+
+    model = load(name)
+    report = asyncio.run(check_behavior(model, checker, None, CheckLimits()))
+    statuses = {result.property_id: result.status for result in report.results}
+    if not set(statuses.values()) <= {"PROPERTY_HOLDS", "PROPERTY_VIOLATED"}:
+        pytest.skip("Для этой модели нет окончательного ответа")
+    for item in export_specification(model, 1):
+        (tmp_path / item["path"]).write_text(item["content"], encoding="utf-8")
+
+    def clean(config):
+        run = subprocess.run([JAVA, "-Dfile.encoding=UTF-8", "-cp", str(JAR), "tlc2.TLC", "-noGenerateSpecTE", "-config", config, "Spec.tla"],
+                             cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        assert run.returncode in (0, 12), run.stdout
+        return run.returncode == 0
+
+    goals = {prop.id for prop in model.properties if prop.kind == "reachable"}
+    assert clean("Spec.cfg") == all(status == "PROPERTY_HOLDS" for key, status in statuses.items() if key not in goals)
+    for goal in goals:
+        assert clean(f"Goal_{goal}.cfg") == (statuses[goal] == "PROPERTY_VIOLATED")
+
+
+def test_rule_without_variables_gets_a_verdict(checker):
+    model = load("order_fixed")
+    literal = {"kind": "literal", "value": False}
+    prop = type(model.properties[0]).model_validate({
+        **model.properties[0].model_dump(), "id": "Constant", "kind": "invariant", "predicate": literal})
+    model = model.model_copy(update={"properties": [prop]})
+    assert asyncio.run(check_behavior(model, checker, ["Constant"])).results[0].status == "PROPERTY_VIOLATED"
+
+
+def test_unbounded_counter_does_not_hide_violations_found_inside_the_domain(checker):
+    def integer(op, value):
+        return {"kind": "binary", "op": op, "left": {"kind": "variable", "name": "count"}, "right": {"kind": "literal", "value": value}}
+
+    def change(identifier, op):
+        return {"id": identifier, "name": identifier, "requirement_ids": ["r"], "guard": {"kind": "literal", "value": True},
+                "effects": [{"variable": "count", "value": integer(op, 1)}]}
+
+    def rule(identifier, kind, predicate):
+        return {"id": identifier, "name": identifier, "requirement_ids": ["r"], "kind": kind, "predicate": predicate, "explanation": identifier}
+
+    model = BehavioralModel.model_validate({
+        "schema_version": "1.0", "name": "Склад", "sources": [{"id": "s", "session_id": "x", "text": "Текст"}],
+        "requirements": [{"id": "r", "text": "Текст", "source_refs": [{"source_id": "s", "quote": "Текст", "start": 0, "end": 5}]}],
+        "variables": [{"id": "count", "name": "Остаток", "requirement_ids": ["r"], "initial_value": 0,
+                       "domain": {"kind": "integer", "minimum": -1, "maximum": 6}}],
+        "transitions": [change("add", "add"), change("take", "sub")],
+        "properties": [rule("Limit", "invariant", integer("le", 5)), rule("Full", "reachable", integer("eq", 4)),
+                       rule("Wide", "invariant", integer("le", 100))],
+    })
+    limit, full, wide = asyncio.run(check_behavior(model, checker)).results
+    assert limit.status == "PROPERTY_VIOLATED" and limit.trace[-1].state == {"count": 6}
+    assert full.status == "PROPERTY_HOLDS" and len(full.trace) == 5
+    # Внутри области нарушения нет, но перебор неполный: вывода о правиле нет.
+    assert wide.status == "MODEL_INVALID" and "«take» выводит «Остаток» (count=-2)" in wide.message and not wide.trace

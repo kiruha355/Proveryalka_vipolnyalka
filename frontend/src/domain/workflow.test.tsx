@@ -30,7 +30,8 @@ it("initial violation and reachable witness keep exact values; nullable statisti
   expect(traceRole({...result,status:"PROPERTY_HOLDS"},"reachable")).toBe("witness");
   const unknown={...result,statistics:{states_generated:null,distinct_states:null,depth:null,elapsed_seconds:null}};
   render(<ResultDetail version={version} result={unknown} focus={null} requirements={null} narrative={null} onStep={()=>{}} onSelect={()=>{}}/>);
-  expect(screen.getAllByText("нет данных")).toHaveLength(4);
+  const how=screen.getByText("Как проверялось").closest("details")!;
+  expect(how.textContent).not.toMatch(/Просмотрен|Время проверки|null|rev /);
 });
 
 it("does not attach another version/hash report or narrative to selected version",async()=>{
@@ -47,7 +48,7 @@ it("launches all rules through a single button, no selectors or limit inputs",as
   const version=(await new DemoApi().listVersions("demo_m_order"))[0]!;const onRun=vi.fn();
   render(<CheckLauncher version={version} busy={false} onRun={onRun}/>);
   expect(screen.queryByRole("checkbox")).toBeNull();expect(screen.queryByRole("spinbutton")).toBeNull();
-  fireEvent.click(screen.getByRole("button",{name:"Проверить версию 1"}));expect(onRun).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button",{name:"Проверить правила"}));expect(onRun).toHaveBeenCalledTimes(1);
 });
 
 function Split(){const pane=usePaneWidth("test:pane",.4,200,300);return <div ref={pane.container} style={pane.style}><PaneSeparator pane={pane} label="Ширина"/></div>}

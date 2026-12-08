@@ -14,12 +14,12 @@ const question: Question={id:"q_initial",text:"Что уже произошло 
 
 beforeEach(()=>{resetExtensions();registerCoreViews();});
 
-function apiWithQuestion(q=question){
+function apiWithQuestion(q=question,...more: Question[]){
   const api=new DemoApi();
   api.capabilities=vi.fn(async()=>({adapter:"http" as const,agent:true,questionId:true,customLimits:false,artifacts:false,checkDiscovery:false,documents:false,dialogue:true}));
   api.ready=vi.fn(async()=>({status:"ready",agent_configured:true}));
-  api.getDialogue=vi.fn(async()=>({...structuredClone(LIVE_RECORDING.dialogue),session_id:sessionId,status:"needs_clarification" as const,questions:[q],open_question_ids:[q.id],pending:null,
-    entries:[{id:"reply",sequence:1,created_at:"2026-10-31T10:00:00Z",kind:"assistant" as const,text:"Уточните исходное состояние.",questions:[q]}]}));
+  api.getDialogue=vi.fn(async()=>({...structuredClone(LIVE_RECORDING.dialogue),session_id:sessionId,status:"needs_clarification" as const,questions:[q,...more],open_question_ids:[q,...more].map(item=>item.id),pending:null,
+    entries:[{id:"reply",sequence:1,created_at:"2026-10-31T10:00:00Z",kind:"assistant" as const,text:"Уточните исходное состояние.",questions:[q,...more]}]}));
   api.sendMessage=vi.fn(async()=>{throw new ApiError("unsupported","Test transport");});
   return api;
 }
@@ -64,4 +64,20 @@ it("ordinary questions do not invent an answer; removing the binding preserves t
   fireEvent.click(screen.getByRole("button",{name:"Отвязать ответ от вопроса"}));
   expect(input.value).toBe("Мой настоящий ответ");expect(loadLocal(api.id,sessionId).draftQuestionId).toBeNull();
   expect(screen.queryByText(question.text,{selector:".composer__reply-text"})).toBeNull();expect(api.sendMessage).not.toHaveBeenCalled();
+});
+
+it.each([["confirmation first",true],["plain answer first",false]] as const)("one message answers two questions without binding to either: %s",async(_,confirmFirst)=>{
+  const assumption="Успешный шаг ведёт к следующему.";
+  route();const api=apiWithQuestion(question,{...question,id:"q_next",text:"Шаги идут по порядку?",kind:"assumption",assumption});render(<App initialApi={api}/>);
+  const history=within(await screen.findByRole("list",{name:"История диалога"}));
+  const input=screen.getByRole("textbox",{name:"Сообщение агенту"}) as HTMLTextAreaElement;
+  const plain=async()=>{fireEvent.click(await history.findByRole("button",{name:"Ответить"}));fireEvent.change(input,{target:{value:`${input.value}да`}});};
+  const confirm=async()=>{fireEvent.click(await history.findByRole("button",{name:"Подтверждаю"}));};
+  if(confirmFirst){await confirm();await plain();}else{await plain();await confirm();}
+  const parts=[`Да, верно: ${assumption}`,`На вопрос «${question.text}»: да`];
+  const expected=(confirmFirst?parts:parts.reverse()).join("\n\n");
+  expect(input.value).toBe(expected);expect(loadLocal(api.id,sessionId).draftQuestionId).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Отправить"}));
+  await waitFor(()=>expect(api.sendMessage).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(api.sendMessage).mock.calls[0]![1]).toEqual({text:expected});
 });

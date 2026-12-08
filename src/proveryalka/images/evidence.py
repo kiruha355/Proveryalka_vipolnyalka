@@ -1,13 +1,15 @@
 """Load the observations behind a text projection used in an analyst turn."""
 import json
 
-from .storage import ImageStore, image_projection
+from ..agent.quotes import exact_quote
+from .storage import ImageStore, LEGACY_IMAGE_HEADER, image_projection, legacy_image_projection
 
 
 def dialogue_observations(store, session_id, sources):
     # The image-source attachment workflow owns this relation.
     if not sources or not hasattr(ImageStore, "attach"):
         return {}
+    by_id = {source.id: source.text for source in sources}
     placeholders = ",".join("?" for _ in sources)
     with store.transaction() as db:
         rows = db.execute(f"""
@@ -19,7 +21,9 @@ def dialogue_observations(store, session_id, sources):
     observations = {}
     for row in rows:
         result = json.loads(row["response_json"])
-        _, visible_ranges = image_projection(result)
+        source_text = by_id.get(row["source_id"], "")
+        project = legacy_image_projection if source_text.startswith(LEGACY_IMAGE_HEADER) else image_projection
+        _, visible_ranges = project(result)
         observations[row["source_id"]] = {
             "analysis_id": result["id"],
             "image_ref": result["source_refs"][0],
@@ -52,8 +56,12 @@ def validate_observations(draft, sources, observations, introduced_source_id):
             raise ValueError("Факт или элемент модели требует видимого наблюдения или текстового источника")
 
     current = observations.get(introduced_source_id)
-    ambiguities = [text for text in (*current["uncertainties"], *current["proposals"]) if text.strip()] if current else []
-    if ambiguities:
-        if not any(fragment in question.reason for fragment in ambiguities for question in draft.questions):
-            raise ValueError("По неоднозначному изображению нужен новый уточняющий вопрос с цитатой из uncertainties или proposals в reason")
+    if not current:
+        return None
+    unclear = [text for text in current["uncertainties"] if text.strip()]
+    if any(exact_quote(fragment, [question.reason]) for fragment in (*unclear, *current["proposals"]) if fragment.strip()
+           for question in draft.questions):
         return introduced_source_id
+    if unclear:
+        raise ValueError("По неоднозначному изображению нужен новый уточняющий вопрос с цитатой из uncertainties в reason")
+    return None

@@ -108,7 +108,7 @@ SECRET = re.compile(
     r"|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b"
     r"|\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|credential)\b"
     r"\s*[\"']?\s*[:=]\s*[\"']?[^\s\"'<>]{4,}"
-    r"|[a-z][a-z0-9+.-]*://[^\s/:]+:[^\s/@]+@"
+    r"|[a-z][a-z0-9+.-]{0,30}://[^\s/:]{1,200}:[^\s/@]{1,500}@"
     r"|\bBearer\s+[A-Za-z0-9._~-]{16,}"
     r"|\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}",
     re.IGNORECASE,

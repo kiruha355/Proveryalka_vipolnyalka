@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApiCapabilities, ProveryalkaApi } from "../api/api";
 import { newKey } from "../api/api";
-import { ApiError, isAbort, requiresSignIn, validateDocumentFile } from "../api/errors";
+import { ApiError, isAbort, requiresSignIn } from "../api/errors";
 import type { Session } from "../api/types";
 import { loadLocal, updateLocal } from "../state/persist";
 import { Composer, type ComposerHandle } from "./chat/Composer";
@@ -106,13 +106,6 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
 
   const attach = async (file: File, imageKey?: string) => {
     if (inFlight.current || (imageKey ? !api.uploadImage : !api.uploadDocument)) return;
-    const validationError = imageKey ? null : validateDocumentFile(file);
-    if (validationError) {
-      documentSession.current = null;
-      setDocumentError(true);
-      setError(validationError);
-      return;
-    }
     inFlight.current = true; setBusy(true); setError(null); setDocumentError(!imageKey);
     const saved = documentSession.current;
     const attempt = saved && saved.file === file
@@ -169,7 +162,7 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
       </div>
       <div className="chat__footer">
         {error !== null && (
-          <ErrorNotice error={error} title={documentError ? "Документ не загружен" : "Чат не создан"}
+          <ErrorNotice error={error} title={documentError ? "Файл не загружен" : "Чат не создан"}
             action={retryError ? <button type="button" className="button button--small" onClick={retryError} disabled={busy}>Повторить</button> : undefined} />
         )}
         <Composer ref={composer} value={draft} label="Описание поведения"

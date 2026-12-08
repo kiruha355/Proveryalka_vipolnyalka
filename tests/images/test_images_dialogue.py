@@ -165,7 +165,7 @@ def test_crop_provenance_survives_dialogue_model_check_and_reload(tmp_path, monk
                 if payload["validation_feedback"] is None:
                     candidate.analysis.requirements[-1].quote = PROPOSAL
                 else:
-                    assert "видимое наблюдение" in payload["validation_feedback"]["error"]
+                    assert "допустимы только фрагменты visible" in payload["validation_feedback"]["error"]
             else:
                 assert "new_image_source_id" not in payload
                 if started:
@@ -211,6 +211,10 @@ def test_crop_provenance_survives_dialogue_model_check_and_reload(tmp_path, monk
         source = response.json()
         assert client.post(attach).json() == source
         assert client.post(attach.replace(client.sid, other)).status_code == 404
+        assert "Image observation" not in source["text"]
+        assert "[uncertainty]" not in source["text"]
+        assert "[proposal]" not in source["text"]
+        assert "[visible]" not in source["text"]
         assert UNCERTAINTY in source["text"] and PROPOSAL in source["text"]
 
         base = {"base_version_id": old_model["version_id"]} if started else {}
@@ -248,7 +252,7 @@ def test_crop_provenance_survives_dialogue_model_check_and_reload(tmp_path, monk
         repeated_rule = next(item for item in version["spec"]["requirements"]
                              if any(ref["quote"] == repeated for ref in item["source_refs"]))
         repeated_ref = next(ref for ref in repeated_rule["source_refs"] if ref["source_id"] == source["id"])
-        assert repeated_ref["start"] == source["text"].index(f"[visible] {repeated}") + len("[visible] ")
+        assert repeated_ref["start"] == source["text"].index(f"На изображении: {repeated}") + len("На изображении: ")
         provenance_url = f"{root}/sources/{ref['source_id']}/provenance?start={ref['start']}&end={ref['end']}"
         provenance = client.get(provenance_url).json()
         assert (provenance["kind"], provenance["image_source_id"], provenance["analysis_id"], provenance["region"]) == (
@@ -271,3 +275,41 @@ def test_crop_provenance_survives_dialogue_model_check_and_reload(tmp_path, monk
         assert client.get(provenance_url).json() == provenance
         assert client.get(provenance_url.replace(root, f"/api/sessions/{other}")).status_code == 404
         assert client.get(provenance["url"]).content.startswith(b"\x89PNG")
+
+
+def test_new_chat_accepts_image_source_and_user_text_together(tmp_path, monkeypatch):
+    settings = replace(Settings.from_env(), database_path=tmp_path / "db", artifacts_path=tmp_path / "artifacts", check_cache_path=None)
+    seen = []
+
+    async def analyst_output(agent, *, input, **kwargs):
+        payload = json.loads(input)
+        seen.append(payload)
+        source_id = next(iter(payload["image_observations"]))
+        return SimpleNamespace(final_output=model_draft(source_id, questions=[
+            {**question("Куда ведёт стрелка из согласования?"), "reason": UNCERTAINTY},
+        ]))
+
+    monkeypatch.setattr(dialogue, "create_client", local_client)
+    monkeypatch.setattr(dialogue, "create_agent", lambda client: Agent(name="local analyst"))
+    monkeypatch.setattr(dialogue, "run_agent", analyst_output)
+    app_options = dict(checker=APIChecker(), image_provider=DiagramProvider(), codegen_sandbox=object())
+
+    with TestClient(create_app(settings, **app_options)) as client:
+        client.sid = session(client)
+        root = f"/api/sessions/{client.sid}"
+        image = upload(client, diagram_bytes(), filename="diagram.png").json()
+        analysis = analyze(client, image["id"], {"region": CROP}).json()
+        source = client.post(f"{root}/images/{image['id']}/analyses/{analysis['id']}/source").json()
+
+        user_note = "Это схема согласования заявки, проверь отмену."
+        response = post(client, f"{root}/messages", {"source_id": source["id"], "text": user_note}, "image-with-text")
+        assert response.status_code == 202, response.text
+        assert wait_run(client, response.json()["run_id"])["state"] == "completed"
+
+        state = client.get(f"{root}/dialogue").json()
+        assert state["entries"][0]["kind"] == "user"
+        assert state["entries"][0]["text"] == user_note
+        assert state["entries"][0]["attachment_source_id"] == source["id"]
+        assert seen[0]["attached_source_id"] == next(item["id"] for item in seen[0]["sources"] if item["text"] == source["text"])
+        assert seen[0]["new_image_source_id"] == seen[0]["attached_source_id"]
+        assert any(item["text"] == user_note for item in seen[0]["sources"])

@@ -33,19 +33,19 @@ describe("ConnectionDialog", () => {
     );
 
     const dialog = screen.getByRole("dialog", { name: "Подключение" });
-    const details = dialog.querySelector("details")!;
+    const details = screen.getByText("Технические сведения").closest("details")!;
     expect(details).toBeTruthy();
     expect(details).not.toHaveAttribute("open");
 
     // Primary text outside <details> must not leak proxy, GPT, /ready or raw checker string.
     const clone = dialog.cloneNode(true) as HTMLElement;
-    clone.querySelector("details")?.remove();
+    clone.querySelectorAll("details").forEach((item) => item.remove());
     const primaryText = clone.textContent ?? "";
     expect(primaryText).not.toMatch(/\bproxy\b/i);
     expect(primaryText).not.toMatch(/\bGPT\b/i);
     expect(primaryText).not.toContain("/ready");
     expect(primaryText).not.toContain("tlc 2.19");
-    expect(screen.getByPlaceholderText("Оставьте пустым для текущего адреса")).toBeInTheDocument();
+    expect(screen.getByLabelText("Адрес сервера Проверялки")).not.toBeVisible();
     expect(screen.getByText("Сервер доступен")).toBeInTheDocument();
 
     // Technical diagnostics live inside expandable <details>.
@@ -75,7 +75,7 @@ describe("ConnectionDialog", () => {
 
     expect(screen.getByText("Сервер доступен: http://server-a.local:8000")).toBeInTheDocument();
 
-    const input = screen.getByLabelText("Адрес API");
+    const input = screen.getByLabelText("Адрес сервера Проверялки");
     await user.clear(input);
     await user.type(input, "http://server-b.local:9000/");
 
@@ -83,7 +83,7 @@ describe("ConnectionDialog", () => {
     expect(screen.queryByText(/Сервер доступен/)).not.toBeInTheDocument();
     expect(screen.getByText(/Адрес изменён/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Проверить" }));
+    await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
     expect(onCheckReady).toHaveBeenCalledTimes(1);
     expect(onCheckReady.mock.calls[0]![0]).toBe("http://server-b.local:9000");
     expect(onCheckReady.mock.calls[0]![1]).toBeInstanceOf(AbortSignal);
@@ -118,10 +118,10 @@ describe("ConnectionDialog", () => {
       />,
     );
 
-    const input = screen.getByLabelText("Адрес API");
+    const input = screen.getByLabelText("Адрес сервера Проверялки");
     await user.clear(input);
     await user.type(input, "http://slow-b.local:9000");
-    await user.click(screen.getByRole("button", { name: "Проверить" }));
+    await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
     expect(screen.getByText("Проверка подключения…")).toBeInTheDocument();
     expect(signals[0]?.aborted).toBe(false);
 
@@ -155,10 +155,10 @@ describe("ConnectionDialog", () => {
       />,
     );
 
-    const input = screen.getByLabelText("Адрес API");
+    const input = screen.getByLabelText("Адрес сервера Проверялки");
     await user.clear(input);
     await user.type(input, "http://offline-b.local:9999");
-    await user.click(screen.getByRole("button", { name: "Проверить" }));
+    await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
 
     expect(await screen.findByText(/Ошибка для http:\/\/offline-b\.local:9999/)).toBeInTheDocument();
 
@@ -208,9 +208,9 @@ describe("ConnectionDialog", () => {
       expect(connectionBtn.textContent).not.toMatch(/proxy/i);
 
       await user.click(connectionBtn);
-      const input = screen.getByLabelText("Адрес API");
+      const input = screen.getByLabelText("Адрес сервера Проверялки");
       await user.type(input, "http://server-b.example:8080");
-      await user.click(screen.getByRole("button", { name: "Проверить" }));
+      await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
 
       await waitFor(() => expect(requests).toContain("http://server-b.example:8080/ready"));
       expect(await screen.findByText("Сервер доступен: http://server-b.example:8080")).toBeInTheDocument();
@@ -241,7 +241,7 @@ describe("ConnectionDialog", () => {
 
     const dialog = screen.getByRole("dialog", { name: "Подключение" });
     const clone = dialog.cloneNode(true) as HTMLElement;
-    clone.querySelector("details")?.remove();
+    clone.querySelectorAll("details").forEach((item) => item.remove());
     const primaryText = clone.textContent ?? "";
     expect(primaryText).not.toContain("Сервер доступен");
     expect(primaryText).not.toContain("SQLite");
@@ -249,7 +249,7 @@ describe("ConnectionDialog", () => {
     expect(primaryText).toContain("Сервер не готов к работе");
 
     await user.click(screen.getByText("Технические сведения"));
-    const details = dialog.querySelector("details")!;
+    const details = screen.getByText("Технические сведения").closest("details")!;
     expect(within(details).getByText(/SQLite or Java\/TLC is unavailable/)).toBeInTheDocument();
   });
 
@@ -267,16 +267,16 @@ describe("ConnectionDialog", () => {
       />,
     );
 
-    const input = screen.getByLabelText("Адрес API");
+    const input = screen.getByLabelText("Адрес сервера Проверялки");
     await user.clear(input);
     await user.type(input, "http://server-b.local:9000");
-    await user.click(screen.getByRole("button", { name: "Проверить" }));
+    await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
     expect(screen.getByText("Проверка подключения…")).toBeInTheDocument();
 
     await user.click(screen.getByLabelText(/Демо на записанных данных/));
     await user.click(screen.getByLabelText(/Сервер Проверялки/));
     expect(screen.queryByText("Проверка подключения…")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Адрес API")).toHaveValue("http://server-b.local:9000");
+    expect(screen.getByLabelText("Адрес сервера Проверялки")).toHaveValue("http://server-b.local:9000");
     expect(screen.getByText(/Адрес изменён/)).toBeInTheDocument();
     expect(screen.queryByText(/Сервер доступен/)).not.toBeInTheDocument();
   });
@@ -328,13 +328,13 @@ describe("ConnectionDialog", () => {
       expect(await screen.findByText(/Агент не настроен/)).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /Подключение/ }));
 
-      await user.click(screen.getByRole("button", { name: "Проверить" }));
+      await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
       expect(await screen.findByText("Сервер не готов к работе")).toBeInTheDocument();
       expect(screen.getByText(/Агент не настроен/)).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Проверить" }));
+      await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
       await user.click(screen.getByText("Технические сведения"));
-      const input = screen.getByLabelText("Адрес API");
+      const input = screen.getByLabelText("Адрес сервера Проверялки");
       input.focus();
       await act(async () => {
         activeProbe.resolve(new Response(JSON.stringify({ status: "ready", llm_provider: "openai", agent_configured: true })));
@@ -369,7 +369,7 @@ describe("ConnectionDialog", () => {
       render(<App />);
       await screen.findByText(/Агент не настроен/);
       await user.click(screen.getByRole("button", { name: /^Подключение/ }));
-      await user.type(screen.getByLabelText("Адрес API"), "/");
+      await user.type(screen.getByLabelText("Адрес сервера Проверялки"), "/");
       await user.click(screen.getByRole("button", { name: /^Подключить$/ }));
       expect(screen.getByText(/Агент не настроен/)).toBeInTheDocument();
       expect(readyRequests).toBe(1);

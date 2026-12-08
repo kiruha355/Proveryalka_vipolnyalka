@@ -1,10 +1,10 @@
 # Запуск основной версии
 
-Поставка — native Python backend и собранный Vite frontend на `http://127.0.0.1:8000`. SQLite и материалы TLC остаются на диске. Сервер запускает локальный Codex app-server через уже существующий адаптер; подписка авторизуется в аккаунте пользователя на этой машине. Backend не упаковывается в Docker. Docker нужен только для выполнения сгенерированных тестов в существующей песочнице. Работа GPT-подписки внутри Docker не проверена и не является вариантом поставки.
+Один процесс Python отдаёт API и собранный интерфейс на `http://127.0.0.1:8000`. SQLite и материалы TLC лежат на диске. Docker используется только для запуска сгенерированных тестов.
 
 ## Чистая машина
 
-Нужны Python 3.12 с venv/pip, Node.js 24 с npm, Java 21 (Temurin), curl и локально установленный/авторизованный Codex app-server для GPT-подписки. Локально delivery проверялся на macOS с Python 3.12.12, Node 26.13.0 и Java 25; GitHub job настроен на Linux/Python 3.12/Java 21. Чистая установка всех зависимостей на новой машине в этом изменении не выполнялась; lock-файлы и команды подготовлены для воспроизведения.
+Нужны Python 3.12 с venv и pip, Node.js 24 с npm, Java 21, curl и доступ к LLM: ключ Responses API или локальный Codex с подпиской ChatGPT.
 
 Из корня checkout:
 
@@ -19,7 +19,12 @@ npm --prefix frontend run build
 cp .env.example .env
 ```
 
-В `.env` оставить `PROVERYALKA_LLM_PROVIDER=codex`; при необходимости указать `PROVERYALKA_CODEX_BIN`, `PROVERYALKA_CODEX_MODEL`, `PROVERYALKA_CODEX_EFFORT`, `PROVERYALKA_JAVA`. Имя модели берётся из доступных моделей установленного адаптера. API-поля `OPENAI_*` для этого режима не используются; endpoint МАИ в этой поставке не проверяется. Секреты и файлы локальной авторизации не копировать в checkout, image build context или GitHub. Авторизацию выполняет сам пользователь штатным способом установленного Codex; delivery не извлекает auth-файлы.
+В `.env` выберите провайдера.
+
+- `PROVERYALKA_LLM_PROVIDER=openai` и поля `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_REASONING_EFFORT`. Диалог, ревью и разбор репозиториев проверены с endpoint `https://api-ai.mai.ru/v1` и моделью `deepseek-v4.1-flash`.
+- `PROVERYALKA_LLM_PROVIDER=codex` после `codex login`. При необходимости укажите `PROVERYALKA_CODEX_BIN`, `PROVERYALKA_CODEX_MODEL`, `PROVERYALKA_CODEX_EFFORT`.
+
+Путь к Java вне PATH задаёт `PROVERYALKA_JAVA`. Файл `.env` исключён из Git.
 
 ```sh
 sh scripts/run-stack.sh
@@ -48,7 +53,7 @@ Ctrl+C или SIGTERM **своему** процессу запускает шт�
 
 ## Пользовательский сценарий
 
-1. Открыть корень сайта и выбрать live backend, создать сессию, ввести описание или загрузить TXT/MD/DOCX.
+1. Открыть корень сайта и выбрать live backend, создать сессию, ввести описание, приложить файл или подключить репозиторий.
 2. Ответить на вопросы по конкретным требованиям. Неизвестные правила остаются вопросами; новое правило требует явного текста пользователя.
 3. Просмотреть требования/цитаты и предложенную версию. Запуск TLC выполняется явно. Проверить статус, трассу и относящиеся к ней требования.
 4. Запросить объяснение сохранённого результата. При ошибке объяснения повторить только объяснение, сохраняя исходный отчёт TLC.
@@ -62,9 +67,9 @@ BehavioralModel 1.0: boolean, конечные enum, integer с границам
 | Ограничение | Значение по умолчанию / настройка |
 |---|---|
 | Очередь backend | 32, `PROVERYALKA_MAX_PENDING_RUNS` |
-| Агент / проверки / свойства TLC | по 2 активных, `PROVERYALKA_AGENT_PARALLEL`, `PROVERYALKA_CHECK_PARALLEL`, `PROVERYALKA_TLC_PARALLEL` |
+| Агент / проверки / свойства TLC | 4, 2 и 2 активных, `PROVERYALKA_AGENT_PARALLEL`, `PROVERYALKA_CHECK_PARALLEL`, `PROVERYALKA_TLC_PARALLEL` |
 | Время LLM-run | 630 секунд, `PROVERYALKA_AGENT_TIMEOUT` |
-| Входной текст / документ | 100000 символов / 5 MiB |
+| Входной текст / документ | 100000 символов, `PROVERYALKA_MAX_INPUT_CHARS` / 20 МиБ, `PROVERYALKA_MAX_DOCUMENT_BYTES` |
 | TLC heap | 512 MiB на процесс, `PROVERYALKA_TLC_HEAP_MB` |
 | Лимиты проверки | задаются запросом `limits`: `timeout_seconds`, `max_states`, `max_depth` |
 | Sandbox | 1 CPU, 512 MiB, 0 swap, 128 PID, tmpfs 64 MiB, network none, read-only, user 10001 |
@@ -107,8 +112,6 @@ PROVERYALKA_LLM_PROVIDER=openai .venv/bin/python -m proveryalka.delivery_provide
   --confirm-provider-spend --output /absolute/new/receipt-directory \
   --max-calls 6 --max-output-tokens 4096 --seconds 600
 ```
-
-Для GPT-подписки локальный browser E2E #39 выполняется отдельным frontend агентом. Его receipt и проверка качества на корпусе #30 учитываются отдельно; один backend live-case не подтверждает качество на корпусе.
 
 ## Диагностика
 
