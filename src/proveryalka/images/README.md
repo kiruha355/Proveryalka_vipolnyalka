@@ -4,7 +4,7 @@
 
 ## Подключение
 
-Основной `create_app` подключает router и recovery изображений; migration registry применяет `007_images.sql`, Pillow закреплён в зависимостях. DTO находятся в `images.dto`. Изолированные API-тесты используют тот же production router и SQLiteStore; общий integration-тест проверяет обновление БД с версии 6 и сохранение изображения после restart. Исторический patch в `reports/project-review-20261031/sokolov/images/integration.patch` повторно применять не нужно.
+Основной `create_app` подключает router и recovery изображений; migration registry применяет `007_images.sql`, Pillow закреплён в зависимостях. DTO находятся в `images.dto`. Изолированные API-тесты используют тот же production router и SQLiteStore; общий integration-тест проверяет обновление БД с версии 6 и сохранение изображения после restart.
 
 ## API
 

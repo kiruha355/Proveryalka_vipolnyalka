@@ -2,7 +2,7 @@ import { useMemo, type Ref } from "react";
 import type { Session } from "../api/types";
 import type { Loadable } from "../state/types";
 import { ErrorNotice } from "./Notice";
-import { Chat, Menu, Plug, Plus, Trash } from "./icons";
+import { Chat, Menu, Moon, Plug, Plus, Sun, Trash } from "./icons";
 import { InterfaceUpdate } from "./InterfaceUpdate";
 import { AccountMenu } from "./auth/AccountMenu";
 import type { WorkspaceAccount } from "../app/AuthGate";
@@ -22,6 +22,8 @@ interface Props {
   onConnection(): void;
   account?: WorkspaceAccount;
   onGitConnections?(): void;
+  theme?: "dark" | "light";
+  onToggleTheme?(): void;
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -115,6 +117,18 @@ export function Sidebar(props: Props) {
           <Plug size={16} />{open && <span>Приватные подключения</span>}
         </button>}
         {props.account && <AccountMenu email={props.account.user.email} compact={!open} onAction={props.account.onAction} />}
+        {props.onToggleTheme && (
+          <button
+            type="button"
+            className={`connection${open ? "" : " connection--rail"}`}
+            onClick={props.onToggleTheme}
+            aria-label={props.theme === "light" ? "Включить тёмную тему" : "Включить светлую тему"}
+            title={props.theme === "light" ? "Тёмная тема" : "Светлая тема"}
+          >
+            {props.theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
+            {open && <span>{props.theme === "light" ? "Тёмная тема" : "Светлая тема"}</span>}
+          </button>
+        )}
         <button type="button" className={`connection connection--${props.connectionTone}${open ? "" : " connection--rail"}`}
           onClick={props.onConnection} aria-label={`Подключение: ${props.connectionLabel}`} title={props.connectionLabel}>
           <Plug size={16} />

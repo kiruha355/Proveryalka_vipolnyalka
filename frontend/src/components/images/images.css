@@ -7,7 +7,7 @@
   background: var(--surface);
   border: 1px solid var(--line-strong);
 }
-.image-dialog::backdrop { background: rgb(0 0 0 / 48%); }
+.image-dialog::backdrop { background: var(--backdrop); }
 .image-dialog__header {
   position: sticky;
   top: 0;
@@ -30,9 +30,9 @@
 .image-canvas__region {
   position: absolute;
   box-sizing: border-box;
-  border: 2px solid #1873ca;
-  box-shadow: inset 0 0 0 1px #fff;
-  background: rgb(32 123 203 / 18%);
+  border: 2px solid var(--accent);
+  box-shadow: inset 0 0 0 1px var(--surface);
+  background: color-mix(in oklab, var(--accent) 20%, transparent);
   pointer-events: none;
 }
 .image-actions, .image-library, .image-upload-error {

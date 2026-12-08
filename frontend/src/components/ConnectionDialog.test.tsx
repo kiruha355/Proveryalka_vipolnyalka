@@ -260,7 +260,7 @@ describe("ConnectionDialog", () => {
       <ConnectionDialog
         adapter="http"
         baseUrl="http://server-a.local:8000"
-        ready={{ data: { status: "ready", llm_provider: "anthropic" }, error: null, loading: false }}
+        ready={{ data: { status: "ready", llm_provider: "openai" }, error: null, loading: false }}
         onApply={vi.fn()}
         onCheckReady={vi.fn(() => pending.promise)}
         onClose={vi.fn()}

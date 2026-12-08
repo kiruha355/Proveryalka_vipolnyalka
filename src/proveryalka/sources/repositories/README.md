@@ -154,7 +154,7 @@ keys, известные token formats, JWT, Bearer, credential URLs и имен
 ## Проверки
 
 ```sh
-PYTHONPATH=src /private/tmp/prov-review/.venv/bin/python -m pytest -q \
+.venv/bin/python -m pytest -q \
   tests/test_repositories.py tests/test_repositories_http.py tests/test_repositories_transport.py
 ```
 
@@ -162,6 +162,4 @@ Fixtures используют реальные git commit/tree/blob через �
 без checkout и smudge filters. Local transport определён исключительно в tests;
 production API не принимает host path. HTTP-тесты используют основной `create_app`, настоящий SQLite/ApplicationBackend/run_analyst
 и scripted `generate_state`; Docker для этих тестов отключён. Production router и recovery
-подключены в основном приложении. Исторический wiring patch повторно применять не нужно.
-Точные результаты модульной проверки находятся в `reports/project-review-20261031/sokolov/repositories/`,
-общей интеграции — в `reports/project-review-20261031/integration/`.
+подключены в основном приложении.

@@ -9,6 +9,7 @@ import { idleActions } from "../../domain/idle";
 import { readableCondition } from "../../domain/readable";
 import { RUN_STATE, statusInfo, summarizeResults } from "../../domain/status";
 import type { CheckRunView } from "../../state/types";
+import { CheckArchitecture } from "../check/CheckArchitecture";
 import { findNarrative, ResultDetail } from "../check/ResultDetail";
 import { sameJson } from "../../domain/versionDiff";
 import { useVariableName } from "../Expr";
@@ -149,6 +150,11 @@ export function CheckView({ context }: WorkspaceViewProps) {
   const ordered = bound ? sortForReading(bound.own) : [];
   const propertyId = selection.trace?.checkRunId === selected?.runId ? selection.trace?.propertyId : undefined;
   const result = ordered.find((r) => r.property_id === propertyId) ?? null;
+  const [selectedArtifact, setSelectedArtifact] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedArtifact(null);
+  }, [selected?.runId, result?.property_id]);
 
   // Open the most informative result once a run has results and nothing is chosen yet.
   useEffect(() => {
@@ -300,11 +306,23 @@ export function CheckView({ context }: WorkspaceViewProps) {
             <button type="button" className="button button--small" onClick={() => core.composeMessage(discussionPrompt(version, selected.runId, result, "correction"))}>Обсудить исправление</button>
           </div>}
               {result && (
-                <ResultDetail version={version} result={result}
-                  focus={trace && trace.result.property_id === result.property_id && trace.check.runId === selected.runId ? trace : null}
-                  requirements={context.requirements}
-                  narrative={findNarrative(selected.explanation?.narrative ? [{report: {results: bound?.own ?? []}, explanation: selected.explanation.narrative}] : core.history?.verifications ?? [], result)}
-                  onStep={context.setTraceStep} onSelect={context.select} />
+                <>
+                  <ResultDetail version={version} result={result}
+                    focus={trace && trace.result.property_id === result.property_id && trace.check.runId === selected.runId ? trace : null}
+                    requirements={context.requirements}
+                    narrative={findNarrative(selected.explanation?.narrative ? [{report: {results: bound?.own ?? []}, explanation: selected.explanation.narrative}] : core.history?.verifications ?? [], result)}
+                    onStep={context.setTraceStep} onSelect={context.select} />
+                  <CheckArchitecture
+                    api={context.api}
+                    version={version}
+                    result={result}
+                    runId={selected.runId}
+                    artifacts={selected.artifacts}
+                    artifactsEnabled={Boolean(context.capabilities.artifacts && run?.state === "completed")}
+                    selectedFile={selectedArtifact}
+                    onSelectFile={setSelectedArtifact}
+                  />
+                </>
               )}
             </div>
           )}
@@ -320,6 +338,15 @@ export function CheckView({ context }: WorkspaceViewProps) {
                     <li key={`${selected.runId}:${file.name}`}>
                       <ArtifactDownload api={context.api} runId={selected.runId} name={file.name} />
                       <span className="muted small">{file.size.toLocaleString("ru-RU")} Б</span>
+                      {context.api.downloadArtifact && (
+                        <button
+                          type="button"
+                          className="text-link small"
+                          onClick={() => setSelectedArtifact(file.name)}
+                        >
+                          Открыть
+                        </button>
+                      )}
                     </li>
                   ))}
                 </ul>

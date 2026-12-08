@@ -116,6 +116,7 @@ it("uploads in an existing chat, analyzes the full image and multiple rectangles
   fireEvent.click(within(dialog).getByRole("button", { name: "Анализировать всё изображение" }));
   await within(dialog).findByText("Подпись стрелки размыта.");
   expect(within(dialog).getByText("Неуверенно распознано")).toBeInTheDocument();
+  expect(within(dialog).getByRole("button", { name: "Анализировать всё изображение" })).toBeDisabled();
   expect(analyzeImage).toHaveBeenNthCalledWith(1, image.session_id, image.id, null, expect.any(String));
   expect(useImageAnalysisInDialogue).not.toHaveBeenCalled();
 
@@ -129,10 +130,12 @@ it("uploads in an existing chat, analyzes the full image and multiple rectangles
   expect(within(dialog).getByRole("img", { name: "Выделенная область" })).toHaveStyle({ left: "10%", width: "50%" });
   fireEvent.click(within(dialog).getByRole("button", { name: "Анализировать область" }));
   await within(dialog).findByRole("button", { name: "Область 40, 20 · 200 × 100 пкс" });
+  expect(within(dialog).getByRole("button", { name: "Анализировать область" })).toBeDisabled();
   expect(analyzeImage).toHaveBeenNthCalledWith(2, image.session_id, image.id, crop, expect.any(String));
 
   fireEvent.pointerDown(surface, { pointerId: 2, pointerType: "mouse", button: 0, clientX: 60, clientY: 50 });
   fireEvent.pointerUp(surface, { pointerId: 2, pointerType: "mouse", clientX: 250, clientY: 140 });
+  expect(within(dialog).getByRole("button", { name: "Анализировать область" })).toBeEnabled();
   fireEvent.click(within(dialog).getByRole("button", { name: "Анализировать область" }));
   await within(dialog).findByRole("button", { name: "Область 100, 60 · 300 × 140 пкс" });
   expect(analyzeImage).toHaveBeenNthCalledWith(3, image.session_id, image.id,

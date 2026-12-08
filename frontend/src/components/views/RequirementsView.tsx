@@ -42,7 +42,7 @@ function SourceText({ source, label, requirements, onPick, active }: {
           return (
             <mark key={span.start} className={span.requirementIds.includes(active ?? "") ? "is-active" : "source__quote"}
               data-requirements={labels}
-              style={{"--quote-color": ["#326c91", "#8d582a", "#6c548d", "#34755d"][requirements.findIndex(r => r.id === first) % 4]} as import("react").CSSProperties}
+              style={{"--quote-color": ["var(--quote-1)", "var(--quote-2)", "var(--quote-3)", "var(--quote-4)"][requirements.findIndex(r => r.id === first) % 4]} as import("react").CSSProperties}
               role="button" tabIndex={0} aria-label={`${labels}: ${text}`} title={labels}
               onClick={() => onPick(span.requirementIds[(span.requirementIds.indexOf(active ?? "") + 1) % span.requirementIds.length]!)}
               onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onPick(first); } }}>

@@ -77,6 +77,11 @@ export function SessionImages({ api, sessionId, library, blocked, onUse }: Libra
   );
 }
 
+function sameRegion(a: ImageRegion | null, b: ImageRegion | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
 function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: {
   api: ProveryalkaApi; sessionId: string; image: ImageSource; blocked: boolean; onUse(id: string, region: ImageRegion | null): void;
   analysisKeys: Map<string, string>;
@@ -111,8 +116,14 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
     return () => controller.abort();
   }, [api, image.id, reload, sessionId]);
 
+  const isAnalyzed = (area: ImageRegion | null) => records.some(
+    record => record.state === "completed" && record.result !== null && sameRegion(record.result.source_refs[0]?.region ?? null, area),
+  );
+  const wholeAnalyzed = isAnalyzed(null);
+  const regionAnalyzed = region !== null && isAnalyzed(region);
+
   const analyze = async (area: ImageRegion | null, retryKey?: string) => {
-    if (!api.analyzeImage || busy) return;
+    if (!api.analyzeImage || busy || isAnalyzed(area)) return;
     const scope = JSON.stringify([image.id, area && [area.x, area.y, area.width, area.height]]);
     const key = retryKey ?? analysisKeys.get(scope) ?? newKey();
     analysisKeys.set(scope, key);
@@ -142,11 +153,11 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
       {contentUrl && <ImageCanvas src={contentUrl} filename={image.filename} width={image.width} height={image.height}
         region={drawing ? region : marked} onSelect={drawing && !busy ? setRegion : undefined} />}
       <div className="image-actions">
-        <button type="button" className="button button--small" disabled={busy}
+        <button type="button" className="button button--small" disabled={busy || wholeAnalyzed}
           onClick={() => { setDrawing(false); void analyze(null); }}>Анализировать всё изображение</button>
         <button type="button" className="button button--small" disabled={busy} aria-pressed={drawing}
           onClick={() => setDrawing(value => !value)}>Выделить область</button>
-        {drawing && <button type="button" className="button button--small button--primary" disabled={busy || !region}
+        {drawing && <button type="button" className="button button--small button--primary" disabled={busy || !region || regionAnalyzed}
           onClick={() => { if (region) void analyze(region); }}>Анализировать область</button>}
       </div>
       {busy && <QuietStatus busy>Разбор изображения</QuietStatus>}

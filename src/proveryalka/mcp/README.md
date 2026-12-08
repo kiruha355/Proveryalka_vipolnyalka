@@ -173,4 +173,4 @@ test guard cleanup→0 удалён; MCP использует ту же producti
 
 Проверки: `PYTHONPATH=src:tests python -m pytest -q tests/mcp`. Для обязательного реального
 TLC/Docker задайте `PROVERYALKA_TLA_JAR`, `PROVERYALKA_REQUIRE_TLC=1`,
-`PROVERYALKA_REQUIRE_SANDBOX=1`. Evidence: `reports/project-review-20261031/sokolov/mcp/`.
+`PROVERYALKA_REQUIRE_SANDBOX=1`.

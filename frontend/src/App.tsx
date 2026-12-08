@@ -17,6 +17,7 @@ import { Sidebar } from "./components/Sidebar";
 import { GitConnections } from "./components/repositories/GitConnections";
 import { RepositoryDialog } from "./components/repositories/RepositoryDialog";
 import { clearLocal, loadLastSession, loadPrefs, saveLastSession, savePrefs, type Prefs } from "./state/persist";
+import { useTheme } from "./state/theme";
 import type { Loadable } from "./state/types";
 
 const DEFAULT_PREFS: Prefs = {
@@ -52,6 +53,7 @@ function readRecovery() {
 }
 
 export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
+  const theme = useTheme();
   const [recovery, setRecovery] = useState(readRecovery);
   const [prefs, setPrefs] = useState<Prefs>(() => {
     const saved = loadPrefs(DEFAULT_PREFS);
@@ -129,7 +131,8 @@ export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
   const renderWorkspace = (workspace: ProveryalkaApi, account?: WorkspaceAccount, resume = 0) => (
     <Workspace key={JSON.stringify([workspace.ownerId, workspace.id])} api={workspace} prefs={prefs} baseUrl={activeBaseUrl}
       account={account} resume={resume} ready={ready} onConnection={openConnection}
-      onToggleSidebar={() => update({ sidebarOpen: !prefs.sidebarOpen })} />
+      onToggleSidebar={() => update({ sidebarOpen: !prefs.sidebarOpen })}
+      resolvedTheme={theme.resolved} onToggleTheme={theme.toggle} />
   );
 
   return <>
@@ -141,7 +144,8 @@ export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
     ) : renderWorkspace(api)}
     {connectionOpen && (
       <ConnectionDialog adapter={prefs.adapter} baseUrl={activeBaseUrl} ready={ready} onCheckReady={checkReady}
-        onClose={closeConnection} onApply={applyConnection} />
+        onClose={closeConnection} onApply={applyConnection}
+        theme={theme.preference} systemTheme={theme.systemTheme} onThemeChange={theme.setPreference} />
     )}
   </>;
 }
@@ -155,9 +159,11 @@ interface WorkspaceProps {
   ready: Loadable<ReadyInfo>;
   onConnection(): void;
   onToggleSidebar(): void;
+  resolvedTheme: "dark" | "light";
+  onToggleTheme(): void;
 }
 
-function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, onToggleSidebar }: WorkspaceProps) {
+function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, onToggleSidebar, resolvedTheme, onToggleTheme }: WorkspaceProps) {
   const sidebarPane = usePaneWidth("proveryalka:sidebar-width", .18, 170, 660, .32);
   useLayoutEffect(() => {
     configureFilesForAdapter(api.id === "demo" ? "demo" : "http", baseUrl, api instanceof HttpApi ? api.fetchWithSession : undefined);
@@ -280,7 +286,8 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
         onDelete={caps?.deleteSessions && api.deleteSession ? setDeleteTarget : undefined} newChatRef={newChatButton}
         onNew={() => { setOverlayOpen(false); navigate({ sessionId: null }); }}
         onGitConnections={caps?.gitConnections && api.gitConnections ? () => setGitConnectionsOpen(true) : undefined}
-        connectionLabel={connectionLabel} connectionTone={tone} onConnection={onConnection} account={account} />
+        connectionLabel={connectionLabel} connectionTone={tone} onConnection={onConnection} account={account}
+        theme={resolvedTheme} onToggleTheme={onToggleTheme} />
       {sidebarOpen && <PaneSeparator pane={sidebarPane} label="Ширина списка сессий"/>}
       <main className="main">{main}</main>
       {deleteTarget && (

@@ -7,7 +7,7 @@
   max-height: calc(100dvh - 24px);
   overflow: auto;
 }
-.repository-dialog::backdrop { background: rgb(43 37 33 / 35%); }
+.repository-dialog::backdrop { background: var(--backdrop); }
 .repository-dialog--snapshots { width: min(860px, calc(100vw - 24px)); }
 .repository-dialog__header {
   position: sticky;

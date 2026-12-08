@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReadyInfo } from "../api/types";
+import type { ThemePreference } from "../state/theme";
 import type { Loadable } from "../state/types";
 import { DEMO_RECORDING_META } from "../api/demo";
 import { ApiError, describeError, isAbort } from "../api/errors";
@@ -12,6 +13,9 @@ interface Props {
   onApply(adapter: "http" | "demo", baseUrl: string): void;
   onCheckReady(baseUrl: string, signal: AbortSignal): Promise<ReadyInfo>;
   onClose(): void;
+  theme?: ThemePreference;
+  systemTheme?: "dark" | "light";
+  onThemeChange?(next: ThemePreference): void;
 }
 
 type ProbeState =
@@ -49,7 +53,7 @@ function technicalError(error: unknown): string {
   return String(error);
 }
 
-export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckReady, onClose }: Props) {
+export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckReady, onClose, theme, systemTheme, onThemeChange }: Props) {
   const [mode, setMode] = useState(adapter);
   const [url, setUrl] = useState(baseUrl);
   const [probe, setProbe] = useState<ProbeState | null>(null);
@@ -249,6 +253,29 @@ export function ConnectionDialog({ adapter, baseUrl, ready, onApply, onCheckRead
             </span>
           </label>
         </fieldset>
+
+        {theme && onThemeChange && (
+          <fieldset className="theme-choice">
+            <legend>Тема интерфейса</legend>
+            <div className="theme-choice__options" role="group" aria-label="Тема интерфейса">
+              {(["dark", "light", "system"] as const).map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  className="button button--small"
+                  aria-pressed={theme === option}
+                  onClick={() => onThemeChange(option)}
+                >
+                  {option === "dark"
+                    ? "Тёмная"
+                    : option === "light"
+                      ? "Светлая"
+                      : `Как в системе (${systemTheme === "light" ? "светлая" : "тёмная"})`}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+        )}
 
         <footer className="dialog__footer">
           <button type="button" className="button button--ghost" onClick={onClose}>Отмена</button>

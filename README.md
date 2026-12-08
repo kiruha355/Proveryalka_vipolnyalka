@@ -74,8 +74,6 @@ sh scripts/run-stack.sh
 
 Вопросы агента и названия правил могут отличаться. Ход агента занимает до нескольких минут.
 
-Готовые описания посложнее: [склад](reports/project-review-20261031/complex-demos/warehouse/README.md) и [платежи](reports/project-review-20261031/complex-demos/payment/README.md).
-
 ## Файлы и архивы
 
 | Тип | Форматы |
@@ -127,7 +125,7 @@ frontend/             веб-клиент на React
 frontend-extensions/  диаграмма состояний, генерация и просмотр файлов
 tests/                тесты сервера
 scripts/              запуск и загрузка TLC
-reports/              инструкции, контракты и материалы приёмки
+reports/              инструкции по запуску и контракты
 ```
 
 Документация компонентов:
