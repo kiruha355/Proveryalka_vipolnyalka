@@ -32,13 +32,14 @@ def excerpt_header(item, start, end, *, legacy=False):
 
 
 class RepositoryService:
-    def __init__(self, store, *, limits=None, host_policy=None, transport=None, credential_provider=None):
+    def __init__(self, store, *, limits=None, host_policy=None, transport=None, credential_provider=None, planner=None):
         self.store = store
         self.repositories = RepositoryStore(store)
         self.limits = limits or RepositoryLimits()
         self.host_policy = host_policy or RepositoryHost()
         self.transport = transport
         self.credential_provider = credential_provider
+        self.planner = planner
         self._imports = threading.BoundedSemaphore(2)
 
     def initialize(self):
@@ -96,7 +97,7 @@ class RepositoryService:
         excluded = self.repositories.selected_paths(session_id, snapshot_id, existing_sources) if existing_sources else ()
         plan = select_files(snapshot, contents, query, self.limits,
                             lambda item: len(excerpt_header(item, item["lines"], item["lines"]).encode()),
-                            len(context_prefix(snapshot, query).encode()), excluded)
+                            len(context_prefix(snapshot, query).encode()), excluded, planner=self.planner)
         if query:
             plan["selection"]["query"] = query
         return plan

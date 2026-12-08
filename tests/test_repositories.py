@@ -363,3 +363,79 @@ def test_custom_allowlist_is_server_configuration():
     host = RepositoryHost("code.example.org", "api.example.org", ("archives.example.org",))
     assert remote_parts("https://code.example.org/team/project.git", host)[0] == "https://code.example.org/team/project"
     assert_error("REPOSITORY_URL_DENIED", remote_parts, REMOTE, host)
+
+
+def test_select_files_uses_agent_planner_without_hardcoded_glossary():
+    from proveryalka.sources.repositories import selection as repo_selection
+
+    assert not hasattr(repo_selection, "GLOSSARY")
+    assert repo_selection.SELECTION_INSTRUCTIONS
+
+    contents = {
+        "loans/repayment.py": "\n".join(f"line_{i} = {i}" for i in range(1, 50)) + "\ndef close_loan(loan):\n    loan.closed = True\n",
+        "loans/scoring.py": "def score_applicant(income):\n    return income > 100\n",
+        "tests/test_loans.py": "def test_close_loan():\n    assert True\n",
+        "README.md": "# Lending service\n",
+    }
+    snapshot = {
+        "manifest_sha256": "a" * 64,
+        "files": [
+            {"path": path, "sha256": f"{i:064x}", "lines": len(text.splitlines())}
+            for i, (path, text) in enumerate(contents.items(), 1)
+        ],
+    }
+    calls = []
+
+    def fake_planner(query, paths):
+        calls.append((query, list(paths)))
+        return {
+            "paths": ["loans/repayment.py", "missing/hallucinated.py", "loans/scoring.py"],
+            "terms": ["close_loan", "closed"],
+        }
+
+    plan = repo_selection.select_files(
+        snapshot,
+        contents,
+        "досрочное погашение кредита",
+        RepositoryLimits(context_lines=30, context_bytes=16_000),
+        lambda item: 64,
+        128,
+        planner=fake_planner,
+    )
+    assert calls and calls[0][0] == "досрочное погашение кредита"
+    selected_paths = [item["path"] for item in plan["selection"]["files"]]
+    assert selected_paths[0] == "loans/repayment.py"
+    assert "missing/hallucinated.py" not in selected_paths
+    # Focus window centers around the matched term line near the end of loans/repayment.py
+    repayment = plan["selection"]["files"][0]
+    assert repayment["end_line"] >= 50
+
+
+def test_select_files_falls_back_gracefully_when_planner_fails():
+    from proveryalka.sources.repositories import selection as repo_selection
+
+    contents = {
+        "app/booking.py": "def reserve_slot(slot):\n    return True\n",
+        "README.md": "Booking rules\n",
+    }
+    snapshot = {
+        "manifest_sha256": "b" * 64,
+        "files": [
+            {"path": path, "sha256": f"{i:064x}", "lines": len(text.splitlines())}
+            for i, (path, text) in enumerate(contents.items(), 1)
+        ],
+    }
+
+    def failing_planner(_query, _paths):
+        raise RuntimeError("temporary llm outage")
+
+    plan = repo_selection.select_files(
+        snapshot,
+        contents,
+        "reserve slot",
+        RepositoryLimits(),
+        lambda item: 64,
+        128,
+        planner=failing_planner,
+    )
+    assert [item["path"] for item in plan["selection"]["files"]][0] == "app/booking.py"
