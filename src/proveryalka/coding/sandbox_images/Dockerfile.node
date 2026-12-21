@@ -1,0 +1,5 @@
+FROM node:22-slim
+RUN useradd -m -u 10001 -s /bin/sh sandbox \
+ && npm install -g typescript tsx vitest
+USER 10001:10001
+WORKDIR /workspace

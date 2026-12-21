@@ -99,3 +99,84 @@ class VersionStore:
             self._version(connection, model_id, number)
             connection.execute("UPDATE model_versions SET approved=1 WHERE model_id=? AND number=?", (model_id, number))
             return self._version(connection, model_id, number)
+
+    def resolve_version(self, model_id, version_number=None, resolve="latest_approved"):
+        """Разрешает версию модели по номеру или по политике latest_approved / latest."""
+        with self.transaction() as connection:
+            self._model(connection, model_id)
+            if version_number is not None:
+                return self._version(connection, model_id, version_number)
+            if resolve == "latest_approved":
+                row = connection.execute(
+                    "SELECT number FROM model_versions WHERE model_id=? AND approved=1 ORDER BY number DESC LIMIT 1",
+                    (model_id,),
+                ).fetchone()
+                if row is None:
+                    raise ServiceError(404, "APPROVED_VERSION_NOT_FOUND", "No approved version found for model")
+                return self._version(connection, model_id, row["number"])
+            row = connection.execute(
+                "SELECT number FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1",
+                (model_id,),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(404, "NOT_FOUND", "Model has no versions")
+            return self._version(connection, model_id, row["number"])
+
+    def list_accessible_models(self, *, session_id=None, owner_id=None, allowed_model_ids=None,
+                               approved_only=False, limit=20, offset=0):
+        """Список моделей с метаданными последней и последней согласованной версий."""
+        clauses, params = [], []
+        if session_id is not None:
+            clauses.append("m.session_id=?")
+            params.append(session_id)
+        if owner_id is not None:
+            clauses.append("s.owner_id=?")
+            params.append(owner_id)
+        if allowed_model_ids is not None:
+            ids = sorted(allowed_model_ids)
+            if not ids:
+                return [], False
+            placeholders = ",".join("?" for _ in ids)
+            clauses.append(f"m.id IN ({placeholders})")
+            params.extend(ids)
+        if approved_only:
+            clauses.append("EXISTS (SELECT 1 FROM model_versions mv WHERE mv.model_id=m.id AND mv.approved=1)")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.transaction() as connection:
+            rows = connection.execute(
+                f"SELECT m.id,m.session_id,m.name,s.title AS session_title FROM models m "
+                f"JOIN sessions s ON s.id=m.session_id{where} ORDER BY s.created_at DESC, m.id ASC LIMIT ? OFFSET ?",
+                (*params, limit + 1, offset),
+            ).fetchall()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            from .codegen import verification_snapshot
+            models = []
+            for row in rows:
+                latest_num = connection.execute(
+                    "SELECT number FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1", (row["id"],),
+                ).fetchone()
+                approved_num = connection.execute(
+                    "SELECT number FROM model_versions WHERE model_id=? AND approved=1 ORDER BY number DESC LIMIT 1", (row["id"],),
+                ).fetchone()
+                def summary(num_row):
+                    if num_row is None:
+                        return None
+                    ver = self._version(connection, row["id"], num_row["number"])
+                    snap = verification_snapshot(connection, ver)
+                    return {
+                        "number": ver["number"],
+                        "version_id": ver["id"],
+                        "spec_hash": ver["spec_hash"],
+                        "approved": ver["approved"],
+                        "tlc_state": snap["state"],
+                    }
+                models.append({
+                    "model_id": row["id"],
+                    "session_id": row["session_id"],
+                    "session_title": row["session_title"],
+                    "name": row["name"],
+                    "latest_version": summary(latest_num),
+                    "latest_approved_version": summary(approved_num),
+                })
+            return models, has_more

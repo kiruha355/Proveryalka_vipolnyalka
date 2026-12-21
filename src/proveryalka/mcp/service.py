@@ -1,4 +1,4 @@
-"""MCP facade над ApplicationBackend и CodegenService, без отдельного checker/executor."""
+"""MCP facade (v1 + v2) над ApplicationBackend, SpecBundleService, ConformanceService, CodegenService и CodeJudge."""
 import asyncio
 import json
 import logging
@@ -9,6 +9,8 @@ from pydantic import ValidationError
 
 from ..behavior import BehavioralModel
 from ..services import ServiceError
+from ..specs import ConformanceService, SpecBundleService
+from ..storage.codegen import verification_snapshot
 from ..verification import spec_hash
 from .dto import ModelRef, ToolResult
 
@@ -23,9 +25,14 @@ COMPARISON_LIMITS = [
 
 
 class MCPService:
-    def __init__(self, backend, codegen, policy, auth=None):
+    def __init__(self, backend, codegen, policy, auth=None, *, bundles=None, conformance=None, judge=None, coding=None):
         self.auth = auth
         self.backend, self.codegen, self.policy = backend, codegen, policy
+        store = getattr(backend, "store", None)
+        self.bundles = bundles or (SpecBundleService(store) if store is not None else None)
+        self.conformance = conformance or (ConformanceService(store, self.bundles) if store is not None else None)
+        self.judge = judge
+        self.coding = coding
         self.active = 0
 
     def result(self, ref, status="completed", data=None, error=None):
@@ -37,40 +44,102 @@ class MCPService:
                               limits=self.policy.public_limits()).model_dump(mode="json")
         return result
 
-    async def call(self, name, request):
-        ref = None
+    def _auth_token_policy(self, user):
+        """Читает скоуп токена из mcp_token_policies + legacy mcp_grants."""
+        with self.auth.store.transaction() as c:
+            row = c.execute(
+                "SELECT s.token_hash, p.scope_kind, p.session_id, p.tools_json "
+                "FROM user_sessions s LEFT JOIN mcp_token_policies p ON p.token_hash=s.token_hash "
+                "WHERE s.token_hash=? AND s.user_id=? AND s.expires>? AND s.kind='mcp'",
+                (user["token_hash"], user["id"], self.auth.clock()),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(403, "ACCESS_DENIED", "MCP token is invalid or expired")
+            scope_kind = row["scope_kind"] or "models"
+            tools = set(json.loads(row["tools_json"])) if row["tools_json"] else None
+            if scope_kind == "models":
+                granted = {
+                    r[0] for r in c.execute(
+                        "SELECT model_id FROM mcp_grants WHERE token_hash=?", (user["token_hash"],)
+                    ).fetchall()
+                }
+            else:
+                granted = None
+            return {
+                "scope_kind": scope_kind,
+                "session_id": row["session_id"],
+                "tools": tools,
+                "granted_model_ids": granted,
+            }
+
+    def _authorize_model(self, name: str, model_id: str | None) -> dict | None:
+        if name not in self.policy.tools:
+            raise ServiceError(403, "ACCESS_DENIED", "Tool or model is outside the local allowlist")
         if self.auth is not None:
             from ..auth.access import principal, require_owner
             user = principal.get()
-            try:
-                require_owner(self.auth.store,'model_id',request.model.model_id,user)
-                with self.auth.store.transaction() as c:
-                    allowed = c.execute("SELECT 1 FROM mcp_grants g JOIN user_sessions s USING(token_hash) WHERE g.token_hash=? AND g.model_id=? AND s.user_id=? AND s.expires>? AND s.kind='mcp'",(user['token_hash'],request.model.model_id,user['id'],self.auth.clock())).fetchone()
-                if not allowed:
-                    raise ServiceError(403,'ACCESS_DENIED','Project not granted')
-            except ServiceError:
-                return self.result(None,'error',error={'code':'ACCESS_DENIED','message':'Project access denied'})
-        if name not in self.policy.tools or self.auth is None and request.model.model_id not in self.policy.model_ids:
-            return self.result(None, "error", error={"code": "ACCESS_DENIED", "message": "Tool or model is outside the local allowlist"})
+            if user is None:
+                raise ServiceError(401, "AUTH_REQUIRED", "Authentication required")
+            token_policy = self._auth_token_policy(user)
+            if token_policy["tools"] is not None and name not in token_policy["tools"]:
+                raise ServiceError(403, "ACCESS_DENIED", "Tool not granted for this token")
+            if model_id is not None:
+                require_owner(self.auth.store, "model_id", model_id, user)
+                scope_kind = token_policy["scope_kind"]
+                if scope_kind == "models" and model_id not in (token_policy["granted_model_ids"] or set()):
+                    raise ServiceError(403, "ACCESS_DENIED", "Project not granted")
+                if scope_kind == "session":
+                    with self.auth.store.transaction() as c:
+                        m_row = c.execute("SELECT session_id FROM models WHERE id=?", (model_id,)).fetchone()
+                    if m_row is None or m_row["session_id"] != token_policy["session_id"]:
+                        raise ServiceError(403, "ACCESS_DENIED", "Model outside token session scope")
+            return {"owner_id": user["id"], **token_policy}
+        if model_id is not None and not self.policy.allows_model(model_id):
+            raise ServiceError(403, "ACCESS_DENIED", "Tool or model is outside the local allowlist")
+        return None
+
+    async def call(self, name, request):
+        ref = None
+        model_id = request.model.model_id if hasattr(request, "model") else None
+        try:
+            auth_scope = self._authorize_model(name, model_id)
+        except ServiceError as err:
+            return self.result(None, "error", error={"code": "ACCESS_DENIED", "message": err.message})
+
         if self.active >= self.policy.parallel:
             return self.result(None, "error", error={"code": "BUSY", "message": "Parallel tool limit reached"})
         self.active += 1
         try:
             with anyio.fail_after(self.policy.request_seconds):
-                version = await asyncio.to_thread(self.backend.call, "get_version", model_id=request.model.model_id,
-                                                  number=request.model.version_number)
-                ref = ModelRef(model_id=version["model_id"], version_number=version["number"],
-                               version_id=version["id"], spec_hash=version["spec_hash"])
+                if name == "list_models":
+                    return await self.list_models_v2(request, auth_scope)
+
+                if name == "get_spec_bundle":
+                    return await self.get_spec_bundle_v2(request)
+
+                version = await asyncio.to_thread(
+                    self.backend.call, "get_version",
+                    model_id=request.model.model_id, number=request.model.version_number,
+                )
+                ref = ModelRef(
+                    model_id=version["model_id"], version_number=version["number"],
+                    version_id=version["id"], spec_hash=version["spec_hash"],
+                )
                 if spec_hash(BehavioralModel.model_validate(version["spec"])) != ref.spec_hash:
                     raise ServiceError(409, "SPEC_HASH_MISMATCH", "Stored model hash is invalid")
                 if isinstance(request.model, ModelRef) and request.model != ref:
                     raise ServiceError(409, "MODEL_REF_MISMATCH", "Immutable model reference does not match")
+
                 if name == "get_model":
                     return self.result(ref, data={"model": version})
                 if name == "check_behavior":
                     if request.property_ids is None and len(version["spec"]["properties"]) > 32:
                         raise ServiceError(422, "PROPERTY_LIMIT", "Select at most 32 properties")
-                    return await self.check(request, ref)
+                    return await self.check(request, ref, version=version)
+                if name == "verify_conformance":
+                    return await self.verify_conformance_v2(request, ref)
+                if name == "judge_diff":
+                    return await self.judge_diff_v2(request, ref)
                 return await self.generation(name, request, ref)
         except TimeoutError:
             return self.result(ref, "error", error={"code": "REQUEST_TIMEOUT", "message": "Tool deadline exceeded; cancellation requested"})
@@ -84,7 +153,126 @@ class MCPService:
         finally:
             self.active -= 1
 
-    async def check(self, request, ref):
+    async def list_models_v2(self, request, auth_scope):
+        store = getattr(self.backend, "store", None)
+        if store is None:
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "Persistent store is unavailable")
+        owner_id = None
+        allowed_ids = None
+        session_id = request.session_id
+        if auth_scope is not None:
+            owner_id = auth_scope["owner_id"]
+            if auth_scope["scope_kind"] == "models":
+                allowed_ids = auth_scope["granted_model_ids"] or set()
+            elif auth_scope["scope_kind"] == "session":
+                if session_id and session_id != auth_scope["session_id"]:
+                    return self.result(None, data={"schema_version": "2.0", "models": [], "has_more": False})
+                session_id = auth_scope["session_id"]
+        elif self.policy.model_scope != "all":
+            allowed_ids = self.policy.model_ids
+        models, has_more = await asyncio.to_thread(
+            store.list_accessible_models,
+            session_id=session_id,
+            owner_id=owner_id,
+            allowed_model_ids=allowed_ids,
+            approved_only=request.approved_only,
+            limit=request.limit,
+            offset=request.offset,
+        )
+        return self.result(None, data={
+            "schema_version": "2.0",
+            "models": models,
+            "has_more": has_more,
+            "next_offset": request.offset + len(models) if has_more else None,
+        })
+
+    async def get_spec_bundle_v2(self, request):
+        store = getattr(self.backend, "store", None)
+        if store is None or self.bundles is None:
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "SpecBundleService is not connected")
+        sel = request.model
+        version = await asyncio.to_thread(
+            store.resolve_version, sel.model_id, sel.version_number, sel.resolve
+        )
+        ref = ModelRef(
+            model_id=version["model_id"], version_number=version["number"],
+            version_id=version["id"], spec_hash=version["spec_hash"],
+        )
+        if sel.expected_spec_hash and sel.expected_spec_hash != ref.spec_hash:
+            raise ServiceError(409, "SPEC_HASH_MISMATCH", "Resolved model spec_hash differs from expected_spec_hash")
+        bundle = await asyncio.to_thread(self.bundles.build_bundle, ref.model_id, ref.version_number)
+        data = self.bundles.select_sections(
+            bundle,
+            request.sections,
+            conformance_offset=request.conformance_offset,
+            conformance_limit=request.conformance_limit,
+        )
+        data["schema_version"] = "2.0"
+        return self.result(ref, data=data)
+
+    async def verify_conformance_v2(self, request, ref):
+        if self.conformance is None or self.bundles is None:
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "ConformanceService is not connected")
+        sub = request.request
+        if sub.action == "challenge_create":
+            payload = await asyncio.to_thread(
+                self.conformance.create_challenge,
+                ref.model_id,
+                ref.version_number,
+                request.conformance_sha256,
+                include_dynamic_cases=sub.include_dynamic_cases,
+                max_static_cases=sub.max_static_cases,
+                include_regressions=sub.include_regressions,
+            )
+            return self.result(ref, data={"schema_version": "2.0", **payload})
+        if sub.action == "challenge_submit":
+            run = await asyncio.to_thread(
+                self.conformance.submit_challenge,
+                ref.model_id,
+                ref.version_number,
+                request.conformance_sha256,
+                challenge_id=sub.challenge_id,
+                driver_language=sub.driver_language,
+                driver_entry=sub.driver_entry,
+                outcomes=[o.model_dump(mode="json") for o in sub.outcomes],
+                traces=[t.model_dump(mode="json") for t in sub.traces],
+                initial_state_observed=sub.initial_state,
+                repo_commit_sha=sub.repo_commit_sha,
+                workspace_tree_hash=sub.workspace_tree_hash,
+            )
+            return self.result(ref, data={"schema_version": "2.0", "conformance_run": run})
+        if sub.action == "sandbox_run":
+            if self.coding is None:
+                raise ServiceError(503, "COMPONENT_UNAVAILABLE", "CodingService sandbox is not connected")
+            run = await self.coding.run_conformance_for_session(
+                sub.coding_session_id,
+                driver_command=list(sub.driver_command),
+                include_dynamic_cases=sub.include_dynamic_cases,
+                timeout_seconds=sub.timeout_seconds,
+                expected_model_ref=ref.model_dump(mode="json"),
+                expected_conformance_sha256=request.conformance_sha256,
+            )
+            return self.result(ref, data={"schema_version": "2.0", "conformance_run": run})
+        return self.result(ref, "unsupported", error={"code": "UNSUPPORTED_ACTION", "message": "Unsupported conformance action"})
+
+    async def judge_diff_v2(self, request, ref):
+        if self.judge is None:
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "CodeJudge service is not connected")
+        # Внешние MCP-клиенты НИКОГДА не могут заявлять server_sandbox — только client_reported.
+        report = await self.judge.judge_external_diff(
+            model_id=ref.model_id,
+            version_number=ref.version_number,
+            diff=request.diff,
+            conformance_run_id=request.conformance_run_id,
+            driver_source=request.driver_source.model_dump() if request.driver_source else None,
+            repo_context=[item.model_dump() for item in request.repo_context],
+            empirical_receipts=[item.model_dump() for item in request.empirical_receipts],
+            env_limitations=[item.model_dump() for item in request.env_limitations],
+            receipt_trust="client_reported",
+        )
+        return self.result(ref, data={"schema_version": "2.0", "judge": report})
+
+    async def check(self, request, ref, version=None):
         run_id, terminal = None, False
         try:
             # Short synchronous enqueue has no cancellation point between persistence and acquiring run_id.
@@ -98,12 +286,41 @@ class MCPService:
                     terminal = True
                     technical = report["run"]["state"] != "completed" or not report["results"] or any(
                         r["status"] not in {"PROPERTY_HOLDS", "PROPERTY_VIOLATED"} for r in report["results"])
-                    return self.result(ref, "error" if technical else "completed", data={"check": report},
+                    data = {"check": report}
+                    if getattr(request, "include_regression_diff", False) and version and version.get("parent_id"):
+                        store = getattr(self.backend, "store", None)
+                        if store is not None:
+                            data["regression_diff"] = await asyncio.to_thread(
+                                self._parent_check_diff, store, version["parent_id"], report["results"]
+                            )
+                    return self.result(ref, "error" if technical else "completed", data=data,
                                        error={"code": "CHECK_INCONCLUSIVE", "message": "See original technical statuses"} if technical else None)
                 await anyio.sleep(0.02)
         finally:
             if run_id is not None and not terminal:
                 self.backend.call("cancel_run", run_id=run_id)
+
+    @staticmethod
+    def _parent_check_diff(store, parent_version_id: str, current_results: list[dict]) -> list[dict]:
+        with store.transaction() as conn:
+            row = conn.execute(
+                "SELECT v.*,m.session_id FROM model_versions v JOIN models m ON m.id=v.model_id WHERE v.id=?",
+                (parent_version_id,),
+            ).fetchone()
+            if row is None:
+                return []
+            parent = dict(row)
+            parent["spec"] = json.loads(parent["spec"])
+            parent_snap = verification_snapshot(conn, parent)
+        prev = {p["property_id"]: p["status"] for p in parent_snap["properties"]}
+        diff = []
+        for res in current_results:
+            pid = res["property_id"]
+            before = prev.get(pid)
+            after = res["status"]
+            if before != after:
+                diff.append({"property_id": pid, "previous_status": before, "current_status": after})
+        return diff
 
     async def generation(self, name, request, ref):
         if self.codegen is None:

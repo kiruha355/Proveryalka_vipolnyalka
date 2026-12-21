@@ -1,4 +1,4 @@
-"""Настоящий MCP SDK transport с ограниченной локальной ASGI boundary."""
+"""Настоящий MCP SDK transport с ограниченной локальной ASGI boundary (v1 + v2)."""
 import hmac
 import ipaddress
 import json
@@ -12,17 +12,39 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
 
-from .dto import CheckBehavior, CompareWithCode, GetModel, GetTests, ToolResult
-from .policy import LocalAccessPolicy
+from .dto import (
+    CheckBehavior,
+    CompareWithCode,
+    GetModel,
+    GetSpecBundleV2,
+    GetTests,
+    JudgeDiffV2,
+    ListModelsV2,
+    ToolResult,
+    VerifyConformanceV2,
+)
+from .policy import READ_ONLY_TOOLS, LocalAccessPolicy
 from .service import MCPService
 
-SCHEMAS = {"get_model": GetModel, "check_behavior": CheckBehavior, "get_tests": GetTests,
-           "compare_with_code": CompareWithCode}
+SCHEMAS = {
+    "get_model": GetModel,
+    "check_behavior": CheckBehavior,
+    "get_tests": GetTests,
+    "compare_with_code": CompareWithCode,
+    "list_models": ListModelsV2,
+    "get_spec_bundle": GetSpecBundleV2,
+    "verify_conformance": VerifyConformanceV2,
+    "judge_diff": JudgeDiffV2,
+}
 DESCRIPTIONS = {
     "get_model": "Read an explicit immutable model version; approval is reported without changing it.",
     "check_behavior": "Run the existing TLC service for an immutable model reference. Technical statuses stay inconclusive.",
     "get_tests": "Read actual tests of a stored generation pinned by model reference and code_hash; never generates tests implicitly.",
     "compare_with_code": "Run stored generation tests or compare a pinned repository snapshot through its evaluate adapter in Docker.",
+    "list_models": "List accessible behavioral models with their latest and latest approved versions (MCP v2).",
+    "get_spec_bundle": "Fetch the immutable language-agnostic Spec Bundle v1 (manifest, SPEC.md, model, TLA+, TLC report, conformance oracle, regression counterexamples).",
+    "verify_conformance": "Verify any-language implementation against the immutable model oracle via challenge-response (external agents) or host-driven sandbox execution.",
+    "judge_diff": "Run the independent stateless CodeJudge over a diff, conformance report, and verification receipts against a pinned model version.",
 }
 
 
@@ -142,15 +164,19 @@ class LocalBoundary:
 
 
 class MCPIntegration:
-    def __init__(self, backend, codegen=None, policy=None, path="/mcp", auth=None):
+    def __init__(self, backend, codegen=None, policy=None, path="/mcp", auth=None, *,
+                 bundles=None, conformance=None, judge=None, coding=None):
         self.policy = policy or LocalAccessPolicy()
-        self.service = MCPService(backend, codegen, self.policy, auth=auth)
+        self.service = MCPService(
+            backend, codegen, self.policy, auth=auth,
+            bundles=bundles, conformance=conformance, judge=judge, coding=coding,
+        )
 
         async def list_tools(context, params):
             return types.ListToolsResult(tools=[types.Tool(
                 name=name, description=DESCRIPTIONS[name], inputSchema=SCHEMAS[name].model_json_schema(),
                 outputSchema=ToolResult.model_json_schema(),
-                annotations=types.ToolAnnotations(readOnlyHint=name in {"get_model", "get_tests"},
+                annotations=types.ToolAnnotations(readOnlyHint=name in READ_ONLY_TOOLS,
                                                   destructiveHint=False, openWorldHint=False),
             ) for name in sorted(self.policy.tools)])
 
@@ -162,13 +188,13 @@ class MCPIntegration:
                     request = SCHEMAS[params.name].model_validate(params.arguments or {})
                 except ValidationError:
                     # Do not reflect untrusted inputs, source text or potential credentials in errors.
-                    result = self.service.result(None, "error", error={"code": "INVALID_ARGUMENTS", "message": "Arguments do not match tool schema 1.0"})
+                    result = self.service.result(None, "error", error={"code": "INVALID_ARGUMENTS", "message": "Arguments do not match tool schema"})
                 else:
                     result = await self.service.call(params.name, request)
             return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
                                         structuredContent=result, isError=result["status"] != "completed")
 
-        self.server = Server("proveryalka", version="1.0.0", on_list_tools=list_tools, on_call_tool=call_tool)
+        self.server = Server("proveryalka", version="2.0.0", on_list_tools=list_tools, on_call_tool=call_tool)
         self.transport = self.server.streamable_http_app(
             streamable_http_path=path, stateless_http=auth is not None, max_request_body_size=self.policy.max_body_bytes,
             session_idle_timeout=self.policy.session_idle_seconds, max_sessions=self.policy.max_sessions,

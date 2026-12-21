@@ -41,6 +41,9 @@ def create_app(
     auth_settings=None,
     auth_delivery=None,
     codegen_planner=None,
+    coding_sandbox_provider=None,
+    coding_runners=None,
+    judge_model_factory=None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     store = SQLiteStore(settings.database_path) if backend is None else None
@@ -57,10 +60,14 @@ def create_app(
             store.initialize()
             repositories.initialize()
             await adapter.start()
+            if getattr(app.state, "coding", None) is not None:
+                await app.state.coding.start()
         try:
             yield
         finally:
             if store is not None:
+                if getattr(app.state, "coding", None) is not None:
+                    await app.state.coding.close()
                 await adapter.close()
 
     app = FastAPI(title="Проверялка API", version="0.1.0", lifespan=lifespan)
@@ -347,6 +354,28 @@ def create_app(
         app.include_router(router)
         from .specification import create_specification_router
         app.include_router(create_specification_router(store, app.state.codegen))
+        from .specs import create_specs_router
+        specs_router = create_specs_router(store)
+        app.state.bundles = specs_router.bundles
+        app.state.conformance = specs_router.conformance
+        app.include_router(specs_router)
+        from ..judge import CodeJudgeService
+        from ..coding import CodingService
+        from .coding import create_coding_router
+        app.state.judge = CodeJudgeService(
+            store, bundles=app.state.bundles, conformance=app.state.conformance, model_factory=judge_model_factory
+        )
+        coding_service = CodingService(
+            store,
+            workspaces_root=settings.artifacts_path / "coding_workspaces",
+            bundles=app.state.bundles,
+            conformance=app.state.conformance,
+            sandbox_provider=coding_sandbox_provider,
+            judge=app.state.judge,
+            runners=coding_runners,
+        )
+        app.state.coding = coding_service
+        app.include_router(create_coding_router(coding_service))
         from ..images import create_images_router
         images_router = create_images_router(store, image_limits, image_provider)
         app.state.images = images_router.images
@@ -355,7 +384,11 @@ def create_app(
         if mcp_policy is not None or os.getenv("PROVERYALKA_MCP_ENABLED") == "1":
             from ..mcp import LocalAccessPolicy
             from ..mcp.integration import install_mcp
-            install_mcp(app, adapter, app.state.codegen, mcp_policy or LocalAccessPolicy.from_env())
+            install_mcp(
+                app, adapter, app.state.codegen, mcp_policy or LocalAccessPolicy.from_env(),
+                bundles=app.state.bundles, conformance=app.state.conformance,
+                judge=app.state.judge, coding=app.state.coding,
+            )
     return app
 
 

@@ -1,3 +1,4 @@
+import { codingHttp } from "./coding";
 import { reviewHttp } from "./reviews";
 import type { ApiCapabilities, CheckVersion, MessageBody, ProveryalkaApi } from "./api";
 import { ApiError, requiresSignIn } from "./errors";
@@ -58,6 +59,7 @@ export class HttpApi implements ProveryalkaApi {
   private capabilitiesPromise: Promise<ApiCapabilities> | null = null;
 
   readonly reviews = reviewHttp((method, path, options) => this.request(method, path, options));
+  readonly coding: ReturnType<typeof codingHttp>;
   readonly repositories = repositoryHttp((method, path, options) => this.request(method, path, options));
   readonly gitConnections = gitConnectionsHttp(
     (method, path, options) => this.request(method, path, options),
@@ -74,6 +76,15 @@ export class HttpApi implements ProveryalkaApi {
     this.ownerId = account?.ownerId;
     this.csrfToken = account?.csrfToken ?? null;
     this.onAuthError = account?.onAuthError;
+    this.coding = codingHttp(
+      (method, path, options) => this.request(method, path, options),
+      async (path, headers, signal) => {
+        const response = await this.send("GET", path, { headers, signal });
+        if (!response.ok) throw await errorFrom(response);
+        return response;
+      },
+      this.base,
+    );
   }
 
   suspendAccount() {
@@ -442,6 +453,7 @@ export function detectCapabilities(doc: unknown): ApiCapabilities {
     sourceAttachments: Boolean(schemas.MessageCreate?.properties && "base_version_id" in schemas.MessageCreate.properties),
     gitConnections: "/api/connections" in paths,
     reviews: "/api/sessions/{session_id}/versions/{version_id}/reviews" in paths,
+    coding: "/api/coding-sessions/{coding_session_id}" in paths,
     deleteSessions: "delete" in ((paths["/api/sessions/{session_id}"] ?? {}) as object),
     images: "/api/sessions/{session_id}/images/{source_id}/analyses/{analysis_id}/source" in paths &&
       "/api/sessions/{session_id}/sources/{source_id}/provenance" in paths,

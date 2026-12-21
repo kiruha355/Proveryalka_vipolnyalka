@@ -16,7 +16,7 @@ MIGRATIONS = (
     "005_documents_explanations.sql", "006_codegen.sql", "007_images.sql",
     "008_repository_snapshots.sql", "009_auth.sql", "010_ownership.sql",
     "011_git_connections.sql", "012_candidate_comparisons.sql", "013_analysis_context.sql",
-    "014_document_formats.sql",
+    "014_document_formats.sql", "015_spec_bundles_and_coding.sql",
 )
 
 
@@ -163,6 +163,8 @@ class SQLiteStore(VersionStore, RunStore):
                 UNION ALL
                 SELECT 1 FROM image_analyses JOIN image_sources ON image_sources.id=image_analyses.source_id
                     WHERE session_id=:session_id AND state='running'
+                UNION ALL
+                SELECT 1 FROM coding_turns WHERE session_id=:session_id AND status IN ('queued', 'running')
                 LIMIT 1
             """, params).fetchone():
                 raise ServiceError(409, "SESSION_DELETE_BUSY", "Wait for work in the chat to finish before deleting it")
@@ -189,12 +191,15 @@ class SQLiteStore(VersionStore, RunStore):
                 ("image_analyses", "source_id", "image_sources", "id"),
                 ("repository_files", "snapshot_id", "repository_snapshots", "id"),
                 ("mcp_grants", "model_id", "models", "id"),
+                ("coding_events", "turn_id", "coding_turns", "turn_id"),
             ):
                 connection.execute(
                     f"DELETE FROM {table} WHERE {foreign_key} IN (SELECT {parent_key} FROM {parent} WHERE session_id=:session_id)", params,
                 )
+            connection.execute("DELETE FROM mcp_token_policies WHERE session_id=:session_id", params)
             # Ссылки внутри таблицы (родительский запуск, снимок, версия) проверяются в конце каждого DELETE.
             for table in (
+                "coding_turns", "judge_runs", "coding_sessions", "conformance_runs", "conformance_challenges",
                 "version_reviews", "runs", "codegen_test_runs", "codegen_generations", "image_sources",
                 "repository_source_contexts", "repository_snapshots", "source_documents", "requirements", "sources", "agent_messages",
             ):

@@ -13,6 +13,9 @@ RESOURCES = {
     'snapshot_id': ('repository_snapshots', 'id'),
     'source_id': ('sources', 'id'),
     'image_id': ('image_sources', 'id'),
+    'coding_session_id': ('coding_sessions', 'coding_session_id'),
+    'conformance_run_id': ('conformance_runs', 'conformance_run_id'),
+    'judge_run_id': ('judge_runs', 'judge_run_id'),
 }
 
 def require_owner(store, kind, value, user=None):

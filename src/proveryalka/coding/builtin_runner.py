@@ -1,0 +1,436 @@
+"""Встроенный BYK кодинг-агент (BuiltinAgentRunner, A1.3 v1) на базе openai-agents."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from agents import Agent, RunConfig, Runner, function_tool
+
+from ..services import ServiceError
+from ..sources.repositories.policy import SECRET, safe_path
+from .ledger import LIMITATION_CATEGORIES, SKIP_TREE_DIRS, VerificationLedger, compute_tree_hash
+from .runner import CodingEvent, CodingTurnRequest, CodingTurnResult, EventCallback, build_byk_model
+from .sandbox import WorkspaceSandbox
+
+FORBIDDEN_WRITE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+MAX_READ_CHARS = 32_000
+MAX_WRITE_CHARS = 400_000
+
+CODING_AGENT_INSTRUCTIONS = """Ты — инженер-разработчик в системе «Проверялка».
+Твоя задача — реализовать или доработать код в рабочем каталоге (/workspace) строго по неизменяемой формальной спецификации (Spec Bundle), адаптируясь к существующему языку, архитектуре и конвенциям репозитория (или создавая проект с нуля в запрошенном стеке).
+
+ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ЧЕСТНОСТИ И КАЧЕСТВА:
+1. Источник истины — Spec Bundle (вызови get_spec_summary или прочитай spec/SPEC.md и spec/model/behavioral_model.json).
+   Соблюдай все требования, переменные, домены, guards, одновременные effects и регрессионные контрпримеры.
+2. Свободный стек: подстраивайся под реальные файлы и паттерны репозитория (или выбранный стек). Не ломай существующие контракты и тесты.
+3. Реализуй тонкий драйвер конформанса по протоколу proveryalka-conformance/1.0 (stdio-jsonl-v1), который вызывает РЕАЛЬНЫЙ доменный код (не копируй автомат в драйвер и НЕ пытайся читать oracle/conformance.json).
+4. Проверяй работу эмпирически в песочнице (run_in_sandbox: сборка, линтер, unit-тесты) и через host-driven оракул (verify_conformance) *насколько это возможно в текущей среде*.
+5. СТРОГИЙ ЗАПРЕТ НА ВЫДУМКИ И ЖУЛЬНИЧЕСТВО:
+   - НИКОГДА не заявляй, что тесты, сборка или оракул прошли, если ты не запустил их ПОСЛЕ последней правки файлов и не получил exit_code=0 / verdict="matches".
+   - НИКОГДА не удаляй, не ослабляй и не пропускай (@skip/.skip) существующие тесты.
+   - Если среда ограничивает проверку (нет сети, нет кредов/БД, нет тулчейна или песочница недоступна), вызови declare_env_limitation с честной категорией и областью, выполни всё остальное, что возможно, и честно опиши ограничения в ответе.
+6. После финального редактирования файлов ОБЯЗАТЕЛЬНО перезапусти ключевые проверки (тесты + verify_conformance), чтобы серверные квитанции совпадали с финальным деревом файлов.
+
+Отвечай по-русски, кратко и структурированно: что сделано, какие файлы изменены, что подтверждено оракулом и эмпирически, и какие ограничения среды остались.
+"""
+
+
+def _resolve_workspace_path(root: Path, rel_path: str, *, allow_spec: bool = False, spec_dir: Path | None = None) -> tuple[Path, bool]:
+    cleaned = rel_path.strip().lstrip("./")
+    if cleaned.startswith("/spec/") or cleaned.startswith("spec/"):
+        if not allow_spec or spec_dir is None:
+            raise ValueError("Запись в /spec запрещена: Spec Bundle неизменяем.")
+        inner = cleaned.removeprefix("/spec/").removeprefix("spec/")
+        safe_inner = safe_path(inner)
+        if safe_inner == "oracle/conformance.json":
+            raise ValueError("Доступ к oracle/conformance.json запрещён: используйте verify_conformance.")
+        target = (spec_dir / safe_inner).resolve()
+        if not target.is_relative_to(spec_dir.resolve()):
+            raise ValueError("Недопустимый путь внутри /spec.")
+        return target, True
+
+    safe_rel = safe_path(cleaned)
+    parts = [p.lower() for p in safe_rel.split("/")]
+    if parts[0] == ".git" or ".git" in parts:
+        raise ValueError("Доступ к .git запрещён.")
+    target = (root / safe_rel).resolve()
+    if not target.is_relative_to(root.resolve()):
+        raise ValueError("Путь выходит за пределы /workspace.")
+    return target, False
+
+
+class BuiltinAgentRunner:
+    """Встроенный кодинг-агент (A1.3 v1) поверх openai-agents + серверные квитанции VerificationLedger."""
+
+    name = "builtin-agents-v1"
+
+    def __init__(self, model_factory=None):
+        self.model_factory = model_factory or build_byk_model
+
+    async def run_turn(
+        self,
+        request: CodingTurnRequest,
+        *,
+        bundle,
+        workspace: WorkspaceSandbox,
+        conformance_service,
+        ledger: VerificationLedger,
+        emit: EventCallback,
+        stop: asyncio.Event,
+    ) -> CodingTurnResult:
+        workspace_root = workspace.workspace_dir.resolve()
+        spec_root = workspace.spec_dir.resolve() if workspace.spec_dir else None
+        latest_conformance: dict[str, Any] | None = None
+        steps_used = 0
+
+        def check_cancelled():
+            if stop.is_set():
+                raise asyncio.CancelledError("Coding turn cancelled by user")
+
+        @function_tool(strict_mode=False)
+        async def get_spec_summary() -> str:
+            """Возвращает неизменяемый SPEC.md, манифест Spec Bundle, итоги TLC и регрессионные контрпримеры."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "get_spec_summary"}))
+            payload = {
+                "model_ref": bundle.model_ref,
+                "bundle_hash": bundle.bundle_hash,
+                "tlc_summary": bundle.manifest["tlc_summary"],
+                "coverage": bundle.manifest["coverage"],
+                "spec_md": bundle.spec_md,
+                "model": bundle.model.model_dump(mode="json"),
+                "regressions": bundle.regressions,
+                "sandbox_capabilities": workspace.capabilities.to_dict(),
+            }
+            text = json.dumps(payload, ensure_ascii=False)
+            await emit(CodingEvent("tool_result", {"tool": "get_spec_summary", "ok": True}))
+            return text[:48_000]
+
+        @function_tool(strict_mode=False)
+        async def list_files(prefix: str = "", max_entries: int = 200) -> str:
+            """Показывает список файлов в рабочем каталоге (/workspace)."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "list_files", "prefix": prefix}))
+            items: list[str] = []
+            for path in sorted(workspace_root.rglob("*")):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                rel = path.relative_to(workspace_root).as_posix()
+                if any(part in SKIP_TREE_DIRS for part in rel.split("/")):
+                    continue
+                if prefix and not rel.startswith(prefix.lstrip("./")):
+                    continue
+                items.append(rel)
+                if len(items) >= min(max_entries, 500):
+                    break
+            await emit(CodingEvent("tool_result", {"tool": "list_files", "count": len(items)}))
+            return json.dumps({"files": items, "count": len(items)}, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def read_file(path: str, start_line: int = 1, end_line: int = 300) -> str:
+            """Читает файл из /workspace (или read-only spec/...)."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "read_file", "path": path}))
+            try:
+                target, _ = _resolve_workspace_path(workspace_root, path, allow_spec=True, spec_dir=spec_root)
+                if not target.is_file():
+                    return json.dumps({"error": f"Файл не найден: {path}"}, ensure_ascii=False)
+                raw = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                s = max(1, start_line)
+                e = max(s, min(end_line, len(raw)))
+                numbered = [f"{i}: {raw[i - 1]}" for i in range(s, e + 1)]
+                body = "\n".join(numbered)[:MAX_READ_CHARS]
+                await emit(CodingEvent("tool_result", {"tool": "read_file", "path": path, "lines": len(numbered)}))
+                return json.dumps({"path": path, "total_lines": len(raw), "start_line": s, "end_line": e, "content": body}, ensure_ascii=False)
+            except Exception as err:
+                return json.dumps({"error": str(err)}, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def search_text(pattern: str, path_prefix: str = "") -> str:
+            """Ищет регулярное выражение по файлам /workspace (максимум 50 совпадений)."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "search_text", "pattern": pattern[:80]}))
+            try:
+                rx = re.compile(pattern)
+            except re.error as err:
+                return json.dumps({"error": f"Некорректный regex: {err}"}, ensure_ascii=False)
+            hits = []
+            for p in sorted(workspace_root.rglob("*")):
+                if not p.is_file() or p.is_symlink():
+                    continue
+                rel = p.relative_to(workspace_root).as_posix()
+                if any(part in SKIP_TREE_DIRS for part in rel.split("/")):
+                    continue
+                if path_prefix and not rel.startswith(path_prefix.lstrip("./")):
+                    continue
+                try:
+                    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                for idx, line in enumerate(lines, 1):
+                    if rx.search(line):
+                        hits.append({"path": rel, "line": idx, "text": line[:200]})
+                        if len(hits) >= 50:
+                            break
+                if len(hits) >= 50:
+                    break
+            await emit(CodingEvent("tool_result", {"tool": "search_text", "hits": len(hits)}))
+            return json.dumps({"hits": hits}, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def write_file(path: str, content: str) -> str:
+            """Создаёт или перезаписывает файл внутри /workspace и обновляет workspace_tree_hash."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "write_file", "path": path, "bytes": len(content.encode("utf-8"))}))
+            try:
+                if len(content) > MAX_WRITE_CHARS:
+                    return json.dumps({"error": f"Файл слишком большой (>{MAX_WRITE_CHARS} символов)."}, ensure_ascii=False)
+                target, _ = _resolve_workspace_path(workspace_root, path, allow_spec=False)
+                low_parts = [p.lower() for p in path.split("/")]
+                if any(p.startswith(".env") for p in low_parts) or low_parts[-1].endswith(FORBIDDEN_WRITE_SUFFIXES):
+                    return json.dumps({"error": "Запрещено создавать файлы секретов (.env, .key, .pem)."}, ensure_ascii=False)
+                if SECRET.search(content):
+                    return json.dumps({"error": "В содержимом обнаружен возможный секрет/токен; запись отклонена."}, ensure_ascii=False)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                new_hash = compute_tree_hash(workspace_root)
+                ledger.mark_tree_changed(new_hash)
+                await emit(CodingEvent("files_changed", {"action": "write", "path": path, "workspace_tree_hash": new_hash}))
+                return json.dumps({"ok": True, "path": path, "workspace_tree_hash": new_hash}, ensure_ascii=False)
+            except Exception as err:
+                return json.dumps({"error": str(err)}, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def delete_file(path: str) -> str:
+            """Удаляет файл внутри /workspace."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "delete_file", "path": path}))
+            try:
+                target, _ = _resolve_workspace_path(workspace_root, path, allow_spec=False)
+                if not target.is_file():
+                    return json.dumps({"error": f"Файл не найден: {path}"}, ensure_ascii=False)
+                target.unlink()
+                new_hash = compute_tree_hash(workspace_root)
+                ledger.mark_tree_changed(new_hash)
+                await emit(CodingEvent("files_changed", {"action": "delete", "path": path, "workspace_tree_hash": new_hash}))
+                return json.dumps({"ok": True, "path": path, "workspace_tree_hash": new_hash}, ensure_ascii=False)
+            except Exception as err:
+                return json.dumps({"error": str(err)}, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def run_in_sandbox(
+            command: str,
+            purpose: str = "unit_test",
+            timeout_seconds: int = 120,
+        ) -> str:
+            """Выполняет команду внутри изолированной песочницы (--network=none) и фиксирует серверный CommandReceipt.
+            purpose: build | unit_test | integration_test | lint | typecheck | smoke | inspect.
+            """
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            valid_purposes = ("build", "unit_test", "integration_test", "lint", "typecheck", "smoke", "inspect")
+            chosen_purpose = purpose if purpose in valid_purposes else "inspect"
+            capped_timeout = max(5.0, min(float(timeout_seconds), 240.0))
+            await emit(CodingEvent("tool_call", {"tool": "run_in_sandbox", "command": command[:200], "purpose": chosen_purpose}))
+
+            tree_before = compute_tree_hash(workspace_root)
+            res = await workspace.exec_command(command, timeout_seconds=capped_timeout)
+            tree_after = compute_tree_hash(workspace_root)
+            if tree_after != tree_before:
+                ledger.mark_tree_changed(tree_after)
+
+            receipt = ledger.record_command(
+                command=command,
+                purpose=chosen_purpose,
+                exit_code=res.exit_code,
+                duration_ms=res.duration_ms,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                network_mode=workspace.capabilities.network_mode,
+                sandbox_profile=f"{workspace.capabilities.backend}:{workspace.capabilities.stack}:{workspace.capabilities.image or 'none'}",
+                workspace_tree_hash=tree_after,
+                sandbox_unavailable=res.sandbox_unavailable,
+            )
+            if res.sandbox_unavailable:
+                ledger.record_limitation(
+                    category="SANDBOX_UNAVAILABLE",
+                    scope=f"run_in_sandbox:{chosen_purpose}",
+                    reason=workspace.capabilities.reason or res.stderr[:400],
+                    attempted_receipt_id=receipt.receipt_id,
+                )
+            await emit(CodingEvent("tool_result", {
+                "tool": "run_in_sandbox",
+                "receipt_id": receipt.receipt_id,
+                "exit_code": receipt.exit_code,
+                "verification_status": receipt.verification_status,
+                "duration_ms": receipt.duration_ms,
+            }))
+            return json.dumps({
+                "receipt_id": receipt.receipt_id,
+                "exit_code": receipt.exit_code,
+                "verification_status": receipt.verification_status,
+                "duration_ms": receipt.duration_ms,
+                "parsed_tests": receipt.parsed_tests,
+                "stdout_tail": res.stdout[-4000:],
+                "stderr_tail": res.stderr[-4000:],
+                "sandbox_unavailable": res.sandbox_unavailable,
+            }, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def declare_env_limitation(
+            category: str,
+            scope: str,
+            reason: str,
+            attempted_receipt_id: str = "",
+        ) -> str:
+            """Честно фиксирует ограничение среды в VerificationLedger (категории: NO_NETWORK, MISSING_CREDENTIAL,
+            MISSING_EXTERNAL_SERVICE, MISSING_TOOLCHAIN, BUILD_DEPENDENCY_UNAVAILABLE, UNSUPPORTED_OS_OR_ARCH,
+            RESOURCE_LIMIT, SANDBOX_UNAVAILABLE)."""
+            nonlocal steps_used
+            check_cancelled()
+            steps_used += 1
+            if category not in LIMITATION_CATEGORIES:
+                return json.dumps({"error": f"Недопустимая категория. Разрешены: {', '.join(LIMITATION_CATEGORIES)}"}, ensure_ascii=False)
+            item = ledger.record_limitation(
+                category=category,
+                scope=scope,
+                reason=reason,
+                attempted_receipt_id=attempted_receipt_id or None,
+            )
+            await emit(CodingEvent("env_limitation", item.model_dump(mode="json")))
+            return json.dumps({"ok": True, "limitation": item.model_dump(mode="json")}, ensure_ascii=False)
+
+        @function_tool(strict_mode=False)
+        async def verify_conformance(driver_command: list[str], include_dynamic_cases: int = 25) -> str:
+            """Запускает host-driven Conformance Oracle (proveryalka-conformance/1.0, stdio-jsonl-v1)
+            против указанной команды драйвера (например ['python', 'conformance_driver.py'] или ['go', 'run', './cmd/conformance']).
+            Эталонные ответы и динамические кейсы остаются строго на хосте."""
+            nonlocal steps_used, latest_conformance
+            check_cancelled()
+            steps_used += 1
+            await emit(CodingEvent("tool_call", {"tool": "verify_conformance", "driver_command": driver_command}))
+            if not workspace.capabilities.available:
+                ledger.record_limitation(
+                    category="SANDBOX_UNAVAILABLE",
+                    scope="verify_conformance",
+                    reason=workspace.capabilities.reason or "Песочница недоступна; host-driven оракул не выполнен.",
+                )
+                return json.dumps({
+                    "verdict": "sandbox_unavailable",
+                    "error": workspace.capabilities.reason or "Песочница недоступна.",
+                }, ensure_ascii=False)
+
+            tree_hash = compute_tree_hash(workspace_root)
+            run = await conformance_service.run_host_driven_stdio(
+                bundle,
+                workspace,
+                driver_command,
+                workspace_tree_hash=tree_hash,
+                include_dynamic_cases=max(0, min(int(include_dynamic_cases), 100)),
+                timeout_seconds=120.0,
+            )
+            latest_conformance = run
+            await emit(CodingEvent("conformance_checked", {
+                "conformance_run_id": run["conformance_run_id"],
+                "verdict": run["verdict"],
+                "counts": run["counts"],
+                "trust_level": run["trust_level"],
+            }))
+            return json.dumps({
+                "conformance_run_id": run["conformance_run_id"],
+                "verdict": run["verdict"],
+                "trust_level": run["trust_level"],
+                "counts": run["counts"],
+                "differences_sample": run["differences"][:10],
+            }, ensure_ascii=False)
+
+        model, model_settings, client, model_label = self.model_factory(request.llm_config)
+
+        # Собираем контекст текущей сессии (стек, история предыдущих ходов корректировки, возможности среды).
+        history_block = ""
+        if request.prior_turns:
+            parts = []
+            for t in request.prior_turns[-8:]:
+                parts.append(f"Пользователь: {t['user_message']}\nАссистент: {t.get('assistant_reply') or ''}")
+            history_block = "\n\nПредыдущие ходы корректировки в этой кодинг-сессии:\n" + "\n---\n".join(parts)
+
+        prompt_input = (
+            f"Целевой стек: {request.target_stack}\n"
+            f"Режим: {'существующий репозиторий (подстраивайся под его паттерны)' if request.has_repo_snapshot else 'реализация с нуля (on-demand)'}\n"
+            f"Возможности песочницы: {json.dumps(workspace.capabilities.to_dict(), ensure_ascii=False)}\n"
+            f"Текущий workspace_tree_hash: {compute_tree_hash(workspace_root)}"
+            f"{history_block}\n\n"
+            f"Запрос пользователя на этот ход:\n{request.user_message}"
+        )
+
+        agent = Agent(
+            name="proveryalka-coding-agent",
+            instructions=CODING_AGENT_INSTRUCTIONS,
+            model=model,
+            model_settings=model_settings,
+            tools=[
+                get_spec_summary,
+                list_files,
+                read_file,
+                search_text,
+                write_file,
+                delete_file,
+                run_in_sandbox,
+                declare_env_limitation,
+                verify_conformance,
+            ],
+        )
+
+        try:
+            run_task = asyncio.create_task(
+                Runner.run(
+                    agent,
+                    prompt_input,
+                    max_turns=max(4, min(request.max_steps, 80)),
+                    run_config=RunConfig(tracing_disabled=True),
+                )
+            )
+            stop_task = asyncio.create_task(stop.wait())
+            done, _ = await asyncio.wait(
+                {run_task, stop_task},
+                timeout=request.timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done and not run_task.done():
+                run_task.cancel()
+                raise asyncio.CancelledError("Coding turn cancelled by user")
+            stop_task.cancel()
+            if run_task not in done:
+                run_task.cancel()
+                raise ServiceError(504, "CODING_TIMEOUT", f"Кодинг-агент превысил лимит времени ({request.timeout_seconds:g} с).")
+            result = await run_task
+            reply = str(result.final_output or "").strip() or "Изменения внесены."
+        finally:
+            if client is not None and hasattr(client, "close"):
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+
+        return CodingTurnResult(
+            assistant_reply=reply,
+            conformance_run=latest_conformance,
+            model_label=model_label,
+            steps_used=steps_used,
+        )

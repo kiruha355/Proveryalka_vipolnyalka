@@ -1,3 +1,4 @@
+import type { CodingApi } from "./coding";
 import type { ReviewApi } from "./reviews";
 import type {
   AgentRunTracePage, ArtifactEntry, FileContextRef, DocumentSource, DialogueView, CheckRequest, CheckRun, Model, ModelVersion, ReadyInfo, Run, RunEvent, Session, SessionDetail, SourceRef,
@@ -35,6 +36,7 @@ export interface ApiCapabilities {
   deleteSessions?: boolean;
   sourceAttachments?: boolean;
   gitConnections?: boolean;
+  coding?: boolean;
 }
 
 export type CheckVersion = Pick<ModelVersion, "id" | "model_id" | "number">;
@@ -60,6 +62,8 @@ export interface ProveryalkaApi {
   readonly gitConnections?: GitConnectionsApi;
   /** Only when capabilities().reviews is true. */
   readonly reviews?: ReviewApi;
+  /** Only when capabilities().coding is true. */
+  readonly coding?: CodingApi;
   capabilities(signal?: AbortSignal): Promise<ApiCapabilities>;
   ready(signal?: AbortSignal): Promise<ReadyInfo>;
 

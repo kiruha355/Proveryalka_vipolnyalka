@@ -5,7 +5,7 @@ from starlette.routing import Route
 from .server import MCPIntegration
 
 
-def install_mcp(app, backend, codegen, policy):
+def install_mcp(app, backend, codegen, policy, *, bundles=None, conformance=None, judge=None, coding=None):
     """Call once after all HTTP routers are included, before ASGI startup.
 
     The host lifespan already owns backend/codegen start/close. An exact ASGI
@@ -14,7 +14,16 @@ def install_mcp(app, backend, codegen, policy):
     """
     if hasattr(app.state, "mcp"):
         raise ValueError("MCP is already installed")
-    integration = MCPIntegration(backend, codegen, policy, auth=getattr(app.state, "auth", None))
+    integration = MCPIntegration(
+        backend,
+        codegen,
+        policy,
+        auth=getattr(app.state, "auth", None),
+        bundles=bundles or getattr(app.state, "bundles", None),
+        conformance=conformance or getattr(app.state, "conformance", None),
+        judge=judge or getattr(app.state, "judge", None),
+        coding=coding or getattr(app.state, "coding", None),
+    )
     host_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
