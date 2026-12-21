@@ -245,7 +245,7 @@ export interface SessionWorkspace {
   checkLists: Record<string, Loadable<string[]>>;
   discoverChecks(version: ModelVersion): Promise<void>;
   send: SendState;
-  sendMessage(text: string, questionId: string | null, fileContext?: FileContextRef | null, draftRevision?: number, baseVersionId?: string): Promise<boolean>;
+  sendMessage(text: string, questionId: string | null, fileContext?: FileContextRef | null, draftRevision?: number, baseVersionId?: string, sourceId?: string): Promise<boolean>;
   retryOutbox(): Promise<boolean>;
   discardOutbox(): void;
   retryPending(): Promise<boolean>;
@@ -607,7 +607,16 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
             })
           : await api.useImageAnalysisInDialogue(sessionId, sourceId, analysisId, outbox.key, signal);
       } else {
-        const body = outbox.fileContext ? {text: outbox.text, file_context: {generation_id:outbox.fileContext.generation_id, version_id:outbox.fileContext.version_id, path:outbox.fileContext.path, sha256:outbox.fileContext.sha256}} : outbox.sourceId ? {source_id: outbox.sourceId} : outbox.questionId ? { text: outbox.text, question_id: outbox.questionId } : { text: outbox.text, ...(outbox.baseVersionId ? { base_version_id: outbox.baseVersionId } : {}) };
+        const body = outbox.fileContext
+          ? {text: outbox.text, file_context: {generation_id:outbox.fileContext.generation_id, version_id:outbox.fileContext.version_id, path:outbox.fileContext.path, sha256:outbox.fileContext.sha256}}
+          : outbox.sourceId && outbox.sourceOnly
+            ? {source_id: outbox.sourceId, ...(outbox.baseVersionId ? { base_version_id: outbox.baseVersionId } : {})}
+            : {
+                text: outbox.text,
+                ...(outbox.sourceId ? { source_id: outbox.sourceId } : {}),
+                ...(outbox.questionId ? { question_id: outbox.questionId } : {}),
+                ...(outbox.baseVersionId ? { base_version_id: outbox.baseVersionId } : {}),
+              };
         run = outbox.pendingRetry && api.retryPending
           ? await api.retryPending(sessionId, outbox.key, signal)
           : await api.sendMessage(sessionId, body, outbox.key, signal);
@@ -628,14 +637,14 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     }
   }, [api, registerAgentRun, sessionId]);
 
-  const sendMessage = useCallback((text: string, questionId: string | null, fileContext: FileContextRef | null = null, draftRevision?: number, baseVersionId?: string) => {
+  const sendMessage = useCallback((text: string, questionId: string | null, fileContext: FileContextRef | null = null, draftRevision?: number, baseVersionId?: string, sourceId?: string) => {
     const current = send.outbox;
     if (current && (current.text !== text || current.questionId !== questionId || JSON.stringify(current.fileContext ?? null) !== JSON.stringify(fileContext)
-      || current.baseVersionId !== baseVersionId)) return Promise.resolve(false);
+      || current.baseVersionId !== baseVersionId || (current.sourceId ?? undefined) !== sourceId || Boolean(current.sourceOnly))) return Promise.resolve(false);
     // Same text and target as the unsent message: reuse its key so a lost response cannot duplicate the run.
-    const outbox = current && current.text === text && current.questionId === questionId
+    const outbox = current && current.text === text && current.questionId === questionId && (current.sourceId ?? undefined) === sourceId
       ? current
-      : { text, questionId, fileContext, draftRevision, baseVersionId, key: newKey() };
+      : { text, questionId, fileContext, draftRevision, baseVersionId, sourceId, key: newKey() };
     return dispatchSend(outbox);
   }, [dispatchSend, send.outbox]);
 
@@ -671,7 +680,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     catch (error) { if (!isAbort(error)) setSend(s => ({...s, error})); }
   }, [api, sessionId, reloadDetail]);
   const analyzeDocument = useCallback((document: DocumentSource) => dispatchSend({text: document.text ?? document.filename,
-    questionId: null, sourceId: document.id, key: newKey()}), [dispatchSend]);
+    questionId: null, sourceId: document.id, sourceOnly: true, key: newKey()}), [dispatchSend]);
   const useImageAnalysis = useCallback((
     sourceId: string,
     analysisId: string,

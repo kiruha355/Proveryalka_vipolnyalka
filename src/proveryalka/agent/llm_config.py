@@ -1,5 +1,6 @@
 import os
 import shutil
+import ssl
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -31,7 +32,14 @@ def provider_configured() -> bool:
 def reasoning() -> Reasoning | None:
     """Глубина рассуждений Responses API; без настройки действует значение провайдера."""
     effort = os.getenv("OPENAI_REASONING_EFFORT", "").strip()
-    return Reasoning(effort=effort) if effort and provider_name() == "openai" else None
+    if not effort or provider_name() != "openai":
+        return None
+    # DeepSeek V4.1 на api-ai.mai.ru отклоняет 'medium' и 'minimal' с HTTP 400 (принимает none/low/high/xhigh/max).
+    host = urlsplit(os.getenv("OPENAI_BASE_URL", "")).hostname
+    model = os.getenv("OPENAI_MODEL", "").lower()
+    if host == "api-ai.mai.ru" and "deepseek-v4.1" in model and effort in ("medium", "minimal"):
+        effort = "low"
+    return Reasoning(effort=effort)
 
 
 def create_client():
@@ -40,7 +48,11 @@ def create_client():
 
         return CodexClient.from_env()
     base_url = os.environ["OPENAI_BASE_URL"]
-    verify_ssl = urlsplit(base_url).hostname != "api-ai.mai.ru"
+    ca_bundle = os.getenv("PROVERYALKA_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
+    if ca_bundle and Path(ca_bundle).is_file():
+        verify_ssl: bool | ssl.SSLContext = ssl.create_default_context(cafile=ca_bundle)
+    else:
+        verify_ssl = urlsplit(base_url).hostname != "api-ai.mai.ru"
     return AsyncOpenAI(
         base_url=base_url,
         api_key=os.environ["OPENAI_API_KEY"],

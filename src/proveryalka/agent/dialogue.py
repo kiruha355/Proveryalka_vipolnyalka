@@ -83,6 +83,10 @@ def unfinished(state: DialogueState, previous: DialogueState | None, unclear_ima
     if state.pending_questions:
         known = {question.id for question in previous.questions} if previous else set()
         asked = [question.text for question in state.pending_questions if question.id not in known]
+        if len(asked) > 2:
+            return (f"Задано слишком много новых вопросов за один ход ({len(asked)}, допустимо не более двух). "
+                    "Объедини связанные пробелы в 1–2 главных блокирующих вопроса и убери второстепенные вопросы "
+                    "о неупомянутых ограничениях, начальном состоянии по умолчанию или деталях, которые проверит TLC.")
         if unclear_image or not asked or len(asked) < len(state.pending_questions) or state.analysis.model_issues or state.analysis.contradictions:
             return None
         return (f"Модель заполнена полностью и без ответа на вопросы: {' '.join(asked)} Оставь вопрос, только если источник "
@@ -120,6 +124,7 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
     request = labels.encode(payload)
     repair = None
     incomplete = None
+    last_problem = None
     async with create_client() as client:
         agent = create_agent(client).clone(output_type=DialogueDraft)
         for attempt in range(1, max_attempts + 1):
@@ -163,8 +168,9 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
                     image_ranges = {key: observation["visible_ranges"] for key, observation in observations.items()}
                     state = build_state(sources, candidate, previous, question_id, max_rounds, image_ranges, image_question_source)
                     problem = unfinished(state, previous, image_question_source is not None)
-                    if problem and incomplete is None and attempt < max_attempts:
+                    if problem and problem != last_problem and attempt < max_attempts:
                         incomplete = state
+                        last_problem = problem
                         raise ValueError(problem)
                     await activity("validation", attempt=attempt, outcome="passed")
                     return state

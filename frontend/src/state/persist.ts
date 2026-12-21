@@ -33,6 +33,8 @@ export interface DraftImageAttachment {
 export interface Outbox {
   fileContext?: FileContextRef | null;
   sourceId?: string;
+  /** True when analyzing a document without user commentary (sends only source_id). */
+  sourceOnly?: boolean;
   baseVersionId?: string;
   imageAnalysis?: { sourceId: string; analysisId: string; withText?: boolean };
   pendingRetry?: boolean;

@@ -729,4 +729,47 @@ describe("UX [10] + UX [3]: mobile pane restoration and jump to open question", 
     fireEvent.click(jumpBtn);
     expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
   });
+
+  it("attaches an unanalyzed uploaded document when the user sends a text command like «сделай»", async () => {
+    const api = makeApi();
+    const docId = "src_doc_1";
+    const sendMessage = vi.fn<ProveryalkaApi["sendMessage"]>(async () => ({
+      run_id: "agent_1",
+      session_id: sid,
+      state: "completed",
+      version_id: null,
+      error_code: null,
+    }));
+    api.sendMessage = sendMessage;
+    const demoDetail = await api.getSession(sid);
+    api.getSession = vi.fn(async () => ({
+      ...demoDetail,
+      messages: [],
+      sources: [{ id: docId, session_id: sid, kind: "text" as const, text: "Полный регламент процесса" }],
+      requirements: [],
+      documents: [{
+        source_id: docId,
+        filename: "spec.md",
+        format: "md",
+        media_type: "text/markdown",
+        size_bytes: 120,
+        sha256: "a".repeat(64),
+        characters: 25,
+      }],
+    }));
+    api.getDialogue = vi.fn(async (): Promise<DialogueView> => emptyDialogue());
+
+    window.location.hash = `#/s/${sid}`;
+    render(<App initialApi={api} />);
+
+    expect(await screen.findByText("spec.md")).toBeVisible();
+    expect(screen.getByText("прикреплён к сообщению")).toBeVisible();
+
+    const input = screen.getByRole("textbox", { name: "Сообщение агенту" }) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "сделай" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    expect(sendMessage.mock.calls[0]![1]).toEqual({ text: "сделай", source_id: docId });
+  });
 });

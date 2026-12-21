@@ -48,7 +48,17 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   const pending = history?.pending ?? null;
   const last = workspace.lastAgentRun;
   const allowDocuments = capabilities.documents && (capabilities.sourceAttachments || workspace.dialogue?.status === "not_started");
-  const analyzedDocuments = new Set(workspace.dialogue?.entries?.filter(entry => entry.status === "processed").map(entry => entry.source_id));
+  const analyzedDocuments = new Set<string>();
+  for (const entry of workspace.dialogue?.entries ?? []) {
+    if (entry.status === "discarded") continue;
+    if (entry.source_id) analyzedDocuments.add(entry.source_id);
+    if (entry.attachment_source_id) analyzedDocuments.add(entry.attachment_source_id);
+  }
+  const [detachedDocIds, setDetachedDocIds] = useState<string[]>([]);
+  const pendingDocuments = workspace.upload.documents.filter((document) => !analyzedDocuments.has(document.id));
+  const attachedDocument = !attachedImage && !fileContext
+    ? pendingDocuments.filter((document) => !detachedDocIds.includes(document.id)).at(-1) ?? null
+    : null;
 
   const setDraftPersist = (value: string) => {
     draftRevRef.current += 1;
@@ -134,6 +144,17 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
       );
       return;
     }
+    if (attachedDocument && allowDocuments) {
+      if (text) {
+        void sendDraft(
+          () => workspace.sendMessage(text, replyQuestion?.id ?? null, null, revision, base?.id, attachedDocument.id),
+          revision,
+        );
+      } else {
+        void workspace.analyzeDocument(attachedDocument);
+      }
+      return;
+    }
     if (text) void sendDraft(() => workspace.sendMessage(text, fileContext ? null : replyQuestion?.id ?? null, fileContext, revision, base?.id), revision);
   };
 
@@ -142,7 +163,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     const sameImage = Boolean(outbox?.imageAnalysis && attachedImage
       && outbox.imageAnalysis.sourceId === attachedImage.sourceId
       && outbox.imageAnalysis.analysisId === attachedImage.analysisId);
-    const fromComposer = !!outbox && !outbox.autoSend && !outbox.sourceId && !outbox.pendingRetry
+    const fromComposer = !!outbox && !outbox.autoSend && !outbox.sourceOnly && !outbox.pendingRetry
       && (!outbox.imageAnalysis || sameImage)
       && (outbox.imageAnalysis && !outbox.imageAnalysis.withText ? draft.trim() === "" : outbox.text === draft.trim())
       && outbox.questionId === replyQuestionId
@@ -174,11 +195,17 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
       const content = entry.sourceId && capabilities.images
         ? <ImageSourceLink sourceId={entry.sourceId} fallback={material} />
         : material;
+      const attachedDoc = entry.attachmentSourceId
+        ? workspace.upload.documents.find((item) => item.id === entry.attachmentSourceId)
+        : undefined;
       items.push({
         at: entry.createdAt, key: entry.key,
         node: (
           <UserBubble key={entry.key} text={content} time={clock(entry.createdAt)}>
-            {entry.attachmentSourceId && capabilities.images && (
+            {attachedDoc && (
+              <p className="msg__note">Файл {attachedDoc.filename}</p>
+            )}
+            {!attachedDoc && entry.attachmentSourceId && capabilities.images && (
               <p className="msg__note"><ImageSourceLink sourceId={entry.attachmentSourceId} fallback="Прикреплённое изображение" /></p>
             )}
             {fileLink(entry.fileContext)}
@@ -324,11 +351,20 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           <button type="button" className="button button--small" disabled={workspace.send.sending} onClick={() => void workspace.retryPending()}>Повторить разбор</button>
           <button type="button" className="button button--small button--ghost" disabled={workspace.send.sending} onClick={() => void workspace.discardPending()}>Отменить разбор</button>
         </div>}
-        {workspace.upload.documents.filter(document => !analyzedDocuments.has(document.id)).map(document => <div key={document.id} className="document-line">
-          <span>{document.filename}</span>
-          {allowDocuments && <button type="button" className="button button--small" disabled={Boolean(blocked) || workspace.send.sending} onClick={() => void workspace.analyzeDocument(document)}>Разобрать документ</button>}
-          <SkippedFiles files={document.skipped} />
-        </div>)}
+        {pendingDocuments.map(document => {
+          const isAttached = attachedDocument?.id === document.id;
+          return <div key={document.id} className="document-line">
+            <span>{document.filename}</span>
+            {isAttached && <span className="muted small">прикреплён к сообщению</span>}
+            {allowDocuments && <button type="button" className="button button--small" disabled={Boolean(blocked) || workspace.send.sending} onClick={() => void workspace.analyzeDocument(document)}>Разобрать документ</button>}
+            {allowDocuments && !attachedImage && !fileContext && (
+              isAttached
+                ? <button type="button" className="button button--small button--ghost" onClick={() => setDetachedDocIds((ids) => ids.includes(document.id) ? ids : [...ids, document.id])}>Открепить</button>
+                : <button type="button" className="button button--small button--ghost" onClick={() => setDetachedDocIds((ids) => ids.filter((id) => id !== document.id))}>Прикрепить</button>
+            )}
+            <SkippedFiles files={document.skipped} />
+          </div>;
+        })}
         {workspace.upload.uploading && <QuietStatus busy>Загрузка {workspace.upload.uploading}</QuietStatus>}
         {attachedImage && <div className="document-line">
           <span>{attachedImage.filename}{attachedImage.region ? " · выбранная область" : ""}</span>
@@ -345,8 +381,8 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           </div>
         )}
         <Composer ref={composerRef} value={draft} onChange={setDraftPersist} onSubmit={submit}
-          label="Сообщение агенту" placeholder={attachedImage ? "Добавьте описание к изображению или отправьте так…" : replyQuestion ? "Ваш ответ на выбранный вопрос…" : openQuestions.length > 0 ? "Ответьте на уточнение или добавьте правило…" : "Добавить правило или уточнение…"}
-          blockedReason={blocked} busy={workspace.send.sending} canSendEmpty={Boolean(attachedImage)}
+          label="Сообщение агенту" placeholder={attachedImage ? "Добавьте описание к изображению или отправьте так…" : attachedDocument && allowDocuments ? "Добавьте комментарий к файлу или отправьте так…" : replyQuestion ? "Ваш ответ на выбранный вопрос…" : openQuestions.length > 0 ? "Ответьте на уточнение или добавьте правило…" : "Добавить правило или уточнение…"}
+          blockedReason={blocked} busy={workspace.send.sending} canSendEmpty={Boolean(attachedImage || (attachedDocument && allowDocuments))}
           reply={replyQuestion && capabilities.questionId ? { text: replyQuestion.text, onClear: () => onReply(null) } : null}
           attach={allowDocuments ? { busy: workspace.upload.uploading !== null, onFile: (file) => void workspace.uploadDocument(file) } : null}
           attachImage={images.upload}

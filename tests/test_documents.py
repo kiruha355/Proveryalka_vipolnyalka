@@ -199,3 +199,33 @@ def test_first_document_write_failure_rolls_back_the_session_and_key(client, mon
         assert create(b"original").status_code == 503
     assert client.get("/api/sessions").json() == before
     assert create(b"recovered").status_code == 201
+
+
+def test_first_text_message_after_document_upload_attaches_the_document(tmp_path, monkeypatch):
+    """Если пользователь загрузил документ и написал «сделай» без source_id, документ не теряется."""
+    script = Script()
+    monkeypatch.setattr(dialogue, "generate_state", script)
+    settings = Settings(database_path=tmp_path / "db", artifacts_path=tmp_path / "artifacts")
+    with TestClient(create_app(settings, checker=FakeChecker())) as client:
+        uploaded = client.post(
+            "/api/sessions/from-document",
+            data={"title": "Заявка"},
+            files={"file": ("tz.txt", TEXT.encode(), "text/plain")},
+            headers={"Idempotency-Key": "from-doc"},
+        ).json()
+        sid = uploaded["session"]["id"]
+        doc_source = uploaded["source"]
+        run = client.post(
+            f"/api/sessions/{sid}/messages",
+            json={"text": "сделай"},
+            headers={"Idempotency-Key": "m-sdelay"},
+        ).json()
+        assert wait_run(client, run["run_id"])["state"] == "completed"
+        payload = script.payloads[0]
+        assert payload["attached_source_id"] == doc_source["id"]
+        assert payload["sources"][0] == doc_source
+        assert payload["sources"][1]["text"] == "сделай"
+        entries = client.get(f"/api/sessions/{sid}/dialogue").json()["entries"]
+        user_entry = next(entry for entry in entries if entry["kind"] == "user")
+        assert user_entry["text"] == "сделай"
+        assert user_entry["attachment_source_id"] == doc_source["id"]

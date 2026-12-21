@@ -148,6 +148,32 @@ def test_empty_model_fields_without_questions_are_returned_to_the_agent_once(mon
         assert state.status == 'model_incomplete' and len(scripted.calls) == 1 + len(rest)
 
 
+def test_question_storm_and_new_second_attempt_defect_are_repaired(monkeypatch):
+    case = order_case()
+    source = Source.model_validate(case['source'])
+    good = DialogueDraft(analysis=case['draft'], questions=[], resolutions=[], corrections=[])
+    too_many_q = good.model_dump()
+    too_many_q['analysis']['events'][0]['guard'] = None
+    too_many_q['questions'] = [
+        {'text': 'Вопрос 1?', 'reason': 'Причина 1', 'kind': 'missing', 'assumption': None},
+        {'text': 'Вопрос 2?', 'reason': 'Причина 2', 'kind': 'missing', 'assumption': None},
+        {'text': 'Вопрос 3?', 'reason': 'Причина 3', 'kind': 'missing', 'assumption': None},
+    ]
+    no_props = good.model_dump()
+    no_props['analysis']['properties'] = []
+    payload = {'sources': [source.model_dump()]}
+    scripted = scripted_analyst(monkeypatch, [
+        json.dumps(too_many_q, ensure_ascii=False),
+        json.dumps(no_props, ensure_ascii=False),
+        good.model_dump_json(),
+    ])
+    state = asyncio.run(dialogue.generate_state(payload, [source], None, None, 5))
+    assert state.status == 'ready' and len(state.analysis.properties) == 1
+    assert len(scripted.calls) == 3
+    assert 'не более двух' in scripted.calls[1]['validation_feedback']['error']
+    assert 'нет ни одного правила' in scripted.calls[2]['validation_feedback']['error']
+
+
 def test_every_provider_request_is_unique(monkeypatch):
     case = order_case()
     source = Source.model_validate(case['source'])
