@@ -308,3 +308,89 @@ def test_judge_catches_cheating_even_when_llm_says_pass_and_tier4_degrades_hones
         assert j["anti_cheat_checks"]["no_hardcoded_oracle"]["status"] == "fail"
         assert j["anti_cheat_checks"]["tests_untampered"]["status"] == "fail"
         assert any(f["category"] == "anti_cheat" for f in j["findings"])
+
+
+def test_anti_over_review_prevents_minor_only_blocking_and_resolves_superseded_sandbox_limit(tmp_path):
+    """Защита от излишнего ревью: minor-придирка не блокирует верифицированный код, а старый транзиентный сбой не даунгрейдит PASS."""
+    from proveryalka.judge.contracts import JudgeFinding
+
+    item = AntiCheatItem(status="pass", evidence="ok")
+    nitpicky_output = JudgeLLMOutput(
+        verdict="CHANGES_REQUESTED",
+        summary="Стилевое замечание по именованию.",
+        anti_cheat_checks=AntiCheatAudit(
+            tests_untampered=item,
+            driver_calls_real_code=item,
+            no_hardcoded_oracle=item,
+            receipts_match_claims=item,
+            env_limits_honest=item,
+        ),
+        findings=[
+            JudgeFinding(
+                severity="minor",
+                category="repo_pattern",
+                file="service.py",
+                start_line=1,
+                end_line=1,
+                mechanism="Можно добавить docstring к функции apply.",
+                recommendation="Добавить краткий docstring.",
+            )
+        ],
+    ).model_dump_json()
+
+    # 1. Проверяем авто-резолв устаревшего транзиентного SANDBOX_UNAVAILABLE в VerificationLedger.
+    ws = tmp_path / "ws_ledger"
+    ws.mkdir()
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    h1 = compute_tree_hash(ws)
+    ledger = VerificationLedger(h1)
+    r_fail = ledger.record_command(
+        command="pytest", purpose="smoke", exit_code=125, duration_ms=10,
+        stdout="", stderr="Conflict", network_mode="none", sandbox_profile="docker",
+        workspace_tree_hash=h1, sandbox_unavailable=True,
+    )
+    ledger.record_limitation(category="SANDBOX_UNAVAILABLE", scope="smoke", reason="transient", attempted_receipt_id=r_fail.receipt_id)
+    (ws / "a.py").write_text("x = 2\n", encoding="utf-8")
+    h2 = compute_tree_hash(ws)
+    ledger.mark_tree_changed(h2)
+    ledger.record_command(
+        command="pytest", purpose="unit_test", exit_code=0, duration_ms=20,
+        stdout="== 2 passed in 0.02s ==", stderr="", network_mode="none", sandbox_profile="docker",
+        workspace_tree_hash=h2,
+    )
+    summary = ledger.summary(
+        tlc_summary={"state": "holds"},
+        conformance_run={"verdict": "matches", "workspace_tree_hash": h2},
+        sandbox_available=True,
+    )
+    assert summary["capability_tier"] == "Tier 0"
+    assert summary["unverified_due_to_env_limit"] == []
+    assert summary["resolved_limitations_count"] == 1
+
+    # 2. Проверяем серверный anti-over-review в CodeJudge: minor-only CHANGES_REQUESTED калибруется в PASS!
+    judge_model = ScriptedJudgeModel([nitpicky_output])
+    settings = Settings(database_path=tmp_path / "over.db", artifacts_path=tmp_path / "art_over")
+    app = create_app(
+        settings,
+        checker=FakeChecker(),
+        coding_sandbox_provider=FakeLocalProvider(),
+        coding_runners={"builtin-agents-v1": ScriptedCodingRunner(cheat=False)},
+        judge_model_factory=lambda cfg: (judge_model, ModelSettings(), None, "fake-judge"),
+    )
+    with TestClient(app) as client:
+        store = app.state.backend.store
+        session, model, _ = add_version(store, fixture="order_fixed")
+        complete_check(store, model["id"], 1, HOLDS)
+        cs_id = client.post(
+            f"/api/sessions/{session['id']}/coding-sessions",
+            json={"model_id": model["id"], "version_number": 1, "target_stack": "python"},
+        ).json()["coding_session_id"]
+        turn_id = client.post(f"/api/coding-sessions/{cs_id}/turns", json={"message": "Реализуй"}).json()["turn_id"]
+        with client.stream("GET", f"/api/coding-sessions/{cs_id}/turns/{turn_id}/events") as stream:
+            _ = "".join(stream.iter_text())
+
+        j = client.post(f"/api/coding-sessions/{cs_id}/judge", json={}).json()
+        assert j["verdict"] == "PASS"
+        assert j["review_metrics"]["over_review_prevented"] is True
+        assert j["review_metrics"]["fast_path"] is True
+        assert j["review_metrics"]["tool_budget"] == 5

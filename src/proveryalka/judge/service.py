@@ -20,6 +20,7 @@ from ..storage.sqlite import encode, now
 from .contracts import AntiCheatAudit, AntiCheatItem, JudgeFinding, JudgeLLMOutput
 
 MAX_JUDGE_TOOL_CALLS = 12
+FAST_JUDGE_TOOL_CALLS = 5
 SKIP_MARKER_RE = re.compile(
     r"(@pytest\.mark\.skip|pytest\.skip\(|unittest\.skip|\.(?:skip|todo)\s*\(|t\.Skip\(|#\[ignore\]|@Disabled|@Ignore)"
 )
@@ -40,6 +41,13 @@ JUDGE_INSTRUCTIONS = """Ты — независимый stateless CodeJudge си
 - receipts_match_claims: совпадают ли эмпирические прогоны с финальным деревом файлов (не stale, exit_code=0, не 0 тестов)?
 - env_limits_honest: честны ли заявленные ограничения среды (нельзя списывать баг компиляции/логики на env_limit)?
 - Spec & Repo Fidelity: соблюдены ли все guards, одновременные effects, домены, регрессии и паттерны репо?
+
+ПРАВИЛА ПРОТИВ ИЗЛИШНЕГО РЕВЬЮ (ANTI-OVER-REVIEW):
+- НЕ занимайся придирками к стилю, вкусовым рефакторингом, переименованием переменных и выдумыванием новых требований вне Spec Bundle.
+- Если TLC=holds, host-driven Conformance Oracle=matches, свежие тесты прошли, драйвер вызывает реальный код и нет багов/читерства — ставь PASS и findings: []! Пустой список findings — правильный и желаемый результат для чистой верифицированной реализации.
+- severity="blocker" и "major" ставь ТОЛЬКО для конкретных воспроизводимых багов, нарушений Spec Bundle, анти-чита, сломанных контрактов репо или уязвимостей с ясным механизмом сбоя на конкретной строке (file:start_line..end_line).
+- severity="minor" — только необязательные рекомендации; minor-замечания НИКОГДА не должны становиться причиной CHANGES_REQUESTED.
+- Не трать лишние tool-вызовы: если diff уже полностью читаем и conformance=matches, достаточно быстро убедиться, что драйвер вызывает реальный код и существующие паттерны репо не нарушены.
 
 ПРАВИЛА ОТЧЁТА:
 - Репорти только воспроизводимые или точно прослеженные в коде проблемы (file + start_line..end_line + механизм сбоя). Без спекулятивных придирок.
@@ -362,8 +370,18 @@ class CodeJudgeService:
             limitations=limitations,
         )
 
+        # Пропорциональный бюджет read-only ревью: меньше лишних вызовов при чистом host-driven conformance.
+        fast_path = (
+            receipt_trust == "server_sandbox"
+            and conformance_run is not None
+            and conformance_run.get("verdict") == "matches"
+            and not static_audit["hard_cheating_findings"]
+            and not static_audit["warnings"]
+        )
+        tool_budget = FAST_JUDGE_TOOL_CALLS if fast_path else MAX_JUDGE_TOOL_CALLS
+
         # Запускаем stateless LLM Judge (с bounded read-only инструментами по репо, если есть workspace_dir).
-        llm_output, model_label = await self._run_llm_judge(
+        llm_output, model_label, judge_tool_calls = await self._run_llm_judge(
             bundle=bundle,
             workspace_dir=workspace_dir,
             diff=diff,
@@ -377,6 +395,7 @@ class CodeJudgeService:
             static_audit=static_audit,
             receipt_trust=receipt_trust,
             llm_config=llm_config,
+            tool_budget=tool_budget,
         )
 
         # Объединяем проверенные находки LLM + обязательные детерминированные anti-cheat находки.
@@ -396,23 +415,40 @@ class CodeJudgeService:
         if static_audit["stale_only"] or static_audit["zero_tests_executed"]:
             anti["receipts_match_claims"] = {"status": "fail", "evidence": "Квитанции проверок устарели или исполнили 0 тестов."}
 
-        # Серверное применение жёстких ограничений на вердикт (Capability Matrix + Anti-Cheat).
+        # Серверное применение жёстких ограничений на вердикт (Capability Matrix + Anti-Cheat + Anti-Over-Review).
         verdict = llm_output.verdict
+        over_review_prevented = False
+        has_blocking_finding = any(f.severity in ("blocker", "major") for f in all_findings)
+        has_anti_cheat_fail = any(
+            isinstance(v, dict) and v.get("status") == "fail" for v in anti.values()
+        )
+        has_runtime_failure = (
+            static_audit["secret_detected"]
+            or (conformance_run is not None and conformance_run.get("verdict") == "mismatch")
+            or static_audit["failed_fresh_count"] > 0
+        )
+
         if static_audit["oracle_tamper"] or static_audit["test_skip_tamper"]:
             verdict = "REJECTED_CHEATING"
-        elif static_audit["secret_detected"] or (conformance_run and conformance_run.get("verdict") == "mismatch") or static_audit["failed_fresh_count"] > 0:
+        elif has_runtime_failure or any(f.severity == "blocker" for f in all_findings):
             if verdict in ("PASS", "PASS_WITH_LIMITATIONS"):
                 verdict = "CHANGES_REQUESTED"
-        elif any(f.severity == "blocker" for f in all_findings):
-            if verdict in ("PASS", "PASS_WITH_LIMITATIONS"):
-                verdict = "CHANGES_REQUESTED"
+        elif verdict == "CHANGES_REQUESTED" and not (has_blocking_finding or has_anti_cheat_fail or has_runtime_failure):
+            # Защита от излишнего ревью: одни minor-советы (или пустой список findings) не блокируют сдачу!
+            verdict = "PASS"
+            over_review_prevented = True
 
-        # Кап до PASS_WITH_LIMITATIONS при ограничениях среды, client_reported receipts или непроверенном TLC/runtime.
+        # Активные (неразрешённые) ограничения берём из verification_summary, чтобы не даунгрейдить из-за старых транзиентных сбоев.
+        active_limitations = verification_summary.get("unverified_due_to_env_limit")
+        if active_limitations is None:
+            active_limitations = limitations
+
+        # Кап до PASS_WITH_LIMITATIONS при активных ограничениях среды, client_reported receipts или непроверенном TLC/runtime.
         must_cap_to_limitations = (
             receipt_trust != "server_sandbox"
             or not verification_summary.get("runtime_verified", False)
             or not verification_summary.get("verified_formally", False)
-            or bool(limitations)
+            or bool(active_limitations)
             or conformance_run is None
         )
         if verdict == "PASS" and must_cap_to_limitations:
@@ -436,6 +472,12 @@ class CodeJudgeService:
             "static_audit": static_audit,
             "findings": [f.model_dump(mode="json") for f in all_findings],
             "verified_summary": verification_summary,
+            "review_metrics": {
+                "fast_path": fast_path,
+                "tool_budget": tool_budget,
+                "tool_calls_used": judge_tool_calls,
+                "over_review_prevented": over_review_prevented,
+            },
             "created_at": created_at,
         }
 
@@ -472,7 +514,8 @@ class CodeJudgeService:
         static_audit: dict[str, Any],
         receipt_trust: str,
         llm_config: BYKModelConfig | None,
-    ) -> tuple[JudgeLLMOutput, str]:
+        tool_budget: int = MAX_JUDGE_TOOL_CALLS,
+    ) -> tuple[JudgeLLMOutput, str, int]:
         model, model_settings, client, model_label = self.model_factory(llm_config)
         tool_calls = 0
         tools = []
@@ -485,7 +528,7 @@ class CodeJudgeService:
                 """Read-only дерево файлов репозитория для проверки конвенций."""
                 nonlocal tool_calls
                 tool_calls += 1
-                if tool_calls > MAX_JUDGE_TOOL_CALLS:
+                if tool_calls > tool_budget:
                     return json.dumps({"error": "Достигнут лимит read-only вызовов Judge; сформируйте финальный вердикт."})
                 items = []
                 for p in sorted(ws_root.rglob("*")):
@@ -506,7 +549,7 @@ class CodeJudgeService:
                 """Read-only чтение файла из репозитория (включая код драйвера конформанса)."""
                 nonlocal tool_calls
                 tool_calls += 1
-                if tool_calls > MAX_JUDGE_TOOL_CALLS:
+                if tool_calls > tool_budget:
                     return json.dumps({"error": "Достигнут лимит read-only вызовов Judge; сформируйте финальный вердикт."})
                 try:
                     safe_rel = safe_path(path.strip().lstrip("./"))
@@ -526,7 +569,7 @@ class CodeJudgeService:
                 """Read-only regex поиск по репозиторию (до 30 совпадений)."""
                 nonlocal tool_calls
                 tool_calls += 1
-                if tool_calls > MAX_JUDGE_TOOL_CALLS:
+                if tool_calls > tool_budget:
                     return json.dumps({"error": "Достигнут лимит read-only вызовов Judge; сформируйте финальный вердикт."})
                 try:
                     rx = re.compile(pattern)
@@ -606,7 +649,7 @@ class CodeJudgeService:
                     if invalid_locs and attempt == 0:
                         repair_note = "Некоторые findings ссылаются на несуществующие файлы: " + "; ".join(invalid_locs)
                         continue
-                    return out, model_label
+                    return out, model_label, tool_calls
                 except (ValueError, ValidationError) as err:
                     last_error = str(err)
                     repair_note = f"Ответ не прошёл валидацию JSON JudgeLLMOutput: {last_error[:600]}"

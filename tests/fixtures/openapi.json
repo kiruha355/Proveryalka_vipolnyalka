@@ -9162,11 +9162,17 @@
             "title": "Reasoning Effort"
           },
           "max_tokens": {
-            "type": "integer",
-            "maximum": 65536.0,
-            "minimum": 256.0,
-            "title": "Max Tokens",
-            "default": 8192
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 65536.0,
+                "minimum": 256.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Tokens"
           }
         },
         "additionalProperties": false,

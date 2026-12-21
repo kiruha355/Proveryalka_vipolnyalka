@@ -29,7 +29,7 @@ class BYKModelConfig(Contract):
     model: StrictStr | None = Field(default=None, max_length=200)
     api_key: SecretStr | None = Field(default=None, max_length=4096)
     reasoning_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] | None = None
-    max_tokens: StrictInt = Field(default=8192, ge=256, le=65536)
+    max_tokens: StrictInt | None = Field(default=None, ge=256, le=65536)
 
 
 def _normalize_reasoning(base_url: str, model_name: str, effort: str | None) -> Reasoning | None:
@@ -82,11 +82,16 @@ def build_byk_model(config: BYKModelConfig | None = None):
 
     if api_mode == "chat_completions":
         model = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
-        settings = ModelSettings(max_tokens=cfg.max_tokens)
+        settings = ModelSettings(max_tokens=cfg.max_tokens) if cfg.max_tokens is not None else ModelSettings()
     else:
         model = OpenAIResponsesModel(model=model_name, openai_client=client)
         r = _normalize_reasoning(base_url, model_name, effort)
-        settings = ModelSettings(reasoning=r, max_tokens=cfg.max_tokens) if r else ModelSettings(max_tokens=cfg.max_tokens)
+        kwargs: dict[str, Any] = {}
+        if r is not None:
+            kwargs["reasoning"] = r
+        if cfg.max_tokens is not None:
+            kwargs["max_tokens"] = cfg.max_tokens
+        settings = ModelSettings(**kwargs)
 
     return model, settings, client, f"{api_mode}:{model_name}"
 

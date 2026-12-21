@@ -335,7 +335,24 @@ class VerificationLedger:
         empirical_passed = [r for r in fresh if r.verification_status == "verified_empirically"]
         empirical_failed = [r for r in fresh if r.verification_status in ("failed", "zero_tests_executed")]
 
-        lim_cats = {lim.category for lim in self.limitations}
+        # Автоматически отделяем устаревшие транзиентные SANDBOX_UNAVAILABLE ограничения,
+        # если песочница восстановилась и на финальном дереве уже прошли свежие проверки.
+        stale_receipt_ids = {r.receipt_id for r in self.receipts if r.stale}
+        runtime_recovered = bool(sandbox_available and (conformance_fresh or empirical_passed))
+        active_limitations: list[EnvLimitation] = []
+        resolved_limitations: list[EnvLimitation] = []
+        for lim in self.limitations:
+            superseded_transient = (
+                lim.category == "SANDBOX_UNAVAILABLE"
+                and runtime_recovered
+                and (lim.attempted_receipt_id is None or lim.attempted_receipt_id in stale_receipt_ids)
+            )
+            if superseded_transient:
+                resolved_limitations.append(lim)
+            else:
+                active_limitations.append(lim)
+
+        lim_cats = {lim.category for lim in active_limitations}
         if not sandbox_available or "SANDBOX_UNAVAILABLE" in lim_cats:
             tier = "Tier 4"
         elif "MISSING_TOOLCHAIN" in lim_cats or "UNSUPPORTED_OS_OR_ARCH" in lim_cats:
@@ -361,7 +378,8 @@ class VerificationLedger:
             "empirical_passed_count": len(empirical_passed),
             "empirical_failed_count": len(empirical_failed),
             "stale_receipts_count": sum(1 for r in self.receipts if r.stale),
-            "unverified_due_to_env_limit": [lim.model_dump(mode="json") for lim in self.limitations],
+            "unverified_due_to_env_limit": [lim.model_dump(mode="json") for lim in active_limitations],
+            "resolved_limitations_count": len(resolved_limitations),
             "runtime_verified": runtime_verified,
             "recommended_pr_draft": recommended_pr_draft,
         }
