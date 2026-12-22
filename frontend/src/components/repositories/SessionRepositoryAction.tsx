@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ApiCapabilities, ProveryalkaApi } from "../../api/api";
 import type { SessionWorkspace } from "../../state/useSessionWorkspace";
 import { RepositorySnapshots } from "./RepositorySnapshots";
+import { Branch } from "../icons";
 
 export function SessionRepositoryAction({ api, capabilities, sessionId, snapshotId, onSelect, workspace }: {
   api: ProveryalkaApi;
@@ -22,7 +23,9 @@ export function SessionRepositoryAction({ api, capabilities, sessionId, snapshot
     : null;
   const runs = new Map(workspace.agentRuns.flatMap(view => view.run ? [[view.runId, view.run] as const] : []));
   return <>
-    <button type="button" className="button button--small" onClick={() => setOpen(true)}>Репозитории</button>
+    <button type="button" className="icon-button" onClick={() => setOpen(true)} aria-label="Репозитории" title="Репозитории">
+      <Branch /><span>Репозитории</span>
+    </button>
     {open && <RepositorySnapshots api={api.repositories} capabilities={capabilities} sessionId={sessionId}
       snapshotId={snapshotId} onSelect={onSelect} onClose={() => setOpen(false)} blocked={blocked} runs={runs}
       connections={capabilities.gitConnections ? api.gitConnections : undefined} onRun={workspace.registerAgentRun} />}

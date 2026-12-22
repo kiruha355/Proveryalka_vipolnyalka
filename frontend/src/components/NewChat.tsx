@@ -5,7 +5,7 @@ import { ApiError, isAbort, requiresSignIn } from "../api/errors";
 import type { Session } from "../api/types";
 import { loadLocal, updateLocal } from "../state/persist";
 import { Composer, type ComposerHandle } from "./chat/Composer";
-import { PaneSeparator, usePaneWidth } from "./PaneSeparator";
+import { Doc } from "./icons";
 import { ErrorNotice } from "./Notice";
 import { NewRepository } from "./repositories/NewRepository";
 
@@ -29,7 +29,6 @@ interface Props {
 }
 
 export function NewChat({ api, capabilities, onCreated }: Props) {
-  const split = usePaneWidth("proveryalka:chat-width", .36, 250, 390, .65);
   const inFlight = useRef(false);
   const lifetime = useRef(new AbortController());
   useEffect(() => {
@@ -143,24 +142,9 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
   const documentToRetry = documentSession.current?.file;
   const retryError = documentError ? (documentToRetry ? () => void attach(documentToRetry) : null) : () => void start(true);
   return (
-    <div className="session" ref={split.container} style={split.style}>
-    <section className="chat chat--new" aria-labelledby="new-chat-title">
-      <header className="chat__header">
-        <h1 id="new-chat-title" className="chat__title">Новый чат</h1>
-      </header>
-      <div className="chat__body chat__body--empty">
-        <div className="empty">
-          <h2 className="empty__title">С чего начнём?</h2>
-          <p className="empty__text">Опишите поведение процесса: состояния, действия и что запрещено.</p>
-          <button type="button" className="button button--ghost" onClick={() => {
-            updateDraft(EXAMPLE);
-            composer.current?.focus();
-          }}>
-            Вставить пример из ТЗ
-          </button>
-        </div>
-      </div>
-      <div className="chat__footer">
+    <section className="start" aria-labelledby="new-chat-title">
+      <div className="start__content">
+        <h1 className="start__header" id="new-chat-title">Что проверим?</h1>
         {error !== null && (
           <ErrorNotice error={error} title={documentError ? "Файл не загружен" : "Чат не создан"}
             action={retryError ? <button type="button" className="button button--small" onClick={retryError} disabled={busy}>Повторить</button> : undefined} />
@@ -170,30 +154,20 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
           onSubmit={() => void start()} busy={busy} blockedReason={blocked}
           attach={capabilities?.documents && api.uploadDocument ? {busy, onFile: file => void attach(file)} : null}
           attachImage={capabilities?.images && api.uploadImage ? attach : undefined}
-          footer={capabilities?.repositories && api.repositories ? <NewRepository api={api} repositories={api.repositories}
+          tools={capabilities?.repositories && api.repositories ? <NewRepository api={api} repositories={api.repositories}
             connections={capabilities.gitConnections ? api.gitConnections : undefined} disabled={busy}
             onImported={(session, snapshotId) => {
               updateLocal(api, session.id, local => ({ ...local, draft }));
               updateLocal(api, NEW, local => ({ ...local, draft: "", outbox: null }));
               onCreated(session, snapshotId);
             }} /> : undefined}
-          placeholder="Например: заявку можно согласовать, отменить или исполнить…" />
+          placeholder="Например, заказ нельзя отменить после отгрузки…" />
+        <button type="button" className="start__example" disabled={busy} onClick={() => {
+          composer.current?.prefill(EXAMPLE);
+        }}>
+          <Doc /> Вставить пример из ТЗ
+        </button>
       </div>
     </section>
-    <PaneSeparator pane={split} label="Ширина чата"/>
-    <section className="workspace" aria-label="Рабочая область">
-      <header className="workspace__header workspace__header--plain">
-        <div className="workspace__title-row"><h2 className="workspace__title">Рабочая область</h2></div>
-      </header>
-      <div className="workspace__body">
-        <div className="view view--empty">
-          <div className="empty">
-            <h3 className="empty__title">Модель появится здесь</h3>
-            <p className="empty__text">Агент построит её из описания; затем просмотрите процесс и правила и нажмите «Проверить».</p>
-          </div>
-        </div>
-      </div>
-    </section>
-    </div>
   );
 }

@@ -254,7 +254,7 @@ export function CodingAgentView({ context }: WorkspaceViewProps) {
   };
 
   return (
-    <div className="view" style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div className="view coding-view">
       <header style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "1rem", flexWrap: "wrap" }}>
         <div>
           <h2 style={{ margin: 0 }}>Кодинг-агент + независимый CodeJudge</h2>
@@ -289,7 +289,7 @@ export function CodingAgentView({ context }: WorkspaceViewProps) {
       {error !== null && <ErrorNotice error={error} title="Ошибка кодинг-агента" />}
 
       {showByk && (
-        <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.75rem", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}>
+        <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.75rem", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))" }}>
           <fieldset style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.75rem" }}>
             <legend className="small">BYK для Кодинг-агента (не сохраняется на сервере)</legend>
             <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
@@ -350,7 +350,7 @@ export function CodingAgentView({ context }: WorkspaceViewProps) {
             placeholder="Или свободный стек (напр. Kotlin + Spring)"
             value={customStack}
             onChange={(e) => setCustomStack(e.target.value)}
-            style={{ minWidth: 220 }}
+            style={{ flex: "1 1 220px" }}
           />
           <button type="button" className="button button--primary" disabled={creating} onClick={() => void onCreateSession()}>
             {creating ? "Создаю сессию…" : "Новая кодинг-сессия"}

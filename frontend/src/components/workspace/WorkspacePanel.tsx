@@ -84,11 +84,12 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
   const ActiveView = active?.component;
   const nothing = !context.version && !dialogue && !context.selection.trace;
   const tabsRef = useRef<HTMLDivElement>(null);
-  const tabsScroll = useHorizontalScrollCue(tabsRef, nothing ? "" : views.map((v) => v.id).join("|"));
+  const tabsScroll = useHorizontalScrollCue(tabsRef, isReady && !nothing ? views.map((v) => v.id).join("|") : "", active?.id);
   const scrollTabsBy = (delta: number) => {
     const el = tabsRef.current;
     if (!el) return;
-    if (typeof el.scrollBy === "function") el.scrollBy({ left: delta, behavior: "smooth" });
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (typeof el.scrollBy === "function") el.scrollBy({ left: delta, behavior: reduced ? "auto" : "smooth" });
     else el.scrollLeft += delta;
   };
 

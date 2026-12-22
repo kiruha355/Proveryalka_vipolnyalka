@@ -386,12 +386,13 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           reply={replyQuestion && capabilities.questionId ? { text: replyQuestion.text, onClear: () => onReply(null) } : null}
           attach={allowDocuments ? { busy: workspace.upload.uploading !== null, onFile: (file) => void workspace.uploadDocument(file) } : null}
           attachImage={images.upload}
-          footer={<>{repositoryAction}{capabilities.images && <SessionImages api={api} sessionId={session.id} library={images}
+          tools={repositoryAction}
+          footer={capabilities.images && <SessionImages api={api} sessionId={session.id} library={images}
             blocked={Boolean(blocked) || workspace.send.sending || Boolean(fileContext) || history?.dialogue?.status === "limit_reached"}
             onUse={(image, id, region) => {
               setAttachedImagePersist({ sourceId: image.id, analysisId: id, filename: image.filename, region });
               composerRef.current?.focus();
-            }} />}</>} />
+            }} />} />
         {new URLSearchParams(window.location.search).get("scenario") === "order" && (
           <DemoAnswers onChoose={(text) => composerRef.current?.prefill(text)} />
         )}

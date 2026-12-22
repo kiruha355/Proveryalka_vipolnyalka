@@ -164,7 +164,7 @@ interface WorkspaceProps {
 }
 
 function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, onToggleSidebar, resolvedTheme, onToggleTheme }: WorkspaceProps) {
-  const sidebarPane = usePaneWidth("proveryalka:sidebar-width", .18, 170, 660, .32);
+  const sidebarPane = usePaneWidth("proveryalka:sidebar-width", .20, 200, 660, .32);
   useLayoutEffect(() => {
     configureFilesForAdapter(api.id === "demo" ? "demo" : "http", baseUrl, api instanceof HttpApi ? api.fetchWithSession : undefined);
     return () => configureFilesForAdapter("demo");
@@ -225,9 +225,10 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
   };
 
   const caps = capabilities.data;
-  const tone = prefs.adapter === "demo" ? "demo" : capabilities.error !== null ? "error" : caps ? "ok" : "pending";
-  const connectionLabel = prefs.adapter === "demo" ? "Демо: записанные данные"
-    : capabilities.error !== null ? "Сервер недоступен"
+  const connectionError = capabilities.error ?? ready.error;
+  const tone = prefs.adapter === "demo" ? "demo" : connectionError !== null ? "error" : caps ? "ok" : "pending";
+  const connectionLabel = tone === "demo" ? "Демо: записанные данные"
+    : tone === "error" ? (connectionError instanceof ApiError && connectionError.kind === "network" ? "Нет связи" : "Ошибка подключения")
       : caps ? (prefs.baseUrl ? `Сервер ${prefs.baseUrl}` : "Сервер подключён") : "Подключение…";
 
   let main;

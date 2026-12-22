@@ -4,6 +4,7 @@ import type { GitConnectionsApi, RepositoryApi, RepositoryImport as ImportBody }
 import type { Session } from "../../api/types";
 import { RepositoryDialog } from "./RepositoryDialog";
 import { RepositoryImport } from "./RepositoryImport";
+import { Branch } from "../icons";
 
 export function NewRepository({ api, repositories, connections, disabled, onImported }: {
   api: ProveryalkaApi;
@@ -37,7 +38,10 @@ export function NewRepository({ api, repositories, connections, disabled, onImpo
   }
 
   return <>
-    <button type="button" className="button button--small" disabled={disabled} onClick={() => setOpen(true)}>Подключить репозиторий</button>
+    <button type="button" className="icon-button" disabled={disabled} onClick={() => setOpen(true)}
+      aria-label="Подключить репозиторий" title="Подключить репозиторий">
+      <Branch /><span>Репозиторий</span>
+    </button>
     {open && <RepositoryDialog title="Подключить репозиторий" onClose={() => setOpen(false)} busy={busy}>
       <RepositoryImport connections={connections} submit={submit} onBusy={setBusy} />
     </RepositoryDialog>}
