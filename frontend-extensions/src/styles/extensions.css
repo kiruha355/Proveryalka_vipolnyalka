@@ -37,8 +37,8 @@
   --pv-tok-decorator: var(--incomplete, light-dark(#0069a0, #7dd0fc));
   --pv-tok-builtin: var(--tok-sym, light-dark(#22408c, #7dd0fc));
   --pv-focus: var(--focus, var(--pv-accent));
-  --pv-radius: 6px;
-  --pv-radius-small: 4px;
+  --pv-radius: var(--radius, 18px);
+  --pv-radius-small: var(--radius-sm, 11px);
   --pv-font-mono: "IBM Plex Mono", Menlo, Consolas, monospace;
   --pv-shadow: none;
 
@@ -86,9 +86,9 @@
   gap: 6px;
   min-height: 32px;
   padding: 5px 11px;
-  border: 1px solid var(--pv-border-strong);
-  border-radius: var(--pv-radius-small);
-  background: var(--pv-surface);
+  border: 1px solid color-mix(in srgb, var(--pv-border-strong) 55%, transparent);
+  border-radius: 999px;
+  background: var(--control, var(--pv-surface));
   color: var(--pv-text);
   font: inherit;
   font-size: 13px;
@@ -141,7 +141,7 @@
   height: 30px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--pv-radius-small);
+  border-radius: 50%;
   background: transparent;
   color: var(--pv-muted);
   cursor: pointer;
@@ -200,8 +200,11 @@
 
 .pv-segmented {
   display: inline-flex;
-  border: 1px solid var(--pv-border-strong);
-  border-radius: var(--pv-radius-small);
+  border: 1px solid var(--glass-stroke, var(--pv-border));
+  border-radius: 22px;
+  padding: 2px;
+  background: var(--glass, var(--pv-surface));
+  box-shadow: var(--glass-light, none);
   overflow: hidden;
 }
 
@@ -212,16 +215,16 @@
   min-height: 30px;
   padding: 4px 10px;
   border: 0;
-  background: var(--pv-surface);
+  border-radius: 20px;
+  background: transparent;
   color: var(--pv-muted);
   font: inherit;
   font-size: 13px;
   cursor: pointer;
 }
 
-.pv-segmented button + button {
-  border-left: 1px solid var(--pv-border);
-}
+.pv-segmented button:hover { background: var(--pv-hover); }
+.pv-segmented button:focus-visible { outline-offset: -2px; }
 
 .pv-segmented button[aria-pressed="true"] {
   background: var(--pv-accent-soft);
@@ -290,7 +293,7 @@
   border: 1px solid var(--pv-border-strong);
   border-radius: var(--pv-radius);
   background: var(--pv-surface);
-  box-shadow: none;
+  box-shadow: var(--shadow, none);
   list-style: none;
 }
 
@@ -372,13 +375,10 @@
 .pv-canvas-shell.is-expanded {position:fixed; inset:12px; z-index:10000; border:1px solid var(--pv-border-strong); border-radius:var(--pv-radius); box-shadow:0 0 0 100vmax var(--pv-backdrop);}
 .pv-canvas {display:flex; flex-direction:column; flex:1; min-width:0; min-height:0;}
 .pv-canvas > .react-flow {flex:1; min-height:0;}
-.pv-canvas-controls {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 16px; padding:8px; flex:none; border-top:1px solid var(--pv-border); background:var(--pv-surface);}
+.pv-canvas-controls {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 16px; padding:8px; flex:none;}
 .pv-canvas-controls .pv-tracebar {flex-wrap:wrap; min-width:0;}
 .pv-canvas-controls .pv-zoom {margin-left:auto; flex:none;}
 @media (max-width: 640px) {
-  .pv-stage-area {
-    min-height: 260px;
-  }
   .pv-toolbar {
     gap: 6px;
   }
@@ -741,9 +741,10 @@
 
 .pv-zoom {
   padding: 3px;
-  border: 1px solid var(--pv-border);
-  border-radius: var(--pv-radius);
-  background: var(--pv-surface);
+  border: 1px solid var(--glass-stroke, var(--pv-border));
+  border-radius: 22px;
+  background: var(--glass, var(--pv-surface));
+  box-shadow: var(--glass-light, none);
 }
 
 .pv-zoom__value {

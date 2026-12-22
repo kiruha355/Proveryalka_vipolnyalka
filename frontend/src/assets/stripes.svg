@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 532" preserveAspectRatio="none">
+  <style>
+    :root { --blue: #008bd7; --sky: #24baff; }
+    @media (prefers-color-scheme: light) {
+      :root { --blue: #007ab8; --sky: #138acd; }
+    }
+    stop { stop-color: var(--blue); }
+    .sky { stop-color: var(--sky); }
+  </style>
+  <defs>
+    <linearGradient id="right">
+      <stop stop-opacity="0"/>
+      <stop offset=".22" stop-opacity=".08"/>
+      <stop offset=".6" class="sky" stop-opacity=".52"/>
+      <stop offset="1" style="stop-color:#51cdff"/>
+    </linearGradient>
+    <linearGradient id="left">
+      <stop stop-opacity=".92"/>
+      <stop offset=".58" class="sky" stop-opacity=".54"/>
+      <stop offset="1" class="sky" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="corner" x2="1" y2=".34">
+      <stop stop-opacity="0"/>
+      <stop offset=".7" stop-opacity=".46"/>
+      <stop offset="1" class="sky" stop-opacity=".9"/>
+    </linearGradient>
+  </defs>
+  <g shape-rendering="crispEdges">
+    <rect x="750" y="-17" width="270" height="100" fill="url(#corner)" opacity=".45"/>
+    <g fill="url(#right)">
+      <rect x="656" y="83" width="344" height="77" opacity=".94"/>
+      <rect x="888" y="160" width="130" height="77" opacity=".86"/>
+      <rect x="956" y="237" width="50" height="73" opacity=".3"/>
+    </g>
+    <g fill="url(#left)">
+      <rect y="304" width="193" height="78" opacity=".57"/>
+      <rect y="382" width="433" height="78" opacity=".92"/>
+      <rect y="460" width="260" height="72" opacity=".95"/>
+      <rect y="460" width="595" height="72" opacity=".5"/>
+      <rect x="193" y="460" width="67" height="72" opacity=".6"/>
+    </g>
+    <rect x="556" y="497" width="465" height="60" fill="url(#corner)" opacity=".62"/>
+  </g>
+</svg>

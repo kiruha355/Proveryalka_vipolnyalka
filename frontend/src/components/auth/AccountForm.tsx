@@ -124,6 +124,7 @@ export function AccountForm({ mode, initialEmail, notice, onSubmit, children, di
   const content = (
     <>
       <header className="dialog__header">
+        {!dialog && <strong className="wordmark">Проверялка</strong>}
         <h1 id={`${id}-title`}>{dialog?.title ?? title}</h1>
         {dialog?.onClose && <button type="button" className="icon-button" aria-label="Закрыть" onClick={dialog.onClose} disabled={pending}><Close /></button>}
       </header>

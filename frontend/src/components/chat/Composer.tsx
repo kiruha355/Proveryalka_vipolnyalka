@@ -22,6 +22,7 @@ interface Props {
   reply?: { text: string; onClear(): void } | null;
   attach?: { onFile(file: File): void; busy: boolean } | null;
   attachImage?: (file: File, key: string) => Promise<void>;
+  tools?: ReactNode;
   footer?: ReactNode;
 }
 
@@ -107,33 +108,6 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
           event.preventDefault();
           attachFile(dropped);
         }}>
-        {attach && (
-          <>
-            <button type="button" className="icon-button" onClick={() => file.current?.click()} disabled={attach.busy || imageBusy}
-              aria-label="Приложить файл" title="Приложить файл">
-              <Paperclip />
-            </button>
-            <input ref={file} type="file" hidden
-              onChange={(e) => {
-                const chosen = e.target.files?.[0];
-                if (chosen) attachFile(chosen);
-                e.target.value = "";
-              }} />
-          </>
-        )}
-        {props.attachImage && (
-          <>
-            <button type="button" className="icon-button" disabled={busy || imageBusy} onClick={() => image.current?.click()}
-              aria-label="Приложить изображение PNG, JPEG или WebP" title="Приложить изображение PNG, JPEG или WebP">
-              {imageBusy ? <span className="spinner" aria-hidden="true" /> : <Picture />}
-            </button>
-            <input ref={image} type="file" hidden accept={IMAGE_ACCEPT} onChange={(event) => {
-              const chosen = event.target.files?.[0];
-              event.target.value = "";
-              if (chosen) void uploadImage(chosen, newKey());
-            }} />
-          </>
-        )}
         <textarea
           ref={area}
           className="composer__input"
@@ -157,10 +131,40 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
           }}
           aria-describedby={blockedReason ? "composer-blocked" : undefined}
         />
-        <button type="button" className="send-button" onClick={submit} disabled={!canSend}
-          aria-label={busy ? "Отправка" : "Отправить"} title="Отправить (Enter)">
-          {busy ? <span className="spinner spinner--light" aria-hidden="true" /> : <Send size={18} />}
-        </button>
+        <div className="composer__tools">
+          {attach && (
+            <>
+              <button type="button" className="icon-button" onClick={() => file.current?.click()} disabled={attach.busy || imageBusy}
+                aria-label="Приложить файл" title="Приложить файл">
+                <Paperclip /><span>Файл</span>
+              </button>
+              <input ref={file} type="file" hidden
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0];
+                  if (chosen) attachFile(chosen);
+                  e.target.value = "";
+                }} />
+            </>
+          )}
+          {props.attachImage && (
+            <>
+              <button type="button" className="icon-button" disabled={busy || imageBusy} onClick={() => image.current?.click()}
+                aria-label="Приложить изображение PNG, JPEG или WebP" title="Приложить изображение PNG, JPEG или WebP">
+                {imageBusy ? <span className="spinner" aria-hidden="true" /> : <Picture />}<span>Изображение</span>
+              </button>
+              <input ref={image} type="file" hidden accept={IMAGE_ACCEPT} onChange={(event) => {
+                const chosen = event.target.files?.[0];
+                event.target.value = "";
+                if (chosen) void uploadImage(chosen, newKey());
+              }} />
+            </>
+          )}
+          {props.tools}
+          <button type="button" className="send-button" onClick={submit} disabled={!canSend}
+            aria-label={busy ? "Отправка" : "Отправить"} title="Отправить (Enter)">
+            {busy ? <span className="spinner spinner--light" aria-hidden="true" /> : <Send size={22} />}
+          </button>
+        </div>
       </div>
       {imageBusy && <span className="quiet" role="status">Загрузка изображения</span>}
       {imageError && <div className="image-upload-error" role="alert">

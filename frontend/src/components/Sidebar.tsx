@@ -2,7 +2,7 @@ import { useMemo, type Ref } from "react";
 import type { Session } from "../api/types";
 import type { Loadable } from "../state/types";
 import { ErrorNotice } from "./Notice";
-import { Chat, Menu, Moon, Plug, Plus, Sun, Trash } from "./icons";
+import { Alert, Branch, Chat, Menu, Moon, Plus, Settings, Sun, Trash } from "./icons";
 import { InterfaceUpdate } from "./InterfaceUpdate";
 import { AccountMenu } from "./auth/AccountMenu";
 import type { WorkspaceAccount } from "../app/AuthGate";
@@ -55,26 +55,24 @@ function time(value: string): string {
 }
 
 export function Sidebar(props: Props) {
-  const { open, sessions } = props;
+  const { open, sessions, connectionTone, connectionLabel } = props;
+  const connectionText = connectionTone === "ok" ? "Подключение" : connectionLabel;
   const groups = useMemo(() => groupSessions(sessions.data ?? []), [sessions.data]);
 
   return (
     <nav className={`sidebar${open ? " sidebar--open" : ""}`} aria-label="Сессии">
       <div className="sidebar__top">
+        {open && <strong className="wordmark sidebar__brand">Проверялка</strong>}
         <button type="button" className="icon-button" onClick={props.onToggle}
           aria-expanded={open} aria-controls="session-list" aria-label={open ? "Свернуть список сессий" : "Показать список сессий"}>
-          <Menu />
+          <Menu size={21} />
         </button>
-        {open ? (
-          <button ref={props.newChatRef} type="button" className="button button--soft sidebar__new" onClick={props.onNew}>
-            <Plus size={16} /> Новый чат
-          </button>
-        ) : (
-          <button ref={props.newChatRef} type="button" className="icon-button" onClick={props.onNew} aria-label="Новый чат" title="Новый чат">
-            <Plus />
-          </button>
-        )}
       </div>
+      <button ref={props.newChatRef} type="button" className={open ? "button button--soft sidebar__new" : "icon-button"}
+        onClick={props.onNew} aria-label="Новый чат" title="Новый чат">
+        <Plus size={20} />{open && "Новый чат"}
+      </button>
+      {!open && <strong className="wordmark sidebar__compact-title">Проверялка</strong>}
 
       {open && (
         <div className="sidebar__list" id="session-list">
@@ -90,7 +88,7 @@ export function Sidebar(props: Props) {
               <ul>
                 {group.items.map((session) => (
                   <li key={session.id} className="session-row">
-                    <button type="button" className="session-link" aria-current={session.id === props.currentId ? "page" : undefined}
+                    <button type="button" className="session-link" title={session.title} aria-current={session.id === props.currentId ? "page" : undefined}
                       onClick={() => props.onSelect(session.id)}>
                       <Chat size={16} />
                       <span className="session-link__title">{session.title}</span>
@@ -114,7 +112,7 @@ export function Sidebar(props: Props) {
         <InterfaceUpdate compact={!open} />
         {props.onGitConnections && <button type="button" className={`connection${open ? "" : " connection--rail"}`}
           onClick={props.onGitConnections} aria-label="Приватные подключения" title="Приватные подключения">
-          <Plug size={16} />{open && <span>Приватные подключения</span>}
+          <Branch />{open && <span>Приватные подключения</span>}
         </button>}
         {props.account && <AccountMenu email={props.account.user.email} compact={!open} onAction={props.account.onAction} />}
         {props.onToggleTheme && (
@@ -125,14 +123,14 @@ export function Sidebar(props: Props) {
             aria-label={props.theme === "light" ? "Включить тёмную тему" : "Включить светлую тему"}
             title={props.theme === "light" ? "Тёмная тема" : "Светлая тема"}
           >
-            {props.theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
+            {props.theme === "light" ? <Moon /> : <Sun />}
             {open && <span>{props.theme === "light" ? "Тёмная тема" : "Светлая тема"}</span>}
           </button>
         )}
-        <button type="button" className={`connection connection--${props.connectionTone}${open ? "" : " connection--rail"}`}
-          onClick={props.onConnection} aria-label={`Подключение: ${props.connectionLabel}`} title={props.connectionLabel}>
-          <Plug size={16} />
-          {open && <span>{props.connectionLabel}</span>}
+        <button type="button" className={`connection connection--${connectionTone}${open ? "" : " connection--rail"}`}
+          onClick={props.onConnection} aria-label={`Подключение: ${connectionLabel}`} title={connectionText}>
+          {connectionTone === "error" ? <Alert /> : <Settings size={open ? 18 : 20} />}
+          {open && <span>{connectionText}</span>}
         </button>
       </div>
     </nav>
