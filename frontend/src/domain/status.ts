@@ -1,3 +1,4 @@
+import type { CheckRunView } from "../state/types";
 import type { PropertyKind, RunState, VerificationResult, VerificationStatus } from "../api/types";
 
 export type StatusTone = "holds" | "violated" | "invalid" | "incomplete" | "error";
@@ -128,4 +129,11 @@ export function summarizeResults(results: VerificationResult[]): CheckSummary {
     return { tone: invalid ? "invalid" : "incomplete", label: invalid ? "Проверены не все правила" : "Проверка не завершена" };
   }
   return { tone: "holds", label: holds === 1 ? "Правило выполняется" : `Выполняются все ${holds}` };
+}
+
+/** Results whose version or model hash differ from the selected version are not shown as its results. */
+export function boundResults(check: CheckRunView, versionId: string, specHash: string): { own: VerificationResult[]; foreign: number } {
+  const results = check.results ?? [];
+  const own = results.filter((r) => r.version_id === versionId && r.spec_hash === specHash);
+  return { own, foreign: results.length - own.length };
 }

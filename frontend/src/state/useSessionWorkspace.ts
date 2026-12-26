@@ -338,7 +338,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     );
   }, [api, sessionId, capabilities.dialogue]);
 
-  const discoverChecks = useCallback(async (version: ModelVersion) => {
+  const loadCheckList = useCallback(async (version: ModelVersion) => {
     if (!capabilities.checkDiscovery || !api.listCheckRuns) return;
     const signal = root.current.signal;
     const id = version.id;
@@ -348,10 +348,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     setCheckLists((lists) => ({ ...lists, [id]: { data: lists[id]?.data ?? null, error: null, loading: true } }));
     try {
       const ids = await api.listCheckRuns(version, signal);
-      if (!current()) return;
-      for (const runId of ids) addCheckRef.current({ runId, versionId: id, startedAt: null });
-      if (ids.length > 1) dispatch({ type: "check/order", runIds: ids });
-      setCheckLists((lists) => ({ ...lists, [id]: { data: ids, error: null, loading: false } }));
+      return { id, ids, current };
     } catch (error) {
       if (!isAbort(error) && current()) {
         setCheckLists((lists) => ({ ...lists, [id]: { data: lists[id]?.data ?? null, error, loading: false } }));
@@ -359,24 +356,36 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     }
   }, [api, capabilities.checkDiscovery]);
 
+  const discoverChecks = useCallback(async (...versions: ModelVersion[]) => {
+    // Start the reads together but insert history in version order, independent of network timing.
+    for (const request of versions.map(loadCheckList)) {
+      const result = await request;
+      if (!result?.current()) continue;
+      const { id, ids } = result;
+      for (const runId of ids) addCheckRef.current({ runId, versionId: id, startedAt: null });
+      if (ids.length > 1) dispatch({ type: "check/order", runIds: ids });
+      setCheckLists((lists) => ({ ...lists, [id]: { data: ids, error: null, loading: false } }));
+    }
+  }, [loadCheckList]);
+
   const reloadModels = useCallback(() => {
     const seq = ++modelsSeq.current;
     setModels((m) => ({ ...m, loading: true }));
     const signal = root.current.signal;
     return (async () => {
-      const list = await api.listModels(sessionId, root.current.signal);
-      const groups = await Promise.all(list.map(async (model) => ({ model, versions: await api.listVersions(model.id, root.current.signal) })));
+      const list = await api.listModels(sessionId, signal);
+      const groups = await Promise.all(list.map(async (model) => ({ model, versions: await api.listVersions(model.id, signal) })));
       return groups;
     })().then(
       (groups) => {
         if (signal.aborted || seq !== modelsSeq.current) return;
         setModels({ data: groups, error: null, loading: false });
+        const versions = groups.flatMap(group => group.versions);
+        // Leave connections available for chat and the active event stream.
         void (async () => {
-          for (const { versions } of groups) {
-            for (const version of versions) {
-              if (signal.aborted || seq !== modelsSeq.current) return;
-              await discoverChecks(version);
-            }
+          for (let i = 0; i < versions.length; i += 3) {
+            if (signal.aborted || seq !== modelsSeq.current) return;
+            await discoverChecks(...versions.slice(i, i + 3));
           }
         })();
       },
@@ -426,19 +435,13 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
         dispatch({ type: "check/results", runId, results: check.results, error: null, run: check.run, afterEntryId: check.after_entry_id });
         followExplanation(runId, check.explanation);
         if (!isTerminal(check.run.state)) trackRef.current("check", runId);
-        else {
-          dispatch({ type: "check/stream", runId, stream: { kind: "closed" } });
-          const existing = runsRef.current.checks[runId];
-          if (check.run.state === "completed" && (!existing || (existing.artifacts.data === null && !existing.artifacts.loading))) {
-            loadArtifacts(runId);
-          }
-        }
+        else dispatch({ type: "check/stream", runId, stream: { kind: "closed" } });
       })
       .catch((error: unknown) => {
         if (isAbort(error) || signal.aborted || checkRequestSeq.current.get(runId) !== sequence) return;
         dispatch({ type: "check/results", runId, results: null, error });
       });
-  }, [api, followExplanation, loadArtifacts, sessionId]);
+  }, [api, followExplanation, sessionId]);
   fetchCheckRef.current = fetchCheck;
 
   const refreshRun = useCallback(async (runId: string, kind: "agent" | "check") => {

@@ -7,7 +7,7 @@ import { isTerminal, type ModelVersion, type VerificationResult } from "../../ap
 import { discussionPrompt } from "../../domain/discussion";
 import { idleActions } from "../../domain/idle";
 import { readableCondition } from "../../domain/readable";
-import { RUN_STATE, statusInfo, summarizeResults } from "../../domain/status";
+import { boundResults, RUN_STATE, statusInfo, summarizeResults } from "../../domain/status";
 import type { CheckRunView } from "../../state/types";
 import { CheckArchitecture } from "../check/CheckArchitecture";
 import { findNarrative, ResultDetail } from "../check/ResultDetail";
@@ -91,13 +91,6 @@ function IdleActions({ version }: { version: ModelVersion }) {
   );
 }
 
-/** Results whose version or model hash differ from the selected version are not shown as its results. */
-export function boundResults(check: CheckRunView, versionId: string, specHash: string): { own: VerificationResult[]; foreign: number } {
-  const results = check.results ?? [];
-  const own = results.filter((r) => r.version_id === versionId && r.spec_hash === specHash);
-  return { own, foreign: results.length - own.length };
-}
-
 function sortForReading(results: VerificationResult[]): VerificationResult[] {
   const rank = (r: VerificationResult) => (r.status === "PROPERTY_VIOLATED" ? 0 : statusInfo(r.status).conclusive ? 2 : 1);
   return [...results].sort((a, b) => rank(a) - rank(b));
@@ -155,6 +148,14 @@ export function CheckView({ context }: WorkspaceViewProps) {
   useEffect(() => {
     setSelectedArtifact(null);
   }, [selected?.runId, result?.property_id]);
+
+  const { loadArtifacts } = core.workspace;
+  useEffect(() => {
+    if (matchesVersion && selected?.run?.state === "completed" && context.capabilities.artifacts
+      && !selected.artifacts.loading && selected.artifacts.data === null && selected.artifacts.error === null) {
+      loadArtifacts(selected.runId);
+    }
+  }, [selected, matchesVersion, context.capabilities.artifacts, loadArtifacts]);
 
   // Open the most informative result once a run has results and nothing is chosen yet.
   useEffect(() => {

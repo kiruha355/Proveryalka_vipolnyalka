@@ -355,7 +355,7 @@ describe("ConnectionDialog", () => {
     let readyRequests = 0;
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
       const path = String(input).slice(base.length);
-      if (path === "/openapi.json") {
+      if (path === "/capabilities") {
         return Response.json({ paths: { "/api/sessions": {}, "/api/sessions/{session_id}/messages": {} } });
       }
       if (path === "/api/sessions?limit=200") return Response.json([]);

@@ -2,9 +2,8 @@ import {expect, it, vi} from "vitest";
 import {render, screen, fireEvent, waitFor} from "@testing-library/react";
 import {DemoApi} from "../api/demo";
 import {VERIFICATION_STATUSES, type DialogueView, type RunEvent} from "../api/types";
-import {statusInfo, traceRole} from "./status";
+import {boundResults, statusInfo, traceRole} from "./status";
 import {buildSteps, focusIndex} from "./trace";
-import {boundResults} from "../components/views/CheckView";
 import {ResultDetail, findNarrative} from "../components/check/ResultDetail";
 import {CheckLauncher} from "../components/workspace/CheckLauncher";
 import {PaneSeparator, usePaneWidth} from "../components/PaneSeparator";
@@ -67,6 +66,18 @@ it("highlights only exact source_refs using Unicode codepoint offsets",()=>{
   expect(refMatches(source,refs[0]!.source_refs[0]!)).toBe(true);
   expect(highlightSpans(source,refs).filter(s=>s.requirementIds.length).map(s=>s.requirementIds)).toEqual([["one"],["two"]]);
   expect(highlightSpans(source,[{...refs[0]!,source_refs:[{...refs[0]!.source_refs[0]!,quote:"invented"}]}]).every(s=>s.requirementIds.length===0)).toBe(true);
+});
+
+it("keeps overlapping quotes active in requirement order, including repeated references", () => {
+  const source = {id: "s", session_id: "s", kind: "text" as const, text: "🙂abcd"};
+  const ref = (start: number, end: number, quote: string) => ({source_id: "s", start, end, quote});
+  const spans = highlightSpans(source, [
+    {id: "first", text: "first", source_refs: [ref(1, 3, "ab"), ref(2, 5, "bcd")]},
+    {id: "second", text: "second", source_refs: [ref(0, 4, "🙂abc")]},
+  ]);
+  expect(spans.map(s => s.requirementIds)).toEqual([
+    ["second"], ["first", "second"], ["first", "second"], ["first", "second"], ["first"],
+  ]);
 });
 
 it("keeps actual public entry order, archived questions and pending status after refresh",async()=>{

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ApiCapabilities, ProveryalkaApi } from "./api/api";
-import { DemoApi } from "./api/demo";
 import { ApiError, isAbort } from "./api/errors";
 import { HttpApi } from "./api/http";
 import type { ReadyInfo, Session } from "./api/types";
@@ -60,15 +59,19 @@ export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
     return recovery ? { ...saved, adapter: "http", baseUrl: "" } : saved;
   });
   const activeBaseUrl = normalizeBaseUrl(prefs.baseUrl);
-  const transport = useMemo(
-    () => prefs.adapter === "http" ? new HttpApi(activeBaseUrl) : new DemoApi(),
-    [prefs.adapter, activeBaseUrl],
-  );
-  const api = initialApi ?? transport;
+  const demoMode = !initialApi && prefs.adapter === "demo";
+  const [demo, retryDemo] = useLoad(async () => {
+    if (!demoMode) return null;
+    const { DemoApi } = await import("./api/demo");
+    return new DemoApi();
+  }, [demoMode]);
+  const http = useMemo(() => demoMode ? null : new HttpApi(activeBaseUrl), [activeBaseUrl, demoMode]);
+  const api = initialApi ?? (demoMode ? demo.data : http);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [loadedReady, setLoadedReady] = useState<ApiReadiness | null>(null);
   const [activeProbe, setActiveProbe] = useState<ApiReadiness | null>(null);
   useEffect(() => {
+    if (!api) return;
     const controller = new AbortController();
     api.ready(controller.signal).then(
       (data) => { if (!controller.signal.aborted) setLoadedReady({ api, ready: { data, error: null, loading: false } }); },
@@ -87,7 +90,7 @@ export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
 
   const checkReady = useCallback((targetUrl: string, signal: AbortSignal): Promise<ReadyInfo> => {
     const normalized = targetUrl.trim().replace(/\/+$/, "");
-    const isActiveHttp = prefs.adapter === "http" && normalized === activeBaseUrl;
+    const isActiveHttp = api !== null && prefs.adapter === "http" && normalized === activeBaseUrl;
     const probeApi = isActiveHttp ? api : new HttpApi(normalized);
     return probeApi.ready(signal).then(
       (info) => {
@@ -136,8 +139,12 @@ export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
   );
 
   return <>
-    {!initialApi && transport instanceof HttpApi ? (
-      <AuthGate key={activeBaseUrl} transport={transport} baseUrl={activeBaseUrl} recovery={recovery}
+    {!api ? (
+      demo.error ? <ErrorNotice title="Не удалось загрузить демо" error={demo.error}
+        action={<><button onClick={retryDemo}>Повторить</button><button onClick={openConnection}>Подключение</button></>} />
+        : <QuietStatus busy>Загрузка демо</QuietStatus>
+    ) : !initialApi && api instanceof HttpApi ? (
+      <AuthGate key={activeBaseUrl} transport={api} baseUrl={activeBaseUrl} recovery={recovery}
         onDemo={() => applyConnection("demo", prefs.baseUrl)} onConnection={openConnection}>
         {renderWorkspace}
       </AuthGate>

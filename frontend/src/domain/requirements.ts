@@ -26,29 +26,48 @@ export interface Highlight {
   requirementIds: string[];
 }
 
-/** Non-overlapping spans of a source text annotated with the requirements quoting them. */
+const codepoints = new WeakMap<Source, { text: string; chars: string[] }>();
+
+/** Backend offsets count Unicode code points, not UTF-16 code units. */
+export function sourceChars(source: Source): readonly string[] {
+  const cached = codepoints.get(source);
+  if (cached?.text === source.text) return cached.chars;
+  const chars = Array.from(source.text);
+  codepoints.set(source, { text: source.text, chars });
+  return chars;
+}
+
+/** Non-overlapping spans, preserving requirement order even for nested or repeated quotes. */
 export function highlightSpans(source: Source, requirements: ExtractedRequirement[]): Highlight[] {
-  const marks: { at: number; id: string; open: boolean }[] = [];
-  for (const requirement of requirements) {
+  const marks: { at: number; index: number; delta: number }[] = [];
+  requirements.forEach((requirement, index) => {
     for (const ref of requirement.source_refs) {
       if (ref.source_id !== source.id || !refMatches(source, ref)) continue;
-      marks.push({ at: ref.start, id: requirement.id, open: true }, { at: ref.end, id: requirement.id, open: false });
+      marks.push({ at: ref.start, index, delta: 1 }, { at: ref.end, index, delta: -1 });
     }
-  }
-  const points = [...new Set([0, Array.from(source.text).length, ...marks.map((m) => m.at)])].sort((a, b) => a - b);
+  });
   const spans: Highlight[] = [];
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const start = points[i] as number;
-    const end = points[i + 1] as number;
-    const ids = requirements
-      .filter((r) => r.source_refs.some((ref) => ref.source_id === source.id && refMatches(source, ref) && ref.start <= start && ref.end >= end))
-      .map((r) => r.id);
-    spans.push({ start, end, requirementIds: ids });
+  const active = new Map<number, number>();
+  let start = 0;
+  function emit(end: number) {
+    if (start === end) return;
+    const requirementIds = [...active.keys()].sort((a, b) => a - b).map(i => requirements[i]!.id);
+    spans.push({ start, end, requirementIds });
+    start = end;
   }
+  for (const { at, index, delta } of marks.sort((a, b) => a.at - b.at)) {
+    emit(at);
+    const count = (active.get(index) ?? 0) + delta;
+    if (count) active.set(index, count);
+    else active.delete(index);
+  }
+  emit(sourceChars(source).length);
   return spans;
 }
 
 /** The server validates quotes; a mismatch here means the source changed and offsets are untrustworthy. */
 export function refMatches(source: Source, ref: SourceRef): boolean {
-  return Array.from(source.text).slice(ref.start, ref.end).join("") === ref.quote;
+  const chars = sourceChars(source);
+  return ref.start >= 0 && ref.start < ref.end && ref.end <= chars.length
+    && chars.slice(ref.start, ref.end).join("") === ref.quote;
 }
