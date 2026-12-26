@@ -162,7 +162,7 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
                                                                       payload.get("new_image_source_id"))
                     image_ranges = {key: observation["visible_ranges"] for key, observation in observations.items()}
                     state = build_state(sources, candidate, previous, question_id, max_rounds, image_ranges, image_question_source)
-                    problem = unfinished(state, previous, image_question_source is not None)
+                    problem = await asyncio.to_thread(unfinished, state, previous, image_question_source is not None)
                     if problem and incomplete is None and attempt < max_attempts:
                         incomplete = state
                         raise ValueError(problem)

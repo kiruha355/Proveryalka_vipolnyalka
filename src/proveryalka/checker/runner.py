@@ -13,7 +13,9 @@ MIN_JAVA = 11
 VERSION = re.compile(r"TLC2 Version (\S+)(?: \(rev: (\w+)\))?")
 JAVA_VERSION = re.compile(r'version "(\d+)(?:\.(\d+))?')
 # Единый формат чисел и сообщений TLC независимо от локали машины.
-JVM_OPTIONS = ("-XX:+UseParallelGC", "-Duser.language=en", "-Duser.country=US", "-Dfile.encoding=UTF-8")
+# SANY и короткие проверки заканчиваются раньше, чем окупается полная JIT-компиляция.
+FAST_START = ("-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1")
+JVM_OPTIONS = ("-Duser.language=en", "-Duser.country=US", "-Dfile.encoding=UTF-8")
 
 
 class EngineUnavailable(Exception):
@@ -33,9 +35,12 @@ class Engine:
         """Версия для отчёта и ключа кэша: сборка TLC и отпечаток конкретного jar."""
         return f"{self.tlc_version} jar:{self.jar_sha256[:12]}"
 
-    def command(self, main, arguments, heap_mb, tmpdir):
+    def command(self, main, arguments, heap_mb, tmpdir, *, small_search=False):
+        options = FAST_START if small_search or main == "tla2sany.SANY" else ("-XX:+UseParallelGC",)
+        if small_search and heap_mb >= 256:
+            options += ("-Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.MemFPSet",)
         return [
-            self.java, f"-Xmx{heap_mb}m", *JVM_OPTIONS, f"-Djava.io.tmpdir={tmpdir}",
+            self.java, f"-Xmx{heap_mb}m", *options, *JVM_OPTIONS, f"-Djava.io.tmpdir={tmpdir}",
             "-cp", str(self.jar), main, *arguments,
         ]
 
@@ -118,7 +123,7 @@ async def detect_engine(java=None, jar=None):
         raise EngineUnavailable(f"Нужна Java {MIN_JAVA}+, найдена {major}; задайте PROVERYALKA_JAVA полным путём к Java 11+ или исправьте JAVA_HOME")
     # У TLC нет отдельного флага версии: заголовок печатается до разбора аргументов.
     probe = await run_process(
-        [java_path, *JVM_OPTIONS, "-cp", str(jar), "tlc2.TLC", "-version"],
+        [java_path, *FAST_START, *JVM_OPTIONS, "-cp", str(jar), "tlc2.TLC", "-version"],
         cwd=jar.parent, deadline=asyncio.get_running_loop().time() + 30,
     )
     version = VERSION.search(probe.stdout + probe.stderr)
