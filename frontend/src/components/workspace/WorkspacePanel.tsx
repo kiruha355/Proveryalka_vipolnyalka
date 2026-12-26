@@ -1,4 +1,5 @@
 import { Component, Suspense, useCallback, useRef, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useCore } from "../../app/core";
 import { Chevron } from "../icons";
 import { workspaceViews, type WorkspaceViewDefinition } from "../../app/extensions";
@@ -12,17 +13,22 @@ import { ModelIssues } from "../views/ModelView";
 import { CheckLauncher } from "./CheckLauncher";
 import { Inspector } from "./Inspector";
 
-class ViewBoundary extends Component<{ children: ReactNode }> {
+class ViewBoundary extends Component<{ children: ReactNode; chatHost?: HTMLElement | null }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
 
+  private status(notice: ReactNode) {
+    const { chatHost } = this.props;
+    return chatHost ? <>{notice}{createPortal(<div className="chat__body">{notice}</div>, chatHost)}</> : notice;
+  }
+
   render() {
     if (this.state.failed) {
-      return <ErrorNotice title="Не удалось открыть вкладку"
+      return this.status(<ErrorNotice title="Не удалось открыть вкладку"
         detail="Проверьте соединение и сохраните черновики перед обновлением."
-        action={<button type="button" className="button" onClick={() => window.location.reload()}>Обновить страницу</button>} />;
+        action={<button type="button" className="button" onClick={() => window.location.reload()}>Обновить страницу</button>} />);
     }
-    return <Suspense fallback={<QuietStatus busy>Загрузка вкладки</QuietStatus>}>{this.props.children}</Suspense>;
+    return <Suspense fallback={this.status(<QuietStatus busy>Загрузка вкладки</QuietStatus>)}>{this.props.children}</Suspense>;
   }
 }
 
@@ -251,7 +257,7 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
         {/* Keep the selected task alive when reading a file or a check next to its chat. */}
         {isReady && CodingView && (codingSelected || context.codingChatHost) && (
           <div role="tabpanel" hidden={!codingSelected} id="panel-coding" aria-labelledby="tab-coding" className="workspace__view">
-            <ViewBoundary><CodingView context={context} /></ViewBoundary>
+            <ViewBoundary chatHost={context.codingChatHost}><CodingView context={context} /></ViewBoundary>
           </div>
         )}
       </div>

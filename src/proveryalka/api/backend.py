@@ -148,6 +148,7 @@ class ApplicationBackend(SQLiteBackend):
         row = await asyncio.to_thread(self.store.claim_run, run_id)
         if row is None:
             return
+        self._notify(run_id)  # claim_run persisted the "started" activity.
         try:
             from ..agent.activity import observe_activity
             async def record_activity(phase, facts):
