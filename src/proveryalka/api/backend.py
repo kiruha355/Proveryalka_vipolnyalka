@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import json
+from weakref import WeakValueDictionary
 from fastapi.responses import StreamingResponse
 from .analyst import run_analyst
 from ..services import ServiceError
@@ -43,6 +44,7 @@ class ApplicationBackend(SQLiteBackend):
         self.artifacts = ArtifactAPI(store, settings.artifacts_path)
         self.loop = None
         self.tasks = {}
+        self._changes: WeakValueDictionary[str, asyncio.Event] = WeakValueDictionary()
         self.review_sessions = set()
         self.analyst = analyst or run_analyst
         self.explainer = explainer
@@ -62,6 +64,19 @@ class ApplicationBackend(SQLiteBackend):
             stopped = [r[0] for r in connection.execute("SELECT run_id FROM runs WHERE state IN ('failed','cancelled')")]
         for run_id in stopped:
             self.store.finalize_events(run_id)
+
+    def watch_run(self, run_id):
+        """Subscribe before reading SQLite. All listeners share the next wakeup on this loop."""
+        return self._changes.setdefault(run_id, asyncio.Event())
+
+    def _notify(self, run_id):
+        event = self._changes.pop(run_id, None)
+        if event is not None:
+            event.set()
+
+    async def _publish(self, run_id, event_type, data):
+        await asyncio.to_thread(self.store.event, run_id, event_type, data)
+        self._notify(run_id)
 
     def schedule(self, run_id):
         if run_id not in self.tasks:
@@ -83,6 +98,7 @@ class ApplicationBackend(SQLiteBackend):
             if row["kind"] == "agent":
                 await asyncio.to_thread(self.release_cancelled_turn, row["session_id"], run_id)
             await asyncio.to_thread(self.store.finalize_events, run_id)
+            self._notify(run_id)
 
     def release_cancelled_turn(self, session_id, run_id):
         """Явная отмена пользователем отказывается от незавершённого хода; сбой и остановка сервера его сохраняют."""
@@ -105,6 +121,7 @@ class ApplicationBackend(SQLiteBackend):
             self.loop.call_soon(task.cancel)
         elif task is None:
             self.store.finalize_events(run_id)
+            self._notify(run_id)
 
     async def execute_unbounded(self, run_id):
         with self.store.transaction() as connection:
@@ -134,7 +151,7 @@ class ApplicationBackend(SQLiteBackend):
         try:
             from ..agent.activity import observe_activity
             async def record_activity(phase, facts):
-                await asyncio.to_thread(self.store.event, run_id, "activity", {"phase": phase, **facts})
+                await self._publish(run_id, "activity", {"phase": phase, **facts})
             with observe_activity(record_activity):
                 await self.execute_agent_turn(run_id, row)
         except Exception as error:
@@ -159,7 +176,7 @@ class ApplicationBackend(SQLiteBackend):
         from .file_dialogue import discuss_file, pending_file
         if body.get("file_context") or (body.get("retry_pending") and pending_file(self.store, row["session_id"])):
             context, text = await asyncio.wait_for(discuss_file(self.store, row["session_id"], body), timeout=self.settings.agent_timeout_seconds)
-            await asyncio.to_thread(self.store.event, run_id, "message_delta", {"text": text})
+            await self._publish(run_id, "message_delta", {"text": text})
             await self.agent_answer_ready(run_id, row["session_id"], after_sequence)
             await asyncio.to_thread(self.store.complete_agent, run_id, context["version_id"])
             return
@@ -175,21 +192,21 @@ class ApplicationBackend(SQLiteBackend):
                 await asyncio.to_thread(self.store.append_messages, row["session_id"], [
                     {"role": "assistant", "content": json.dumps({"analyst_version": version["id"]})},
                 ])
-        await asyncio.to_thread(self.store.event, run_id, "dialogue_updated", {
+        await self._publish(run_id, "dialogue_updated", {
             "status": state.status, "round": getattr(state, "round", None),
             "open_question_ids": [question.id for question in state.pending_questions],
             "version_id": version["id"] if version else None,
         })
         for question in state.pending_questions:
-            await asyncio.to_thread(self.store.event, run_id, "clarification_requested", question.model_dump(mode="json"))
+            await self._publish(run_id, "clarification_requested", question.model_dump(mode="json"))
         if version is not None:
-            await asyncio.to_thread(self.store.event, run_id, "model_proposed", {
+            await self._publish(run_id, "model_proposed", {
                 "model_id": version["model_id"], "version_id": version["id"], "number": version["number"],
                 "spec_hash": version["spec_hash"], "changed": changed,
             })
         # The analyst returns a complete structured turn, not token streaming.
         text = getattr(state, "reply", None) or render_turn(state)
-        await asyncio.to_thread(self.store.event, run_id, "message_delta", {"text": text})
+        await self._publish(run_id, "message_delta", {"text": text})
         await self.agent_answer_ready(run_id, row["session_id"], after_sequence)
         await asyncio.to_thread(self.store.complete_agent, run_id, version["id"] if version else None)
 
@@ -197,23 +214,28 @@ class ApplicationBackend(SQLiteBackend):
         self.store.events(run_id, after)  # Validate before sending HTTP headers.
         async def generate():
             cursor = after
-            terminal_seen = False
             while True:
+                changed = self.watch_run(run_id)
                 events = await asyncio.to_thread(self.store.events, run_id, cursor)
                 for event in events:
                     cursor = event["event_id"]
-                    terminal_seen = terminal_seen or event["type"] == "run_finished"
                     yield f'id: {cursor}\nevent: {event["type"]}\ndata: {json.dumps(event,ensure_ascii=False)}\n\n'
+                    if event["type"] == "run_finished":
+                        return
+                if events:
+                    continue
                 run = await asyncio.to_thread(self.store.get_run, run_id)
-                # Drain all persisted events before closing, even when more than 100.
-                # run_finished may be saved between the read above and this check: close only once it was sent.
-                if run["state"] in ("completed","failed","cancelled") and not events:
+                if run["state"] in ("completed", "failed", "cancelled"):
                     terminal = await asyncio.to_thread(self.store.terminal_event_id, run_id)
-                    if terminal_seen or (terminal is not None and terminal <= cursor):
-                        break
-                if not events:
+                    if terminal is not None:
+                        if terminal <= cursor:
+                            return
+                        continue  # Finalization raced the empty read. Drain the new events.
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    # Other processes have no local notifier. Recheck durable history.
                     yield ": keepalive\n\n"
-                    await asyncio.sleep(0.1)
         return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
 
     def remember_report(self, session_id, outcome):
@@ -230,7 +252,7 @@ class ApplicationBackend(SQLiteBackend):
         if row is None:
             return
         try:
-            await asyncio.to_thread(self.store.event, run_id, "check_started", {"check_run_id":run_id,"version_id":row["version_id"]})
+            await self._publish(run_id, "check_started", {"check_run_id":run_id,"version_id":row["version_id"]})
             request = VerificationRequest.model_validate_json(row["request_json"])
             result = await self.checker.run(request, run_id=run_id)
             try:
@@ -245,7 +267,7 @@ class ApplicationBackend(SQLiteBackend):
             from ..agent.verification import VerificationOutcome
             outcome = VerificationOutcome(request=request, report=report, explanation=None, check_id=run_id)
             await asyncio.to_thread(self.remember_report, row["session_id"], outcome)
-            await asyncio.to_thread(self.store.event, run_id, "check_finished", {
+            await self._publish(run_id, "check_finished", {
                 "check_run_id": run_id, "version_id": row["version_id"],
                 "results": [{"property_id": r.property_id, "status": r.status, "conclusive": r.conclusive} for r in report.results],
             })
@@ -274,7 +296,7 @@ class ApplicationBackend(SQLiteBackend):
             # Объясняется отчёт неизменяемой проверенной версии, а не текущая модель диалога.
             request = VerificationRequest.model_validate_json(check["request_json"])
             report = VerificationReport.model_validate_json(check["result_json"])
-            await asyncio.to_thread(self.store.event, run_id, "explanation_started", {"check_run_id": check["run_id"], "version_id": check["version_id"]})
+            await self._publish(run_id, "explanation_started", {"check_run_id": check["run_id"], "version_id": check["version_id"]})
             explain = self.explainer
             if explain is None:
                 from ..agent.verification import explain_saved_report as explain
@@ -286,7 +308,7 @@ class ApplicationBackend(SQLiteBackend):
             if not await asyncio.to_thread(self.store.finish_explanation, run_id, json.dumps(data, ensure_ascii=False)):
                 return
             await asyncio.to_thread(self.remember_report, row["session_id"], outcome)
-            await asyncio.to_thread(self.store.event, run_id, "explanation_ready", {"check_run_id": check["run_id"], "version_id": check["version_id"], "narrative": data})
+            await self._publish(run_id, "explanation_ready", {"check_run_id": check["run_id"], "version_id": check["version_id"], "narrative": data})
         except Exception as error:
             code = "RUN_TIMEOUT" if isinstance(error, TimeoutError) else getattr(error, "code", "EXPLANATION_FAILED")
             logger.error("explanation_failed run_id=%s code=%s", run_id, code)

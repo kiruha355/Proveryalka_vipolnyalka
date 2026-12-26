@@ -68,3 +68,16 @@ def test_errors_do_not_reflect_request_content():
     assert response.status_code == 422
     assert "sensitive" not in response.text
     assert "error" in client.get("/unknown").json()
+
+
+def test_capability_discovery_includes_nested_routes_and_message_fields():
+    client = TestClient(create_app())
+    compact = client.get("/capabilities").json()
+    schema = client.get("/openapi.json").json()
+    assert compact["paths"] == {
+        path: dict.fromkeys(operations, {}) for path, operations in schema["paths"].items()
+        if path.startswith("/api/")
+    }
+    assert compact["components"]["schemas"]["MessageCreate"]["properties"].keys() == (
+        schema["components"]["schemas"]["MessageCreate"]["properties"].keys()
+    )

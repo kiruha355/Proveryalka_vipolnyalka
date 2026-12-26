@@ -15,8 +15,12 @@ class RunStore:
 
     def get_run(self, run_id):
         with self.transaction() as connection:
-            row = self._run(connection, run_id)
-            return {k: row[k] for k in ("run_id", "session_id", "version_id", "state", "error_code")}
+            row = connection.execute(
+                "SELECT run_id,session_id,version_id,state,error_code FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise ServiceError(404, "NOT_FOUND", "Run not found")
+            return dict(row)
 
     def get_check(self, run_id):
         with self.transaction() as connection:
@@ -205,7 +209,8 @@ class RunStore:
 
     def events(self, run_id, after=0):
         with self.transaction() as connection:
-            self._run(connection, run_id)
+            if not connection.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                raise ServiceError(404, "NOT_FOUND", "Run not found")
             latest = connection.execute("SELECT COALESCE(MAX(event_id),0) FROM run_events WHERE run_id=?", (run_id,)).fetchone()[0]
             if after > latest:
                 raise ServiceError(409, "INVALID_CURSOR", "Event cursor is ahead of run history")
