@@ -1,10 +1,12 @@
+import { lazy } from "react";
 import { registerWorkspaceView } from "./extensions";
-import { CheckView } from "../components/views/CheckView";
-import { CodingAgentView } from "../components/views/CodingAgentView";
 import { ModelView } from "../components/views/ModelView";
 import { RequirementsView } from "../components/views/RequirementsView";
-import { ReviewView } from "../components/views/ReviewView";
 import { Code, Doc, Search, Shield, Table } from "../components/icons";
+
+const CodingAgentView = lazy(() => import("../components/views/CodingAgentView").then(m => ({ default: m.CodingAgentView })));
+const CheckView = lazy(() => import("../components/views/CheckView").then(m => ({ default: m.CheckView })));
+const ReviewView = lazy(() => import("../components/views/ReviewView").then(m => ({ default: m.ReviewView })));
 
 export function registerCoreViews(): void {
   registerWorkspaceView({

@@ -209,8 +209,15 @@ export class HttpApi implements ProveryalkaApi {
   // cached promise to a StrictMode mount signal that can be aborted on remount.
   capabilities(_signal?: AbortSignal): Promise<ApiCapabilities> {
     if (!this.capabilitiesPromise) {
-      this.capabilitiesPromise = this.request("GET", "/openapi.json")
-        .then((doc) => detectCapabilities(doc))
+      this.capabilitiesPromise = this.request("GET", "/capabilities")
+        .then(detectCapabilities)
+        .catch((error: unknown) => {
+          // Older deployments may serve a 404 or the SPA shell for an unknown path.
+          if (error instanceof ApiError && (error.status === 404 || error.kind === "malformed")) {
+            return this.request("GET", "/openapi.json").then(detectCapabilities);
+          }
+          throw error;
+        })
         .catch((error: unknown) => {
           this.capabilitiesPromise = null;
           throw error;

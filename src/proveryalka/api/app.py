@@ -4,6 +4,7 @@ from typing import Optional, Type
 
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.routing import iter_route_contexts
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, StrictStr, create_model
 from starlette.concurrency import run_in_threadpool
@@ -145,6 +146,17 @@ def create_app(
     @app.get("/health", tags=["system"])
     def health():
         return {"status": "ok"}
+
+    @app.get("/capabilities", include_in_schema=False)
+    def capabilities():
+        # Keep the same subset of OpenAPI that the client reads, including nested routers.
+        paths = {}
+        for route in iter_route_contexts(app.routes):
+            if getattr(route, "include_in_schema", False) and route.path_format.startswith("/api/"):
+                methods = paths.setdefault(route.path_format, {})
+                methods.update({method.lower(): {} for method in route.methods})
+        fields = {name: {} for name in MessageCreate.model_fields}
+        return {"paths": paths, "components": {"schemas": {"MessageCreate": {"properties": fields}}}}
 
     @app.get("/ready", tags=["system"], responses=errors)
     async def ready():

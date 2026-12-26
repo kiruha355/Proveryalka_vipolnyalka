@@ -1,11 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { type ComponentType, useCallback, useMemo, useState } from "react";
 import type { ModelVersionsPort } from "../api/http";
 import type { ModelVersion } from "../contracts/model";
 import { normalizeSpec } from "../dsl/normalize";
 import { readableCondition, requirementLabel } from "../dsl/readable";
-import { ProjectFilesView } from "../files/components/ProjectFilesView";
 import type { ModelElementRef } from "../files/contract";
-import { StateGraphWorkspace } from "../graph/components/StateGraphWorkspace";
 import type { GraphSelection } from "../graph/flow-elements";
 import { nodeKey } from "../graph/projection";
 import { exploreModel, idleActions } from "../graph/reachable";
@@ -51,8 +49,11 @@ function hostVersionsPort(
   };
 }
 
-/** Вкладка «Граф» показывает этапы выбранной версии. Выбор и шаг трассы общие с ядром. */
-export function DiagramView({ context }: HostViewProps) {
+type Diagram = ComponentType<import("../graph/components/StateGraphWorkspace").StateGraphWorkspaceProps>;
+type Files = ComponentType<import("../files/components/ProjectFilesView").ProjectFilesViewProps>;
+
+/** Вкладка «Граф»: этапы выбранной версии, выбор и шаг трассы общие с ядром. */
+function DiagramPanel({ context, StateGraphWorkspace }: HostViewProps & { StateGraphWorkspace: Diagram }) {
   const version = context.version;
   const versions = useMemo(
     () =>
@@ -172,7 +173,7 @@ function ruleToElement(ref: ModelElementRef): HostElementRef {
 }
 
 /** Файлы текущей версии модели и выбранной сессии агента. */
-export function FilesView({ context }: HostViewProps) {
+function FilesPanel({ context, ProjectFilesView }: HostViewProps & { ProjectFilesView: Files }) {
   const source = projectFilesSource();
   const { focus } = useProjectFilesState();
 
@@ -266,25 +267,31 @@ const FilesTabIcon = ({ size = 16 }: { size?: number }) => (
   <FolderIcon size={size} />
 );
 
-export const workspaceViews: HostWorkspaceView[] = [
-  {
-    id: DIAGRAM_VIEW_ID,
-    label: "Граф",
-    icon: DiagramTabIcon,
-    order: 40,
-    component: DiagramView,
-    available: (context) => context.version !== null,
-  },
-  {
-    id: FILES_VIEW_ID,
-    label: "Файлы",
-    icon: FilesTabIcon,
-    order: 50,
-    component: FilesView,
-    available: (context) =>
-      context.version !== null && projectFilesSource() !== null,
-  },
-];
+/** The library exposes synchronous views. The app supplies lazy components inside its tab boundary. */
+export function createViews(diagram: Diagram, files: Files) {
+  const DiagramView = (props: HostViewProps) => <DiagramPanel {...props} StateGraphWorkspace={diagram} />;
+  const FilesView = (props: HostViewProps) => <FilesPanel {...props} ProjectFilesView={files} />;
+  const workspaceViews: HostWorkspaceView[] = [
+    {
+      id: DIAGRAM_VIEW_ID,
+      label: "Граф",
+      icon: DiagramTabIcon,
+      order: 40,
+      component: DiagramView,
+      available: (context) => context.version !== null,
+    },
+    {
+      id: FILES_VIEW_ID,
+      label: "Файлы",
+      icon: FilesTabIcon,
+      order: 50,
+      component: FilesView,
+      available: (context) =>
+        context.version !== null && projectFilesSource() !== null,
+    },
+  ];
+  return { workspaceViews, DiagramView, FilesView };
+}
 
 export const inspectorSections: HostInspectorSection[] = [
   {

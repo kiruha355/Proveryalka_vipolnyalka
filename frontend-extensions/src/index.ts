@@ -1,15 +1,11 @@
 import "./styles/extensions.css";
 
-// Точка подключения к рабочей области ядра (frontend/src/extensions/load.ts):
-// ядро читает workspaceViews и inspectorSections.
-export {
-  workspaceViews,
-  inspectorSections,
-  DiagramView,
-  FilesView,
-  IdleSection,
-  ImplementationSection,
-} from "./host/views";
+import { createViews } from "./host/views";
+import { StateGraphWorkspace } from "./graph/components/StateGraphWorkspace";
+import { ProjectFilesView } from "./files/components/ProjectFilesView";
+
+export const { workspaceViews, DiagramView, FilesView } = createViews(StateGraphWorkspace, ProjectFilesView);
+export { inspectorSections, IdleSection, ImplementationSection } from "./host/views";
 export {
   configureProjectFiles,
   setProjectFocus,
@@ -41,7 +37,7 @@ export { computeSpecHash } from "./dsl/spec-hash";
 export { normalizeSpec } from "./dsl/normalize";
 
 // #40 диаграмма этапов
-export { StateGraphWorkspace } from "./graph/components/StateGraphWorkspace";
+export { StateGraphWorkspace };
 export { clearGraphDrafts, setGraphDraftOwner } from "./graph/draft-store";
 export type { StateGraphWorkspaceProps } from "./graph/components/StateGraphWorkspace";
 export { StateGraphCanvas } from "./graph/components/StateGraphCanvas";
@@ -86,7 +82,7 @@ export type { HttpOptions, ModelVersionsPort } from "./api/http";
 
 // #49 файлы проекта
 export type * from "./files/contract";
-export { ProjectFilesView } from "./files/components/ProjectFilesView";
+export { ProjectFilesView };
 export type {
   ProjectFilesViewProps,
   ProjectFocus,

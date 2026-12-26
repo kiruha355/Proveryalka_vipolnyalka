@@ -50,6 +50,18 @@ it("highlights only exact source_refs using Unicode codepoint offsets",()=>{
   expect(highlightSpans(source,[{...refs[0]!,source_refs:[{...refs[0]!.source_refs[0]!,quote:"invented"}]}]).every(s=>s.requirementIds.length===0)).toBe(true);
 });
 
+it("keeps overlapping quotes active in requirement order, including repeated references", () => {
+  const source = {id: "s", session_id: "s", kind: "text" as const, text: "🙂abcd"};
+  const ref = (start: number, end: number, quote: string) => ({source_id: "s", start, end, quote});
+  const spans = highlightSpans(source, [
+    {id: "first", text: "first", source_refs: [ref(1, 3, "ab"), ref(2, 5, "bcd")]},
+    {id: "second", text: "second", source_refs: [ref(0, 4, "🙂abc")]},
+  ]);
+  expect(spans.map(s => s.requirementIds)).toEqual([
+    ["second"], ["first", "second"], ["first", "second"], ["first", "second"], ["first"],
+  ]);
+});
+
 it("keeps actual public entry order, archived questions and pending status after refresh",async()=>{
   const detail=await new DemoApi().getSession("demo_s_order");
   const view={session_id:detail.id,status:"not_started",analysis:null,requirements:[],questions:[],corrections:[],open_question_ids:[],pending:null,model:null,reply:null,round:null,max_rounds:null,

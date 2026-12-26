@@ -73,6 +73,11 @@ class SQLiteStore(VersionStore, RunStore):
                     if statement.strip():
                         connection.execute(statement)
                 connection.execute(f"PRAGMA user_version={target}")
+            # Cover the ordered history lookups and keep the live queue independent of its history.
+            connection.execute("CREATE INDEX IF NOT EXISTS runs_session_kind ON runs(session_id, kind)")
+            connection.execute("CREATE INDEX IF NOT EXISTS runs_version_kind ON runs(version_id, kind)")
+            connection.execute("CREATE INDEX IF NOT EXISTS runs_active ON runs(state) "
+                               "WHERE state IN ('queued','running','cancelling')")
             connection.commit()
         except BaseException:
             connection.rollback()

@@ -104,4 +104,3 @@
 @media (max-width: 900px) {
   .coding-session-bar :is(button, select), .coding-view .coding-delivery .button, .coding-patch__file { min-height: 42px; }
 }
-

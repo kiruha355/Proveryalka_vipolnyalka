@@ -31,7 +31,7 @@ import {
   IdleSection,
   inspectorSections,
   workspaceViews,
-} from "./views";
+} from "../index";
 
 function makeCalls() {
   return {

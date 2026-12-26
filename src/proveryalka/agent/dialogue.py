@@ -152,7 +152,7 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
     labels = Labels(sources, previous)
     request = labels.encode({key: value for key, value in payload.items() if key != "repository_ranges"})
     prior = previous.analysis.behavior if previous else None
-    prior_notices = set(shared_conditions(prior)) if prior else set()
+    prior_notices = set(await asyncio.to_thread(shared_conditions, prior)) if prior else set()
     if prior_notices and not payload.get("impact_review") and payload.get("turn_kind") != "attachment":
         request["previous_model_review"] = ("\n".join(sorted(prior_notices)) +
                                             "\nНе меняй свойства без явной просьбы пользователя.")
@@ -213,9 +213,11 @@ async def generate_state(payload, sources, previous, question_id, max_rounds, ma
                     state = build_state(sources, candidate, previous, question_id, max_rounds,
                                         image_ranges, image_question_source, repository_ranges)
                     uncheckable = uncheckable_requirements(candidate, state)
-                    required, problems = unfinished(state, previous, image_question_source is not None, uncheckable)
+                    required, problems = await asyncio.to_thread(
+                        unfinished, state, previous, image_question_source is not None, uncheckable,
+                    )
                     model = state.analysis.behavior
-                    if model and (notices := shared_conditions(model)):
+                    if model and (notices := await asyncio.to_thread(shared_conditions, model)):
                         warning = "\n".join(notices)
                         state.reply = f"Обратите внимание. {warning}\n\n{state.reply or ''}".strip()
                         for notice in notices:

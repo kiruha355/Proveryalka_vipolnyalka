@@ -193,6 +193,14 @@ export function CheckView({ context }: WorkspaceViewProps) {
     setSelectedArtifact(null);
   }, [selected?.runId, result?.property_id]);
 
+  const { loadArtifacts } = core.workspace;
+  useEffect(() => {
+    if (matchesVersion && selected?.run?.state === "completed" && context.capabilities.artifacts
+      && !selected.artifacts.loading && selected.artifacts.data === null && selected.artifacts.error === null) {
+      loadArtifacts(selected.runId);
+    }
+  }, [selected, matchesVersion, context.capabilities.artifacts, loadArtifacts]);
+
   // Open the most informative result once a run has results and nothing is chosen yet.
   useEffect(() => {
     if (selected && matchesVersion && !result && ordered[0]) {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReadyInfo } from "../api/types";
 import type { ThemePreference } from "../state/theme";
 import type { Loadable } from "../state/types";
-import { DEMO_RECORDING_META } from "../api/demo";
+import { _meta as DEMO_RECORDING_META } from "../fixtures/recorded-reports.json";
 import { ApiError, describeError, isAbort } from "../api/errors";
 import { Close } from "./icons";
 

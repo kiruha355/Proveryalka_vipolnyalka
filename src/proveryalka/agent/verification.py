@@ -16,6 +16,7 @@ from ..verification.checker import (
     InvalidCheckResult, latest_property_results, make_request, spec_hash, usable_property_results, validate_report,
 )
 from .agent import create_agent
+from .prompts import VERIFICATION_INSTRUCTIONS
 from .dialogue import load_dialogue, load_pending
 from .llm_config import create_client
 from .errors import AgentError, check_context, run_agent
@@ -150,7 +151,7 @@ async def explain_report(request: VerificationRequest, report: VerificationRepor
     if error is not None:
         payload["validation_feedback"] = {"error": error, "rejected_explanation": rejected}
     async with create_client() as client:
-        agent = create_agent(client).clone(output_type=VerificationNarrative)
+        agent = create_agent(client).clone(instructions=VERIFICATION_INSTRUCTIONS, output_type=VerificationNarrative)
         result = await run_agent(
             agent, input=json.dumps(payload, ensure_ascii=False), max_turns=1,
             run_config=RunConfig(tracing_disabled=True, model_settings=ModelSettings(store=False)),
@@ -199,7 +200,7 @@ async def verify_and_explain(
             rejected = None
             async with create_client() as client:
                 agent = create_agent(client).clone(
-                    tools=[check_behavior_tool], output_type=VerificationNarrative,
+                    instructions=VERIFICATION_INSTRUCTIONS, tools=[check_behavior_tool], output_type=VerificationNarrative,
                     model_settings=ModelSettings(store=False, tool_choice="required", parallel_tool_calls=False),
                 )
                 try:

@@ -141,6 +141,7 @@ it("waits for demo capabilities before reopening the last recorded chat on an HT
   const connection = within(screen.getByRole("dialog", { name: "Подключение" }));
   fireEvent.click(connection.getByRole("radio", { name: /Демо на записанных данных/ }));
   fireEvent.click(connection.getByRole("button", { name: "Подключить" }));
+  await waitFor(() => expect(finishDiscovery).toBeDefined());
   expect(openRecordedChat).not.toHaveBeenCalled();
   await act(async () => finishDiscovery());
   const timeline = within(await screen.findByRole("list", { name: "История диалога" }));

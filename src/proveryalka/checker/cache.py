@@ -10,6 +10,26 @@ from .spec import COMPILER_VERSION
 CACHE_MARK = "[из кэша]"
 
 
+def property_hashes(model):
+    """Fingerprint exactly the state machine and each checked formula, in declaration order.
+
+    Only the cache uses this projection. Reports and artifacts always carry the full model hash.
+    Include new model fields by default so future semantics invalidate existing entries.
+    """
+    labels = {"name", "requirement_ids"}
+    machine = model.model_dump_json(exclude={
+        "name": True, "sources": True, "requirements": True, "properties": True,
+        "variables": {"__all__": labels}, "transitions": {"__all__": labels},
+    })
+    base = hashlib.sha256(machine.encode())
+    hashes = {}
+    for prop in model.properties:
+        digest = base.copy()
+        digest.update(prop.model_dump_json(exclude=labels | {"explanation", "origin", "approved_by"}).encode())
+        hashes[prop.id] = digest.hexdigest()
+    return hashes
+
+
 def cache_key(spec_hash, property_id, engine_version):
     """Ключ: канонический spec, свойство, точная сборка движка и версия перевода в TLA+."""
     data = json.dumps({

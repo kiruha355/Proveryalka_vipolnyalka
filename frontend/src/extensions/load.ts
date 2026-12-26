@@ -11,7 +11,7 @@ interface ConfigurableModule extends ExtensionModule {
   configureProjectFiles?: (options: {provider: unknown} | null) => void;
   createCodegenProvider?: (options?: {baseUrl?: string; fetch?: typeof fetch}) => unknown;
 }
-const modules = import.meta.glob<ConfigurableModule>("../../../frontend-extensions/src/index.{ts,tsx}", { eager: true });
+const modules = import.meta.glob<ConfigurableModule>("../../../frontend-extensions/src/host/extension.ts", { eager: true });
 
 export function loadExtensions(): string[] {
   const loaded: string[] = [];

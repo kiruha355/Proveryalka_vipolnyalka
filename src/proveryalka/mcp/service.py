@@ -382,6 +382,7 @@ class MCPService:
                                     key="mcp-" + uuid4().hex)
             run_id = run["run_id"]
             while True:
+                changed = self.backend.watch_run(run_id)
                 report = await asyncio.to_thread(self.backend.call, "get_check", run_id=run_id)
                 if report["run"]["state"] in TERMINAL_CHECK:
                     terminal = True
@@ -396,7 +397,8 @@ class MCPService:
                             )
                     return self.result(ref, "error" if technical else "completed", data=data,
                                        error={"code": "CHECK_INCONCLUSIVE", "message": "See original technical statuses"} if technical else None)
-                await anyio.sleep(0.02)
+                with anyio.move_on_after(1):
+                    await changed.wait()
         finally:
             if run_id is not None and not terminal:
                 self.backend.call("cancel_run", run_id=run_id)
