@@ -13,6 +13,15 @@ import { ModelIssues } from "../views/ModelView";
 import { CheckLauncher } from "./CheckLauncher";
 import { Inspector } from "./Inspector";
 
+async function reloadWorkspace() {
+  const failed = document.querySelectorAll<HTMLLinkElement>('link[rel="modulepreload"][data-failed]');
+  try {
+    await Promise.allSettled(Array.from(failed, link => fetch(link.href, { cache: "reload", signal: AbortSignal.timeout(3000) })));
+  } finally {
+    window.location.reload();
+  }
+}
+
 class ViewBoundary extends Component<{ children: ReactNode; chatHost?: HTMLElement | null }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
@@ -26,7 +35,7 @@ class ViewBoundary extends Component<{ children: ReactNode; chatHost?: HTMLEleme
     if (this.state.failed) {
       return this.status(<ErrorNotice title="Не удалось открыть вкладку"
         detail="Проверьте соединение и сохраните черновики перед обновлением."
-        action={<button type="button" className="button" onClick={() => window.location.reload()}>Обновить страницу</button>} />);
+        action={<button type="button" className="button" onClick={reloadWorkspace}>Обновить страницу</button>} />);
     }
     return <Suspense fallback={this.status(<QuietStatus busy>Загрузка вкладки</QuietStatus>)}>{this.props.children}</Suspense>;
   }

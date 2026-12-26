@@ -12,6 +12,13 @@ import "./styles/experience.css";
 import { registerCoreViews } from "./app/coreViews";
 import { loadExtensions } from "./extensions/load";
 
+// A failed module preload can survive a page reload in WebKit.
+window.addEventListener("error", ({ target }) => {
+  if (target instanceof HTMLLinkElement && target.rel === "modulepreload" && new URL(target.href, location.href).origin === location.origin) {
+    target.dataset.failed = "true";
+  }
+}, true);
+
 registerCoreViews();
 loadExtensions();
 
