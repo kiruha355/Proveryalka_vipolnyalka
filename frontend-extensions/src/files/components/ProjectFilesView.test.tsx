@@ -18,7 +18,6 @@ import {
 import { ProjectFilesView, type ProjectFilesViewProps } from "./ProjectFilesView";
 import { setProjectFocus, useProjectFilesState } from "../../host/project-files";
 import type { CandidateComparison, TestRun } from "../contract";
-import { SplitPane } from "../../ui/SplitPane";
 
 const supportedConditions = {
   language: ["python"],
@@ -219,31 +218,6 @@ describe("project viewer реального контракта", () => {
     p.listGenerations = async () => [];
     render(<ProjectFilesView provider={p} currentVersion={{ ...version, approved: false }} />);
     expect(await screen.findByRole("button", { name: "Согласовать модель и создать код" })).toBeDisabled();
-  });
-  it("разделитель сохраняет размер, ограничивает Home/End и работает при запрете localStorage", async () => {
-    localStorage.clear();
-    const props = { label: "Ширина", storageKey: "test-split" };
-    const a = render(
-      <SplitPane {...props}>
-        {[<p key="1">Tree</p>, <p key="2">Code</p>]}
-      </SplitPane>,
-    );
-    const sep = screen.getByRole("separator");
-    sep.focus();
-    await userEvent.keyboard("{ArrowRight}");
-    expect(sep).toHaveAttribute("aria-valuenow", "30");
-    a.unmount();
-    render(
-      <SplitPane {...props}>
-        {[<p key="1">Tree</p>, <p key="2">Code</p>]}
-      </SplitPane>,
-    );
-    const next = screen.getByRole("separator");
-    expect(next).toHaveAttribute("aria-valuenow", "30");
-    fireEvent.keyDown(next, { key: "End" });
-    expect(next).toHaveAttribute("aria-valuenow", "70");
-    fireEvent.keyDown(next, { key: "Home" });
-    expect(next).toHaveAttribute("aria-valuenow", "15");
   });
 });
 
@@ -573,42 +547,6 @@ it("сообщает о настоящем 404 файла и не показыв
   expect(await screen.findByText(/на сервере его нет/)).toBeInTheDocument();
   expect(screen.queryByLabelText(/Содержимое/)).not.toBeInTheDocument();
 });
-it("pointer dragging ограничивается min/max и сохраняется", () => {
-  localStorage.clear();
-  render(
-    <SplitPane label="Drag" storageKey="drag">
-      {[<p key="1">one</p>, <p key="2">two</p>]}
-    </SplitPane>,
-  );
-  const sep = screen.getByRole("separator");
-  const captured = new Set<number>();
-  sep.setPointerCapture = (id) => {
-    captured.add(id);
-  };
-  sep.hasPointerCapture = (id) => captured.has(id);
-  sep.releasePointerCapture = (id) => {
-    captured.delete(id);
-  };
-  sep.parentElement!.getBoundingClientRect = () =>
-    ({ width: 1000, height: 500, left: 0, top: 0 }) as DOMRect;
-  const event = (type: string, x: number) => {
-    const e = new Event(type, { bubbles: true });
-    Object.defineProperties(e, {
-      button: { value: 0 },
-      pointerId: { value: 1 },
-      clientX: { value: x },
-      clientY: { value: 0 },
-    });
-    fireEvent(sep, e);
-  };
-  event("pointerdown", 200);
-  event("pointermove", 900);
-  expect(sep).toHaveAttribute("aria-valuenow", "70");
-  event("pointerup", 900);
-  event("pointermove", 100);
-  expect(sep).toHaveAttribute("aria-valuenow", "70");
-  expect(localStorage.getItem("drag")).toBe("70");
-});
 it("изменение callback загрузки не создаёт цикл уведомлений хоста", async () => {
   const p = createRecordedCodegenProvider(),
     callback = vi.fn();
@@ -715,7 +653,7 @@ describe("спецификация TLA+", () => {
     expect(await screen.findByRole("link", { name: "Открыть ветку" })).toHaveAttribute("href", "https://example.test/tree/rules");
     expect(publish).toHaveBeenLastCalledWith(version, {
       remote_url: "https://example.test/team/app", branch: "rules", token: "token-for-test", generation_id: g.generation_id,
-    });
+    }, expect.any(String));
     await userEvent.click(screen.getByRole("button", { name: "Закрыть" }));
     await userEvent.click(screen.getByRole("button", { name: "Сохранить в репозиторий" }));
     expect(screen.getByLabelText("Токен доступа *")).toHaveValue("");

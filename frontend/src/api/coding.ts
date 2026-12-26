@@ -3,6 +3,8 @@ import type { PropertyKind, SkippedFile, Value, VerificationStatus } from "./typ
 
 export interface CommandReceiptView {
   receipt_id: string;
+  check_key?: string;
+  sandbox_profile?: string;
   command: string;
   purpose: string;
   exit_code: number;
@@ -32,12 +34,16 @@ export interface VerificationSummaryView {
   tlc_state: string;
   verified_by_conformance_oracle: boolean;
   conformance_verdict: string;
+  conformance_stale_reason?: "workspace_changed" | "oracle_changed";
   verified_empirically: boolean;
+  tests_passed?: boolean;
   empirical_passed_count: number;
   empirical_failed_count: number;
   stale_receipts_count: number;
   unverified_due_to_env_limit: EnvLimitationView[];
   runtime_verified: boolean;
+  missing_runtime_checks?: string[];
+  runtime_issues?: { tests?: string; launch?: string; environment?: string };
   recommended_pr_draft: boolean;
 }
 
@@ -112,6 +118,7 @@ export interface CodingTurnView {
 
 export interface CodingSessionView {
   coding_session_id: string;
+  publication_revision: string;
   approved?: boolean;
   workspace_file_count?: number;
   session_id: string;
@@ -167,7 +174,7 @@ export interface CodingSessionView {
   updated_at: string;
 }
 
-export type TestRun = Pick<CommandReceiptView, "command" | "purpose" | "verification_status" |
+export type TestRun = Pick<CommandReceiptView, "command" | "purpose" | "check_key" | "sandbox_profile" | "verification_status" |
   "exit_code" | "parsed_tests" | "stdout_excerpt" | "stderr_excerpt">;
 
 export type CodingTurnEvent = { id: number; created_at: string } & (
@@ -189,6 +196,7 @@ export interface CodingFileIndex {
 
 interface CodingProjectSummary {
   coding_session_id: string;
+  updated_at: string;
   model_id: string;
   version_number: number;
   status: string;
@@ -199,6 +207,7 @@ interface CodingProjectSummary {
 
 export interface CodingApi {
   projectZipUrl(codingSessionId: string, expectedTree?: string): string;
+  downloadProjectZip(codingSessionId: string, expectedTree: string, signal: AbortSignal): Promise<void>;
   getConformance(runId: string, signal?: AbortSignal): Promise<ConformanceRunView>;
   specBundleZipUrl(modelId: string, versionNumber: number): string;
   listSessions(sessionId: string, signal?: AbortSignal): Promise<CodingSessionView[]>;
@@ -212,8 +221,9 @@ export interface CodingApi {
       runner_name?: string;
       remote_url?: string | null;
     },
+    key?: string,
   ): Promise<CodingSessionView>;
-  getSession(codingSessionId: string, signal?: AbortSignal): Promise<CodingSessionView>;
+  getSession(codingSessionId: string, signal?: AbortSignal, resumeRead?: boolean): Promise<CodingSessionView>;
   listProjects(sessionId: string, signal?: AbortSignal): Promise<CodingProjectSummary[]>;
   listFiles(codingSessionId: string, signal?: AbortSignal): Promise<CodingFileIndex>;
   getFile(codingSessionId: string, path: string, signal?: AbortSignal): Promise<{ path: string; sha256: string; content: string | null }>;
@@ -221,6 +231,7 @@ export interface CodingApi {
   startTurn(
     codingSessionId: string,
     body: { message: string; max_steps?: number; files?: File[] },
+    key?: string,
   ): Promise<{ turn_id: string; coding_session_id: string; status: "queued"; created_at: string; attachments?: CodingTurnView["attachments"] }>;
   cancelTurn(codingSessionId: string, turnId: string): Promise<void>;
   streamTurnEvents(codingSessionId: string, turnId: string, after: number, signal: AbortSignal): AsyncIterable<CodingTurnEvent>;
@@ -230,6 +241,7 @@ export interface CodingApi {
       remote_url: string;
       token: string;
       branch: string;
+      expected_publication_revision?: string;
       base_branch?: string;
       pr_title?: string;
       create_pr?: boolean;
@@ -250,17 +262,34 @@ export interface CodingApi {
   }>;
 }
 
-type RequestFn = (method: string, path: string, options?: { body?: unknown; signal?: AbortSignal }) => Promise<unknown>;
+type RequestFn = (method: string, path: string, options?: { body?: unknown; key?: string; signal?: AbortSignal; resumeRead?: boolean }) => Promise<unknown>;
 type StreamFetchFn = (path: string, headers: Record<string, string>, signal: AbortSignal) => Promise<Response>;
 
 const seg = encodeURIComponent;
 
 export function codingHttp(request: RequestFn, openStream: StreamFetchFn, baseUrl = ""): CodingApi {
   const base = baseUrl.replace(/\/+$/, "");
+  const projectPath = (id: string, tree?: string) =>
+    `/api/coding-sessions/${seg(id)}/project.zip${tree ? `?expected_tree=${seg(tree)}` : ""}`;
   return {
     projectZipUrl(codingSessionId, expectedTree) {
-      const query = expectedTree ? `?expected_tree=${seg(expectedTree)}` : "";
-      return `${base}/api/coding-sessions/${seg(codingSessionId)}/project.zip${query}`;
+      return base + projectPath(codingSessionId, expectedTree);
+    },
+    async downloadProjectZip(id, tree, signal) {
+      const response = await openStream(projectPath(id, tree), { Accept: "application/zip" }, signal);
+      const archive = await response.blob();
+      if (signal.aborted) return;
+      const link = document.createElement("a");
+      const url = URL.createObjectURL(archive);
+      try {
+        link.href = url;
+        link.download = "project.zip";
+        document.body.append(link);
+        link.click();
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
     },
     async getConformance(runId, signal) {
       return (await request("GET", `/api/conformance-runs/${seg(runId)}`, { signal })) as ConformanceRunView;
@@ -274,12 +303,12 @@ export function codingHttp(request: RequestFn, openStream: StreamFetchFn, baseUr
       };
       return data.coding_sessions ?? [];
     },
-    async createSession(sessionId, body) {
+    async createSession(sessionId, body, key) {
       const payload = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined && v !== null && v !== ""));
-      return (await request("POST", `/api/sessions/${seg(sessionId)}/coding-sessions`, { body: payload })) as CodingSessionView;
+      return (await request("POST", `/api/sessions/${seg(sessionId)}/coding-sessions`, { body: payload, key })) as CodingSessionView;
     },
-    async getSession(codingSessionId, signal) {
-      return (await request("GET", `/api/coding-sessions/${seg(codingSessionId)}`, { signal })) as CodingSessionView;
+    async getSession(codingSessionId, signal, resumeRead) {
+      return (await request("GET", `/api/coding-sessions/${seg(codingSessionId)}`, { signal, resumeRead })) as CodingSessionView;
     },
     async listProjects(sessionId, signal) {
       const data = await request("GET", `/api/sessions/${seg(sessionId)}/coding-sessions?summary=true`, { signal }) as {
@@ -302,14 +331,14 @@ export function codingHttp(request: RequestFn, openStream: StreamFetchFn, baseUr
         stat: CodingSessionView["diff_stat"];
       };
     },
-    async startTurn(codingSessionId, { files, ...params }) {
+    async startTurn(codingSessionId, { files, ...params }, key) {
       const path = `/api/coding-sessions/${seg(codingSessionId)}/turns`;
-      if (!files?.length) return request("POST", path, { body: params }) as ReturnType<CodingApi["startTurn"]>;
+      if (!files?.length) return request("POST", path, { body: params, key }) as ReturnType<CodingApi["startTurn"]>;
       const body = new FormData();
       body.append("message", params.message);
       if (params.max_steps != null) body.append("max_steps", String(params.max_steps));
       for (const file of files) body.append("files", file);
-      return request("POST", path + "-with-files", { body }) as ReturnType<CodingApi["startTurn"]>;
+      return request("POST", path + "-with-files", { body, key }) as ReturnType<CodingApi["startTurn"]>;
     },
     async cancelTurn(codingSessionId, turnId) {
       await request("POST", `/api/coding-sessions/${seg(codingSessionId)}/turns/${seg(turnId)}/cancel`);

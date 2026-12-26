@@ -18,7 +18,7 @@ from ..coding.service import TERMINAL_TURN, CodingService
 from ..contracts import Contract, ErrorResponse
 from ..images.ingest import FORMATS, ingest_image
 from ..services import ServiceError
-from ..sources.documents import extract_document
+from ..sources.documents import extract_document, upload_charset
 
 MAX_ATTACHMENTS = 8
 
@@ -51,6 +51,7 @@ class CodingJudgeCreate(Contract):
 
 class CodingPRPublishCreate(Contract):
     remote_url: StrictStr = Field(min_length=1, max_length=500)
+    expected_publication_revision: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     token: SecretStr = Field(min_length=10, max_length=4096)
     branch: StrictStr = Field(
         min_length=1,
@@ -89,9 +90,11 @@ def create_coding_router(coding: CodingService) -> APIRouter:
         return {"provider": coding.sandbox_provider.name, "capabilities": caps.to_dict(), "runners": sorted(coding.runners)}
 
     @router.post("/api/sessions/{session_id}/coding-sessions", status_code=201, responses=errors)
-    def create_coding_session(session_id: str, body: CodingSessionCreate):
+    def create_coding_session(session_id: str, body: CodingSessionCreate,
+                              idempotency_key: str | None = Header(None, min_length=1, max_length=128)):
         return coding.create_session(
             session_id,
+            key=idempotency_key,
             model_id=body.model_id,
             version_number=body.version_number,
             snapshot_id=body.snapshot_id,
@@ -127,9 +130,11 @@ def create_coding_router(coding: CodingService) -> APIRouter:
         return coding.read_workspace_file(coding_session_id, path)
 
     @router.post("/api/coding-sessions/{coding_session_id}/turns", status_code=202, responses=errors)
-    async def start_coding_turn(coding_session_id: str, body: CodingTurnCreate):
+    async def start_coding_turn(coding_session_id: str, body: CodingTurnCreate,
+                                idempotency_key: str | None = Header(None, min_length=1, max_length=128)):
         return coding.start_turn(
             coding_session_id,
+            key=idempotency_key,
             user_message=body.message,
             llm_config=body.llm_config,
             max_steps=body.max_steps,
@@ -147,7 +152,8 @@ def create_coding_router(coding: CodingService) -> APIRouter:
                           "items": {"type": "string", "format": "binary"}},
             },
         }}}}})
-    async def start_with_files(coding_session_id: str, request: Request):
+    async def start_with_files(coding_session_id: str, request: Request,
+                               idempotency_key: str | None = Header(None, min_length=1, max_length=128)):
         # A regular /documents upload would also attach the file to the next requirements message.
         # Decode the entire selection before creating a turn. No files enter the project or chat.
         settings = request.app.state.settings
@@ -167,7 +173,7 @@ def create_coding_router(coding: CodingService) -> APIRouter:
                         or not isinstance(steps, str) or not steps.isdecimal() or len(steps) > 2
                         or not 4 <= int(steps) <= 80 or not all(isinstance(f, UploadFile) for f in files)):
                     raise ServiceError(422, "INVALID_REQUEST", "Нужны текст задачи и вложения.")
-                attachments = []
+                attachments, uploads = [], []
                 chars, image_bytes = 0, 0
                 for file in files:
                     if PurePath(file.filename or "").suffix.lower() in FORMATS:
@@ -183,16 +189,18 @@ def create_coding_router(coding: CodingService) -> APIRouter:
                     else:
                         text, meta = await asyncio.to_thread(
                             extract_document, file.filename, await file.read(settings.max_document_bytes + 1),
-                            settings.max_document_bytes, settings.max_input_chars,
+                            settings.max_document_bytes, settings.max_input_chars, charset=upload_charset(file.content_type),
                         )
                         chars += len(text)
                         if chars > settings.max_input_chars:
                             raise ServiceError(422, "INPUT_LIMIT", "Уменьшите суммарный объём текста документов.")
                         attachments.append(CodingAttachment(meta["filename"], text, meta["skipped"]))
+                    uploads.append((meta["sha256"], upload_charset(file.content_type)))
         except HTTPException as error:
             raise ServiceError(422, "INVALID_REQUEST", "Не удалось прочитать вложения.") from error
         return coding.start_turn(
             coding_session_id, user_message=message, max_steps=int(steps), attachments=tuple(attachments),
+            key=idempotency_key, uploads=tuple(uploads),
         )
 
     @router.post("/api/coding-sessions/{coding_session_id}/turns/{turn_id}/cancel", status_code=202, responses=errors)
@@ -243,6 +251,7 @@ def create_coding_router(coding: CodingService) -> APIRouter:
             remote_url=body.remote_url,
             token=body.token.get_secret_value(),
             branch=body.branch,
+            expected_publication_revision=body.expected_publication_revision,
             base_branch=body.base_branch,
             commit_message=body.commit_message,
             pr_title=body.pr_title,

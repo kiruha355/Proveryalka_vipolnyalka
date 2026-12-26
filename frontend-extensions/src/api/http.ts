@@ -147,15 +147,30 @@ export function createHttpModelVersionsPort(
   };
 }
 
+// Хост и расширение собираются раздельно, у каждого свой конструктор ApiError.
+export function isApiError(error: unknown): error is Error & {
+  status: number;
+  code: string | null;
+  details: ApiErrorDetail[];
+} {
+  return error instanceof Error && error.name === "ApiError"
+    && "status" in error && typeof error.status === "number"
+    && "code" in error && (typeof error.code === "string"
+      || (error.code === null && "kind" in error && error.kind === "http"))
+    && "details" in error && Array.isArray(error.details);
+}
+
 /** Человекочитаемое описание ошибки сервера для формы правки. */
 export function describeApiError(error: unknown): {
   title: string;
   details: string[];
 } {
-  if (error instanceof ApiError) {
-    const details = error.details.map((detail) => {
-      const path = Array.isArray(detail.path) ? detail.path.join(".") : "";
-      return [path, detail.message].filter(Boolean).join(": ");
+  if (isApiError(error)) {
+    const details = error.details.flatMap((detail) => {
+      if (!detail || typeof detail !== "object") return [];
+      const path = Array.isArray(detail.path) ? detail.path.join(".") : detail.path;
+      const message = [path, detail.message].filter(Boolean).join(": ");
+      return message ? [message] : [];
     });
     if (error.status === 401 || error.code === "AUTH_REQUIRED") {
       return {
@@ -190,7 +205,7 @@ export function describeApiError(error: unknown): {
         details,
       };
     }
-    return { title: `${error.message} (${error.code})`, details };
+    return { title: `${error.message} (${error.code ?? `HTTP ${error.status}`})`, details };
   }
   if (error instanceof DOMException && error.name === "AbortError")
     return { title: "Запрос отменён", details: [] };

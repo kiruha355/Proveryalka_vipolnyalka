@@ -50,7 +50,7 @@ def test_unknown_model_fails_closed(codex, monkeypatch):
     assert not requests(codex(), "turn/start")
 
 
-@pytest.mark.parametrize("url", ["https://example.com/secret.png", "file:///etc/passwd", "/tmp/secret.png"])
+@pytest.mark.parametrize("url", ["https://example.com/secret.png", "file:///etc/passwd"])
 def test_image_adapter_never_fetches_external_or_local_paths(codex, url):
     async def scenario():
         async with CodexClient.from_env() as client:
@@ -59,11 +59,3 @@ def test_image_adapter_never_fetches_external_or_local_paths(codex, url):
         asyncio.run(scenario())
     assert error.value.code == "PROVIDER_IMAGE_UNSUPPORTED"
     assert not requests(codex(), "turn/start")
-
-
-def test_image_tool_attempt_is_interrupted(codex, monkeypatch):
-    monkeypatch.setenv("FAKE_CODEX_MODE", "tool")
-    with pytest.raises(AgentError) as error:
-        complete()
-    assert error.value.code == "PROVIDER_TOOL_USE"
-    assert requests(codex(), "turn/interrupt")

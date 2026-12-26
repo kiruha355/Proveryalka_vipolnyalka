@@ -1,16 +1,15 @@
 import type { ReactNode } from "react";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import type { DialogueState, ModelVersion, Question, VerificationResult } from "../../api/types";
-import { isTerminal } from "../../api/types";
 import { DIALOGUE_STATUS } from "../../domain/dialogue";
-import { indexRequirements } from "../../domain/requirements";
-import { RUN_STATE, statusInfo, summarizeResults, traceRole } from "../../domain/status";
+import { indexRequirements, unlinkedRequirementIds } from "../../domain/requirements";
+import { statusInfo, traceRole } from "../../domain/status";
 import { buildSteps, focusIndex, guardFacts } from "../../domain/trace";
 import { formatValue, variablesOf } from "../../domain/expression";
 import { readableCondition } from "../../domain/readable";
 import { sameJson } from "../../domain/versionDiff";
 import type { CheckRunView } from "../../state/types";
-import { boundResults } from "../views/CheckView";
+import { boundResults, checkSummary, legacyConfigCollision, RECHECK } from "../../domain/checkHistory";
 import { QuestionStatusTag } from "../views/RequirementsView";
 import { ErrorNotice } from "../Notice";
 import { Alert, Check, ChevronRight, Stop } from "../icons";
@@ -140,7 +139,7 @@ export function AnalysisEntry({ state, isLatest, time, versions, context, replyQ
 
 interface CheckCardProps {
   check: CheckRunView;
-  version: ModelVersion | undefined;
+  version: ModelVersion;
   /** Model name, when the session has several models. */
   modelName?: string;
   context: WorkspaceContextValue;
@@ -199,28 +198,33 @@ function Counterexample({ version, result }: { version: ModelVersion; result: Ve
 
 /** Chat links always restore the report and the matching version together. */
 export function CheckCard({ check, version, modelName, context, onCancel }: CheckCardProps) {
-  const running = check.run ? !isTerminal(check.run.state) : check.results === null && check.resultsError === null;
-  const bound = version ? boundResults(check, version.id, version.spec_hash) : { own: [], foreign: 0 };
+  const bound = boundResults(check, version.id, version.spec_hash);
   const results = bound.own;
-  const summary = summarizeResults(results);
-  const violated = results.find(r => r.status === "PROPERTY_VIOLATED" && r.trace.length > 0);
+  const total = version.spec.properties.length;
+  const summary = checkSummary(check, version, results);
+  const running = summary.tone === "pending";
+  const unlinked = unlinkedRequirementIds(version.spec);
+  const violated = results.find(r => r.status === "PROPERTY_VIOLATED" && r.trace.length > 0 && !legacyConfigCollision(r, version));
   const first = violated ?? results.find(r => r.status !== "PROPERTY_HOLDS") ?? results[0];
-  const passed = results.filter(r => r.status === "PROPERTY_HOLDS").length;
-  const title = `Проверка ${modelName ? "«" + modelName + "» · " : ""}версии ${version?.number ?? "—"}`;
+  const title = `Проверка ${modelName ? "«" + modelName + "» · " : ""}версии ${version.number}`;
   const show = (propertyId: string) => context.openLocation({
-    modelId: version?.model_id, version: version?.number, check: check.runId,
+    modelId: version.model_id, version: version.number, check: check.runId,
     property: propertyId, step: undefined, view: "check",
   });
   const resultRows = <ul className="conversation-properties">
-    {results.map(r => <li key={r.property_id}>
-      <button type="button" className="conversation-result" data-tone={statusInfo(r.status).tone} onClick={() => show(r.property_id)}>
-        {r.status === "PROPERTY_HOLDS" ? <Check size={16}/> : <Alert size={16}/>}
-        <span>{version?.spec.properties.find(p => p.id === r.property_id)?.name ?? r.property_id}
-          <small>{coverage(r)}</small>
-        </span>
-        <ChevronRight size={16}/>
-      </button>
-    </li>)}
+    {results.map(r => {
+      const legacy = legacyConfigCollision(r, version);
+      const tone = legacy ? RECHECK.tone : statusInfo(r.status).tone;
+      return <li key={r.property_id}>
+        <button type="button" className="conversation-result" data-tone={tone} onClick={() => show(r.property_id)}>
+          {tone === "holds" ? <Check size={16}/> : <Alert size={16}/>}
+          <span>{version.spec.properties.find(p => p.id === r.property_id)?.name ?? r.property_id}
+            <small>{legacy ? RECHECK.label : coverage(r)}</small>
+          </span>
+          <ChevronRight size={16}/>
+        </button>
+      </li>;
+    })}
   </ul>;
   const failed = check.failure || check.run?.state === "failed" || check.run?.state === "cancelled";
   return (
@@ -228,13 +232,13 @@ export function CheckCard({ check, version, modelName, context, onCancel }: Chec
       <div className="conversation-verdict">
         <span>{title}</span>
         {first && !running && !failed && <strong data-tone={summary.tone}>
-          {passed === results.length ? `Подтверждено ${passed} из ${results.length}` : summary.label}
+          {summary.tone === "holds" ? `Подтверждено ${total} из ${total}` : summary.label}
         </strong>}
       </div>
       {running && (
         <p className="quiet" role="status">
           <span className="spinner" aria-hidden="true" />
-          {check.run ? RUN_STATE[check.run.state] : "Загрузка"}
+          {summary.label}
           {check.run && (check.run.state === "queued" || check.run.state === "running") && (
             <button type="button" className="button button--small button--ghost" onClick={onCancel} disabled={check.cancelRequested}>
               <Stop size={13} /> Остановить
@@ -251,9 +255,12 @@ export function CheckCard({ check, version, modelName, context, onCancel }: Chec
       {bound.foreign > 0 && <p className="warn-text">Часть данных относится к другой версии и скрыта.</p>}
       {results.some(r => r.mode === "test") && <p className="warn-text">Тестовые данные без запуска TLC.</p>}
       {first && !running && <>
-        {violated && version && <Counterexample result={violated} version={version}/>}
+        {unlinked.length > 0 && (
+          <p className="small tone--incomplete">Требования без связи с моделью — {unlinked.length} из {version.spec.requirements.length}. Проверка их не охватывает.</p>
+        )}
+        {violated && <Counterexample result={violated} version={version}/>}
         {violated || results.length > 4
-          ? <details className="conversation-disclosure"><summary>Все правила · {results.length}</summary>{resultRows}</details>
+          ? <details className="conversation-disclosure"><summary>{results.length < total ? "Правила запуска" : "Все правила"} · {results.length}</summary>{resultRows}</details>
           : resultRows}
         <div className="msg__links">
           <button type="button" className="text-link" onClick={() => show(first.property_id)}>

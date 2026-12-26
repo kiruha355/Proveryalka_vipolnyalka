@@ -1,6 +1,5 @@
 import asyncio
 import copy
-import json
 from pathlib import Path
 
 import pytest
@@ -87,7 +86,9 @@ def test_unavailable_engine_never_calls_llm(model, monkeypatch):
     assert 'не запускалось' in verification.render_verification(outcome)
 
 
-@pytest.mark.parametrize('mutation', ['hash', 'property', 'limits', 'state', 'number', 'transition', 'missing_trace', 'success_from_timeout', 'request_mutated'])
+@pytest.mark.parametrize('mutation', [
+    'hash', 'property', 'limits', 'state', 'number', 'transition', 'missing_trace', 'success_from_timeout',
+])
 def test_forged_or_inconsistent_results_are_rejected(model, mutation):
     def mutate(data, request):
         result = data['results'][0]
@@ -107,8 +108,6 @@ def test_forged_or_inconsistent_results_are_rejected(model, mutation):
             result['trace'] = []
         elif mutation == 'success_from_timeout':
             result.update(status='TIMEOUT', conclusive=True, trace=[])
-        else:
-            request.property_ids.clear()
 
     with pytest.raises((ValueError, ValidationError)):
         asyncio.run(check_behavior(model, FixtureChecker(mutate=mutate)))

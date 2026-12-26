@@ -2,13 +2,17 @@
 
 React + TypeScript + Vite. Чат, источники, требования, версии модели, проверка и сверка с текстом находятся здесь. Диаграмма состояний, генерация и просмотр файлов подключаются из `../frontend-extensions/`.
 
+Если каталога `frontend-extensions/` нет, после установки зависимостей клиента команда `npm --prefix frontend run build` собирает базовый интерфейс. Она проверяет типы кода приложения. Полная проверка типов через `npm --prefix frontend run typecheck` охватывает и тесты совместимости, поэтому для неё и для тестов нужны оба каталога с зависимостями.
+
 ## Запуск
 
-Требуются Node.js/npm и Python-окружение backend. Используется установленная версия Node с поддержкой Vite 8. Backend запускается одним worker; подготовка Java/TLC и параметры провайдера описаны в `../src/proveryalka/api/README.md` и `../src/proveryalka/checker/README.md`.
+Для сборки и тестов рекомендуем Node.js 24.15.0 или новее в ветке 24.x с npm. Полный диапазон версий Node.js для зафиксированных зависимостей — `^22.22.2 || ^24.15.0 || >=26.0.0`. Проверьте версию командой `node --version` перед установкой.
+
+Сервер запускается в одном процессе Python. Подготовка Java/TLC и параметры провайдера описаны в `../src/proveryalka/api/README.md` и `../src/proveryalka/checker/README.md`.
 
 ```sh
-npm ci --prefix frontend
-npm ci --prefix frontend-extensions
+npm --engine-strict --prefix frontend ci
+npm --engine-strict --prefix frontend-extensions ci
 # В отдельном терминале, из корня репозитория:
 PROVERYALKA_PYTHON=.venv/bin/python scripts/run-server.sh
 # Веб-клиент:

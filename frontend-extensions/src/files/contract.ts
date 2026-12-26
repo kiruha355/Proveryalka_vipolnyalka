@@ -37,6 +37,7 @@ export interface AgentFilesApi {
   listFiles(id: string, signal?: AbortSignal): Promise<AgentFiles>;
   getFile(id: string, path: string, signal?: AbortSignal): Promise<{ path: string; content: string | null; sha256: string }>;
   projectZipUrl(id: string, expectedTree?: string): string;
+  downloadProjectZip(id: string, expectedTree: string, signal: AbortSignal): Promise<void>;
 }
 
 export type GenerationOptions = {
@@ -185,7 +186,7 @@ export type ComparisonRequest = {
 };
 
 export type CandidateComparison = ComparisonRequest & {
-  status: "pending" | "matches" | "mismatch" | "incompatible_adapter" | "execution_error";
+  status: "pending" | "matches" | "mismatch" | "incompatible_adapter" | "execution_error" | "cancelled" | "timeout";
   commit_sha: string;
   code_hash: string;
   tests_hash: string;

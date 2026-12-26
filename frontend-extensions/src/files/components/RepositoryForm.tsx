@@ -1,22 +1,25 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../../api/http";
+import { isApiError } from "../../api/http";
 import type { Publication, VersionRef } from "../contract";
-import { codegenErrorMessage, type CodegenProvider } from "../provider";
+import { codegenErrorMessage, newActionKey, shouldResetActionKey, type CodegenProvider } from "../provider";
 
 /** Запись файлов версии в новую ветку репозитория GitHub или GitLab. */
-export function RepositoryForm({ provider, version, sessionId, generationId, onClose }: {
+export function RepositoryForm({ provider, version, sessionId, generationId, busy, onBusy, detached, onClose }: {
   provider: CodegenProvider;
   version: VersionRef;
   sessionId: string | null;
   generationId: string | null;
+  busy: boolean;
+  onBusy: (busy: boolean) => void;
+  detached: boolean;
   onClose: () => void;
 }) {
   const [remote, setRemote] = useState("");
   const [branch, setBranch] = useState(`proveryalka/v${version.number}`);
   const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<Publication | null>(null);
+  const retry = useRef<{ target: string; key: string } | null>(null);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -40,25 +43,33 @@ export function RepositoryForm({ provider, version, sessionId, generationId, onC
   }, [provider, sessionId]);
 
   const submit = async () => {
-    setBusy(true);
+    onBusy(true);
     setError(null);
+    const target = JSON.stringify([remote.trim(), branch.trim(), generationId]);
+    const previous = retry.current?.target === target ? retry.current : null;
+    const key = previous?.key ?? newActionKey("publication");
     try {
       const result = await provider.publish!(version, {
         remote_url: remote.trim(),
         branch: branch.trim(),
         token: token.trim(),
         ...(generationId ? { generation_id: generationId } : {}),
-      });
+      }, key);
       if (!alive.current) return;
+      retry.current = null;
       setToken("");
       setSaved(result);
     } catch (cause) {
       if (!alive.current) return;
-      setError(cause instanceof ApiError && cause.code === "INVALID_REQUEST"
-        ? "Проверьте адрес репозитория, имя ветки и токен."
-        : codegenErrorMessage(cause));
+      retry.current = shouldResetActionKey(cause) ? null : { target, key };
+      if (!isApiError(cause) || cause.status >= 500 || cause.status === 408 || cause.code === "INVALID_RESPONSE"
+        || (previous && cause.code === "BRANCH_EXISTS"))
+        setError(`Запись не подтверждена. Перед повтором проверьте ветку ${branch.trim()} в репозитории.`);
+      else if (cause.code === "INVALID_REQUEST")
+        setError("Проверьте адрес репозитория, имя ветки и токен.");
+      else setError(codegenErrorMessage(cause));
     } finally {
-      if (alive.current) setBusy(false);
+      if (alive.current) onBusy(false);
     }
   };
 
@@ -73,6 +84,14 @@ export function RepositoryForm({ provider, version, sessionId, generationId, onC
           <a href={saved.review_url} target="_blank" rel="noreferrer">Создать запрос на слияние</a>
           <button type="button" className="pv-button" onClick={onClose}>Закрыть</button>
         </div>
+      </section>
+    );
+  if (detached)
+    return (
+      <section className="pv-repository" aria-label="Сохранение в репозиторий">
+        {busy && <p role="status">Запись в ветку {branch}…</p>}
+        {error && <p role="alert">{error}</p>}
+        {!busy && <button type="button" className="pv-button" onClick={onClose}>Закрыть</button>}
       </section>
     );
   return (
@@ -92,17 +111,17 @@ export function RepositoryForm({ provider, version, sessionId, generationId, onC
       <div className="pv-repository__fields">
         <label>
           Адрес репозитория *
-          <input type="url" required value={remote} placeholder="https://github.com/команда/проект"
+          <input type="url" required disabled={busy} value={remote} placeholder="https://github.com/команда/проект"
             onChange={(event) => setRemote(event.target.value)} />
         </label>
         <label>
           Новая ветка *
-          <input required maxLength={100} value={branch} spellCheck={false}
+          <input required disabled={busy} maxLength={100} value={branch} spellCheck={false}
             onChange={(event) => setBranch(event.target.value)} />
         </label>
         <label>
           Токен доступа *
-          <input type="password" required minLength={10} autoComplete="off" value={token}
+          <input type="password" required disabled={busy} minLength={10} autoComplete="off" value={token}
             onChange={(event) => setToken(event.target.value)} />
         </label>
       </div>

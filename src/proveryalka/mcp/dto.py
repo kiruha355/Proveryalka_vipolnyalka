@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 
 from ..behavior.contracts import Property, Transition, Variable
 from ..codegen.dto import SnapshotCandidate
+from ..codegen.explore import MAX_ROWS
 from ..verification.contracts import CheckLimits
 
 
@@ -103,7 +104,7 @@ class GetSpecBundleV2(Contract):
 class ConformanceChallengeCreate(Contract):
     action: Literal["challenge_create"]
     include_dynamic_cases: StrictInt = Field(default=30, ge=0, le=200)
-    max_static_cases: StrictInt = Field(default=500, ge=1, le=2000)
+    max_static_cases: StrictInt = Field(default=MAX_ROWS, ge=1, le=MAX_ROWS)
     include_regressions: StrictBool = True
 
 
@@ -118,7 +119,7 @@ class ObservedOutcome(Contract):
 class ObservedTrace(Contract):
     trace_id: StrictStr = Field(min_length=1, max_length=128)
     initial_state: dict
-    steps: list[dict] = Field(max_length=200)
+    steps: list[dict]
 
 
 class ConformanceChallengeSubmit(Contract):
@@ -129,8 +130,10 @@ class ConformanceChallengeSubmit(Contract):
     initial_state: dict | None = None
     repo_commit_sha: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     workspace_tree_hash: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
-    outcomes: list[ObservedOutcome] = Field(max_length=2500)
-    traces: list[ObservedTrace] = Field(default_factory=list, max_length=100)
+    # The HTTP byte limit bounds this request. The issued challenge determines
+    # the valid IDs and trace lengths, including regressions longer than 200 steps.
+    outcomes: list[ObservedOutcome]
+    traces: list[ObservedTrace] = Field(default_factory=list)
 
 
 class ConformanceSandboxRun(Contract):

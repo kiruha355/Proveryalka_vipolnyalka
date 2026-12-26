@@ -102,3 +102,59 @@ def test_stream_waits_for_terminal_event_saved_after_empty_read(prepared):
         backend.store.get_run = racing
         stream = client.get(f'/api/runs/{run["run_id"]}/events').text
         assert 'event: error' in stream and 'event: run_finished' in stream
+
+
+def test_accepted_message_survives_shutdown_before_analyst_starts(tmp_path):
+    settings = Settings(database_path=tmp_path / "db", agent_parallel=1)
+    with TestClient(create_app(settings)) as client:
+        # Keep the only worker busy, without contacting a model provider.
+        client.portal.call(client.app.state.backend.semaphores["agent"].acquire)
+        sid = session(client, "queued")
+        path = f"/api/sessions/{sid}"
+        source = client.post(path + "/sources", json={"text": "Original rules"},
+                             headers={"Idempotency-Key": "source"}).json()
+        # A JSON example in a user message must never become an internal file event.
+        body = {"text": '{"file_discussion": "literal"}', "source_id": source["id"]}
+        run = client.post(path + "/messages", json=body, headers={"Idempotency-Key": "first"}).json()
+        assert client.get("/api/runs/" + run["run_id"]).json()["state"] == "queued"
+
+    with TestClient(create_app(settings)) as client:
+        client.portal.call(client.app.state.backend.semaphores["agent"].acquire)
+        saved = client.get(path + "/dialogue").json()
+        assert saved["pending"]["text"] == body["text"]
+        assert saved["pending"]["run_id"] == run["run_id"]
+        assert len(saved["entries"]) == 1
+        assert saved["entries"][0]["attachment_source_id"] == source["id"]
+        retry = client.post(path + "/pending/retry", headers={"Idempotency-Key": "retry"}).json()
+        assert retry["run_id"] != run["run_id"]
+        assert client.post(path + "/pending/retry", headers={"Idempotency-Key": "retry"}).json() == retry
+        assert client.get(path + "/dialogue").json()["entries"] == saved["entries"]
+        trace = client.get(path + "/agent-runs").json()
+        assert len(trace["runs"]) == 2
+        assert {item["input_entry_id"] for item in trace["runs"]} == {saved["entries"][0]["id"]}
+        client.post("/api/runs/" + retry["run_id"] + "/cancel")
+        assert wait_run(client, retry["run_id"])["state"] == "cancelled"
+        assert client.get(path + "/dialogue").json()["pending"] is None
+
+
+def test_immediate_cancel_finishes_once_and_releases_session(tmp_path):
+    from proveryalka.api.backend import ApplicationBackend
+    from proveryalka.storage.sqlite import SQLiteStore
+
+    async def scenario():
+        settings = Settings(database_path=tmp_path / "db")
+        store = SQLiteStore(settings.database_path)
+        store.initialize()
+        backend = ApplicationBackend(store, settings)
+        await backend.start()
+        sid = store.create_session({"title": "Cancel before first step"}, "session")["id"]
+        run = backend.call("send_message", session_id=sid, body={"text": "Отменить"}, key="message")
+        backend.call("cancel_run", run_id=run["run_id"])
+        backend.call("cancel_run", run_id=run["run_id"])
+        await backend.close()
+        assert store.active_agent_run(sid) is None
+        assert store.get_run(run["run_id"])["error_code"] == "CANCELLED"
+        finished = [event for event in store.events(run["run_id"]) if event["type"] == "run_finished"]
+        assert [event["data"] for event in finished] == [{"state": "cancelled"}]
+
+    asyncio.run(scenario())

@@ -19,7 +19,7 @@ def create_local_app(settings=None, policy=None):
     store = SQLiteStore(settings.database_path)
     backend = ApplicationBackend(store, settings)
     codegen = CodegenService(store)
-    mcp = MCPIntegration(backend, codegen, policy or LocalAccessPolicy.from_env())
+    mcp = MCPIntegration(backend, codegen, policy or LocalAccessPolicy.from_env(), http_api_available=False)
 
     @asynccontextmanager
     async def lifespan(app):

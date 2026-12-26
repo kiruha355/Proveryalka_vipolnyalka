@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { newKey, type ProveryalkaApi } from "../../api/api";
 import type { GitConnectionsApi, RepositoryApi, RepositoryImport as ImportBody } from "../../api/repositories";
 import type { Session } from "../../api/types";
 import { RepositoryDialog } from "./RepositoryDialog";
 import { RepositoryImport } from "./RepositoryImport";
 import { Branch } from "../icons";
 
-export function NewRepository({ api, repositories, connections, disabled, onImported }: {
-  api: ProveryalkaApi;
+export function NewRepository({ repositories, connections, disabled, onImported }: {
   repositories: RepositoryApi;
   connections?: GitConnectionsApi;
   disabled: boolean;
@@ -15,7 +13,6 @@ export function NewRepository({ api, repositories, connections, disabled, onImpo
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const attempt = useRef<{ key: string; title: string; session?: Session } | null>(null);
   const lifetime = useRef(new AbortController());
   useEffect(() => {
     const controller = new AbortController();
@@ -24,17 +21,9 @@ export function NewRepository({ api, repositories, connections, disabled, onImpo
   }, []);
 
   async function submit(body: ImportBody, key: string) {
-    const title = (body.remote_url.replace(/\/$/, "").split("/").at(-1) || "Репозиторий").slice(0, 200);
-    // Another repository after a failed import gets its own chat; the empty one is removed.
-    const abandoned = attempt.current && attempt.current.title !== title ? attempt.current.session : undefined;
-    if (abandoned) void api.deleteSession?.(abandoned.id).catch(() => undefined);
-    const existing = attempt.current?.title === title ? attempt.current : { key: newKey(), title };
-    attempt.current = existing;
     const signal = lifetime.current.signal;
-    existing.session ??= await api.createSession({ title: existing.title }, existing.key, signal);
-    if (signal.aborted) return;
-    const snapshot = await repositories.import(existing.session.id, body, key, signal);
-    if (!signal.aborted) onImported(existing.session, snapshot.id);
+    const { session, snapshot } = await repositories.createSession(body, key, signal);
+    if (!signal.aborted) onImported(session, snapshot.id);
   }
 
   return <>

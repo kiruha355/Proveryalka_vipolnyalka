@@ -1,5 +1,6 @@
-import { useRef, useState, type PointerEvent } from "react";
+import { useContext, useEffect, useRef, useState, type PointerEvent } from "react";
 import type { ImageRegion } from "../../api/images";
+import { AccountResume } from "../../app/AuthGate";
 
 interface Point { x: number; y: number }
 interface Props {
@@ -15,7 +16,15 @@ interface Props {
 export function ImageCanvas({ src, filename, width, height, region, onSelect, highlightWhole }: Props) {
   const drag = useRef<{ id: number; start: Point } | null>(null);
   const [preview, setPreview] = useState<ImageRegion | null>(null);
+  const resume = useContext(AccountResume);
+  const startedAt = useRef(resume);
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (failed && startedAt.current !== resume) {
+      startedAt.current = resume;
+      setFailed(false);
+    }
+  }, [failed, resume]);
   const full = { x: 0, y: 0, width, height };
   const marked = preview ?? region ?? (highlightWhole ? full : null);
 
@@ -34,7 +43,9 @@ export function ImageCanvas({ src, filename, width, height, region, onSelect, hi
     return { x, y, width: Math.ceil(Math.max(start.x, end.x)) - x, height: Math.ceil(Math.max(start.y, end.y)) - y };
   };
 
-  return failed ? <p role="alert" className="warn-text">Не удалось открыть изображение {filename}.</p> : (
+  return failed ? <p role="alert" className="warn-text">Не удалось открыть изображение {filename}.{" "}
+    <button className="link-button" type="button" onClick={() => setFailed(false)}>Повторить</button>
+  </p> : (
     <div className="image-canvas-wrap">
       <div className={`image-canvas${onSelect ? " image-canvas--select" : ""}`}
         role="group" aria-label={onSelect ? "Выбор прямоугольной области" : "Исходное изображение"}

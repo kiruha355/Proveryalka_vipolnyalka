@@ -11,7 +11,7 @@ from ..behavior.expressions import BinaryExpression, LiteralExpression, UnaryExp
 
 GENERATOR_NAME = "proveryalka-codegen"
 # Меняется при любом изменении выдаваемых файлов; входит в происхождение каждого файла.
-GENERATOR_VERSION = "1.3.0"
+GENERATOR_VERSION = "1.4.0"
 TARGET = "python-fastapi"
 TECHNICAL_CONDITIONS = {
     "language": "python",

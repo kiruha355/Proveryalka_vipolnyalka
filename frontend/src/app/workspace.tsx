@@ -69,15 +69,21 @@ export interface WorkspaceContextValue {
   requirements: RequirementIndex | null;
   /** Check runs of the selected version, newest first. Results of other versions never appear here. */
   checks: CheckRunView[];
+  /** Per-rule reports for the graph, including each originating check. */
+  propertyResults?: ReadonlyMap<string, { runId: string; result: VerificationResult }>;
   trace: TraceFocus | null;
   selection: WorkspaceSelection;
+  /** Applied edits for the active graph inspector. The selected version stays immutable. */
+  setGraphDraft?(spec: ModelVersion["spec"] | null, formOpen?: boolean): void;
   select(element: ElementRef | null): void;
   focusTrace(target: Omit<TraceTarget, "step"> & { step?: number } | null, options?: { preservePane?: boolean }): void;
   setTraceStep(step: number): void;
-  createVersion?(modelId: string, body: {spec: ModelVersion["spec"]; parent_id?: string | null}, key: string): Promise<ModelVersion>;
+  createVersion?(modelId: string, body: {spec: ModelVersion["spec"]; parent_id?: string | null}, key: string, select?: boolean): Promise<ModelVersion>;
   /** Согласует выбранную версию для создания кода; отказ сервера приходит исключением. */
   approveVersion?(): Promise<void>;
-  selectVersion(versionId: string): void;
+  /** The coding API has already confirmed approval of this version. */
+  recordApproval?(): void;
+  selectVersion(versionId: string, created?: Pick<ModelVersion, "id" | "number" | "model_id">): void;
   discussFile?(ref: FileContextRef): void;
   openGeneratedFile?(ref: FileContextRef): void;
   openView(viewId: string): void;

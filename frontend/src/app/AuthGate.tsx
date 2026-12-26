@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, isAbort, requiresSignIn } from "../api/errors";
 import { HttpApi, type AuthSession, type AuthUser } from "../api/http";
 import { ErrorNotice, QuietStatus } from "../components/Notice";
@@ -6,9 +6,23 @@ import { AccountDialog } from "../components/auth/AccountDialog";
 import { AccountForm, type AccountFormMode, type AccountValues } from "../components/auth/AccountForm";
 import type { AccountAction } from "../components/auth/AccountMenu";
 import { loadLastSession } from "../state/persist";
+import { clearGraphDrafts } from "../extensions/load";
 import { formatRoute, parseRoute } from "./route";
 
 type SignedIn = { kind: "signedIn"; user: AuthUser; api: HttpApi; locked: boolean; resume: number };
+
+export const AccountResume = createContext(0);
+
+/** Refresh data that was already loaded when this workspace resumed. */
+export function useAccountResume(refresh: () => void) {
+  const resume = useContext(AccountResume);
+  const previous = useRef(resume);
+  useEffect(() => {
+    if (previous.current === resume) return;
+    previous.current = resume;
+    refresh();
+  }, [resume]);
+}
 
 type BookmarkAccess = { kind: "bookmark"; account: SignedIn; hash: string; sessionId: string; error?: unknown };
 
@@ -43,7 +57,7 @@ interface Props {
   recovery: { token: string | null } | null;
   onDemo(): void;
   onConnection(): void;
-  children(api: HttpApi, account?: WorkspaceAccount, resume?: number): ReactNode;
+  children(api: HttpApi, account?: WorkspaceAccount): ReactNode;
 }
 
 export function AuthGate({ transport, baseUrl, recovery, onDemo, onConnection, children }: Props) {
@@ -68,6 +82,16 @@ export function AuthGate({ transport, baseUrl, recovery, onDemo, onConnection, c
     });
     return { kind: "signedIn", user: session.user, api, locked: false, resume: 0 };
   }
+
+  const workspaceApi = access.kind === "signedIn" ? access.api : null;
+  useLayoutEffect(() => workspaceApi?.mountWorkspace(), [workspaceApi]);
+  // Capture pending reads in the resume render before allowing them to finish.
+  const pendingLogin = useRef<AuthSession | null>(null);
+  useLayoutEffect(() => {
+    if (access.kind !== "signedIn" || access.locked || !pendingLogin.current) return;
+    access.api.resumeAccount(pendingLogin.current);
+    pendingLogin.current = null;
+  }, [access]);
 
   const checking = access.kind === "checking";
   useEffect(() => {
@@ -116,9 +140,10 @@ export function AuthGate({ transport, baseUrl, recovery, onDemo, onConnection, c
     const session = await transport.login(values.email, values.password);
     setActionError(null);
     if (access.kind === "signedIn" && access.user.id === session.user.id) {
-      access.api.resumeAccount(session);
+      pendingLogin.current = session;
       setAccess({ ...access, user: session.user, locked: false, resume: access.resume + 1 });
     } else {
+      if (access.kind === "signedIn") access.api.suspendAccount();
       const next = accountAccess(session);
       const hash = window.location.hash;
       const sessionId = access.kind === "signedOut" ? bookmarkedSession(hash) : null;
@@ -176,12 +201,13 @@ export function AuthGate({ transport, baseUrl, recovery, onDemo, onConnection, c
   );
 
   if (access.kind === "signedIn") {
-    const finish = (message = "") => {
+    const finish = (mode: "login" | "request" = "login", message = "") => {
       access.api.suspendAccount();
-      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      // Leaving a locked dialog must keep the bookmark for the next sign-in.
+      if (!access.locked) window.history.replaceState(null, "", window.location.pathname + window.location.search);
       setAction(null);
       setEmail(access.user.email);
-      present("login", message);
+      present(mode, message);
       setAccess({ kind: "signedOut" });
     };
     const logout = async (all: boolean) => {
@@ -190,6 +216,7 @@ export function AuthGate({ transport, baseUrl, recovery, onDemo, onConnection, c
       setActionError(null);
       try {
         await access.api.logout(all);
+        clearGraphDrafts(access.api);
         finish();
       } catch (error) {
         setActionError(error);
@@ -204,19 +231,23 @@ export function AuthGate({ transport, baseUrl, recovery, onDemo, onConnection, c
     };
     return <>
       <div className="account-workspace" inert={access.locked || action !== null || busy || undefined}>
-        {children(access.api, { user: access.user, onAction }, access.resume)}
+        <AccountResume.Provider value={access.resume}>
+          {children(access.api, { user: access.user, onAction })}
+        </AccountResume.Provider>
         {!access.locked && action === null && actionError !== null &&
           <div className="account-error"><ErrorNotice title="Не удалось выйти" error={actionError}
             action={<button type="button" className="button button--small" onClick={() => setActionError(null)}>Закрыть</button>} /></div>}
       </div>
       {access.locked ? (
-        <AccountForm key="reauth" mode="login" dialog={{ title: "Войдите снова" }} initialEmail={access.user.email}
-          onSubmit={login} />
+        <AccountForm key="reauth" mode="login" dialog={{ title: "Войдите снова", onClose: () => finish() }}
+          initialEmail={access.user.email} onSubmit={login}>
+          <button type="button" className="text-link" onClick={() => finish("request")}>Забыли пароль?</button>
+        </AccountForm>
       ) : action === "change" ? (
         <AccountForm key="change" mode="change" dialog={{ title: "Смена пароля", onClose: () => setAction(null) }}
           onSubmit={async (values) => {
             await access.api.changePassword(values.current_password, values.new_password);
-            finish("Пароль обновлён. Войдите с новым паролем.");
+            finish("login", "Пароль обновлён. Войдите с новым паролем.");
           }} />
       ) : action === "all" ? (
         <AccountDialog titleId={titleId} onCancel={busy ? undefined : () => setAction(null)}>

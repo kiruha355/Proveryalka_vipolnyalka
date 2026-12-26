@@ -16,6 +16,10 @@ class StoredSession:
         from ..images.evidence import dialogue_observations
         return await asyncio.to_thread(dialogue_observations, self.store, self.session_id, sources)
 
+    async def repository_ranges(self, sources):
+        from .repositories import RepositoryStore
+        return await asyncio.to_thread(RepositoryStore(self.store).excerpt_ranges, self.session_id, [s.id for s in sources])
+
     async def add_items(self, items):
         await asyncio.to_thread(self.store.append_messages, self.session_id, items)
 

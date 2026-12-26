@@ -1,16 +1,23 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CodingApi, CodingSessionView } from "../../api/coding";
-import { describeCode } from "../../api/errors";
+import { ApiError, describeCode } from "../../api/errors";
 import { ErrorNotice } from "../Notice";
 
 interface Props {
   api: CodingApi;
   session: CodingSessionView;
   onUpdate: (fresh: CodingSessionView) => void;
+  refresh(): Promise<CodingSessionView | undefined>;
+  publishing: boolean;
+  onPublishing: (active: boolean) => void;
+  disabled: boolean;
   baseBranch?: string | null;
+  loadingBase: boolean;
+  result?: Publication;
+  onPublished(result: Publication): void;
 }
 
-type Publication = Awaited<ReturnType<CodingApi["publishPr"]>>;
+export type Publication = Awaited<ReturnType<CodingApi["publishPr"]>>;
 
 function PublicationStatus({ result }: { result: Publication }) {
   const { pr_error_code: reason, pr_url: url, pr_created: created } = result;
@@ -35,30 +42,59 @@ function PublicationStatus({ result }: { result: Publication }) {
   </section>;
 }
 
-export function PublishPr({ api, session, onUpdate, baseBranch }: Props) {
+export function PublishPr({ api, session, onUpdate, refresh, baseBranch, loadingBase: loadingSnapshot, disabled, publishing, onPublishing,
+  result, onPublished }: Props) {
   const [error, setError] = useState<unknown>(null);
-  const [publishing, setPublishing] = useState(false);
-  const [result, setResult] = useState<Publication>();
   const draftRequired = session.verification_summary.recommended_pr_draft;
-  const branch = session.branch || `proveryalka/v${session.model_ref.version_number}-${session.coding_session_id.slice(3, 9)}`;
+  const [draft, setDraft] = useState(draftRequired);
+  const [repository, setRepository] = useState("");
+  const remote = session.remote_url ?? repository;
+  const [reviewed, setReviewed] = useState<string | null>(session.publication_revision);
+  const needsReview = reviewed !== session.publication_revision;
+  // Seeing a change invalidates confirmation even if the original tree is later restored.
+  useEffect(() => { if (needsReview) setReviewed(null); }, [needsReview]);
+  const preflight = useRef<AbortController | null>(null);
+  useEffect(() => () => preflight.current?.abort(), []);
+  const noChanges = session.has_unpublished_changes === false;
+  const [customBranch, setCustomBranch] = useState<string>();
+  const [customBase, setCustomBase] = useState<string>();
+  const branch = customBranch ?? session.branch ?? `proveryalka/v${session.model_ref.version_number}-${session.coding_session_id.slice(3, 9)}`;
+  const existing = branch.trim() === session.branch;
+  const loadingBase = loadingSnapshot && !existing;
 
   async function submit(form: HTMLFormElement) {
-    if (publishing || result) return;
+    if (publishing || result || disabled || loadingBase || noChanges || needsReview || preflight.current) return;
+    const ac = new AbortController();
+    preflight.current = ac;
     const values = new FormData(form);
     const field = (name: string) => String(values.get(name) ?? "").trim();
-    setPublishing(true);
+    onPublishing(true);
     setError(null);
     try {
+      // Continuing this particular read would submit the PR after sign-in.
+      const current = await api.getSession(session.coding_session_id, ac.signal, false);
+      if (ac.signal.aborted) return;
+      if (current.status !== "ready" || current.publication_revision !== reviewed || current.has_unpublished_changes === false) {
+        onUpdate(current);
+        if (current.status !== "ready") setError(new Error("Проект занят. Повторите отправку после завершения работы."));
+        return;
+      }
       const published = await api.publishPr(session.coding_session_id, {
+        expected_publication_revision: current.publication_revision,
         remote_url: field("remote"), token: field("token"), branch: field("branch"), base_branch: field("base") || undefined,
-        pr_title: field("title") || undefined, create_pr: true, draft: draftRequired || values.has("draft"),
+        pr_title: field("title") || undefined, create_pr: true, draft: draftRequired || draft,
       });
-      setResult(published);
+      onPublished(published);
       onUpdate(await api.getSession(session.coding_session_id));
     } catch (err) {
       setError(err);
+      if (err instanceof ApiError && (err.code === "PUBLICATION_CHANGED" || err.code === "CODING_TURN_BUSY")) {
+        if (err.code === "PUBLICATION_CHANGED") setReviewed(null);
+        await refresh();
+      }
     } finally {
-      setPublishing(false);
+      preflight.current = null;
+      onPublishing(false);
     }
   }
 
@@ -68,29 +104,42 @@ export function PublishPr({ api, session, onUpdate, baseBranch }: Props) {
       e.preventDefault();
       void submit(e.currentTarget);
     }}>
-      <fieldset disabled={publishing}>
+      <fieldset disabled={publishing || disabled}>
         <legend>Публикация в GitHub или GitLab</legend>
         <label>Репозиторий
-          <input type="url" required name="remote" defaultValue={session.remote_url ?? ""} readOnly={Boolean(session.remote_url)}
+          <input type="url" required name="remote" value={remote} onChange={event => setRepository(event.target.value)} readOnly={Boolean(session.remote_url)}
             placeholder="https://github.com/org/repo" />
         </label>
-        <label>Ветка изменений<input required name="branch" defaultValue={branch} maxLength={100} /></label>
+        <label>Ветка изменений
+          <input required name="branch" value={branch} onChange={event => setCustomBranch(event.target.value)} maxLength={100} />
+        </label>
         <label>Целевая ветка
-          <input name="base" defaultValue={session.branch ? "" : baseBranch ?? ""} maxLength={100}
-            placeholder={session.branch ? "Как при первой публикации" : "Основная ветка репозитория"}/>
+          <input name="base" value={customBase ?? (existing ? "" : baseBranch ?? "")} maxLength={100}
+            onChange={event => setCustomBase(event.target.value)}
+            placeholder={existing ? "Как при первой публикации" : "Основная ветка репозитория"}/>
         </label>
         <label>Заголовок PR/MR <input name="title" placeholder="Необязательно" maxLength={256} /></label>
         <label>Токен с правом записи
-          <input required type="password" autoComplete="off" name="token" minLength={10} placeholder="Не сохраняется"/>
+          <input key={remote} required type="password" autoComplete="off" name="token" minLength={10} placeholder="Не сохраняется"/>
+          <small>При смене репозитория введите токен заново.</small>
         </label>
         <label className="coding-publish__draft">
-          <input name="draft" type="checkbox" disabled={draftRequired} defaultChecked={draftRequired}/>
+          <input name="draft" type="checkbox" disabled={draftRequired} checked={draftRequired || draft}
+            onChange={event => setDraft(event.target.checked)} />
           {!draftRequired ? "Создать черновик PR/MR" : session.approved === false
             ? "Только черновик · версия модели ещё не утверждена"
+            : session.latest_conformance?.verdict === "partial" ? "Только черновик · сверка неполная"
             : "Только черновик · не все проверки пройдены"}
         </label>
-        <button type="submit" className="button button--primary">
-          {publishing ? "Публикация…" : session.pr_url ? "Отправить изменения и обновить PR/MR" : "Отправить изменения и создать PR/MR"}
+        {noChanges ? <p role="status">Изменений для публикации нет.</p> : needsReview && <div role="alert">
+          <p>Проект или результаты проверок изменились. Проверьте код, ветки и режим черновика.</p>
+          <button type="button" className="button" disabled={loadingBase} onClick={() => {
+            setReviewed(session.publication_revision);
+            setError(null);
+          }}>Подтвердить изменения</button>
+        </div>}
+        <button type="submit" className="button button--primary" disabled={loadingBase || noChanges || needsReview}>
+          {loadingBase ? "Ожидание целевой ветки…" : publishing ? "Публикация…" : existing && session.pr_url ? "Отправить изменения и обновить PR/MR" : "Отправить изменения и создать PR/MR"}
         </button>
       </fieldset>
     </form>}

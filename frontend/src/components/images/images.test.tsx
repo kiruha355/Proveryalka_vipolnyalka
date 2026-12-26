@@ -22,6 +22,12 @@ const imageLabel = "Приложить изображение PNG, JPEG или W
 const content = "/api/image.png";
 const crop = { x: 40, y: 20, width: 200, height: 100 };
 
+async function clickAnalysis(name = "Анализировать всё изображение") {
+  const action = screen.getByRole("button", { name });
+  await waitFor(() => expect(action).toBeEnabled());
+  fireEvent.click(action);
+}
+
 beforeEach(() => {
   resetExtensions();
   registerCoreViews();
@@ -113,7 +119,7 @@ it("uploads in an existing chat, analyzes the full image and multiple rectangles
   expect(uploadImage).toHaveBeenCalledWith(image.session_id, file, expect.any(String));
   const dialog = await screen.findByRole("dialog", { name: image.filename });
   expect(within(dialog).getByRole("img", { name: image.filename })).toHaveAttribute("src", content);
-  fireEvent.click(within(dialog).getByRole("button", { name: "Анализировать всё изображение" }));
+  await clickAnalysis();
   await within(dialog).findByText("Подпись стрелки размыта.");
   expect(within(dialog).getByText("Неуверенно распознано")).toBeInTheDocument();
   expect(within(dialog).getByRole("button", { name: "Анализировать всё изображение" })).toBeDisabled();
@@ -128,15 +134,14 @@ it("uploads in an existing chat, analyzes the full image and multiple rectangles
   fireEvent.pointerMove(surface, { pointerId: 1, pointerType: "touch", clientX: 30, clientY: 30 });
   fireEvent.pointerUp(surface, { pointerId: 1, pointerType: "touch", clientX: 30, clientY: 30 });
   expect(within(dialog).getByRole("img", { name: "Выделенная область" })).toHaveStyle({ left: "10%", width: "50%" });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Анализировать область" }));
+  await clickAnalysis("Анализировать область");
   await within(dialog).findByRole("button", { name: "Область 40, 20 · 200 × 100 пкс" });
   expect(within(dialog).getByRole("button", { name: "Анализировать область" })).toBeDisabled();
   expect(analyzeImage).toHaveBeenNthCalledWith(2, image.session_id, image.id, crop, expect.any(String));
 
   fireEvent.pointerDown(surface, { pointerId: 2, pointerType: "mouse", button: 0, clientX: 60, clientY: 50 });
   fireEvent.pointerUp(surface, { pointerId: 2, pointerType: "mouse", clientX: 250, clientY: 140 });
-  expect(within(dialog).getByRole("button", { name: "Анализировать область" })).toBeEnabled();
-  fireEvent.click(within(dialog).getByRole("button", { name: "Анализировать область" }));
+  await clickAnalysis("Анализировать область");
   await within(dialog).findByRole("button", { name: "Область 100, 60 · 300 × 140 пкс" });
   expect(analyzeImage).toHaveBeenNthCalledWith(3, image.session_id, image.id,
     { x: 100, y: 60, width: 300, height: 140 }, expect.any(String));
@@ -187,25 +192,25 @@ it.each([
   const open = await screen.findByRole("button", { name: "Изображения (1)" });
   if (!screen.queryByRole("dialog")) fireEvent.click(open);
   const dialog = () => within(screen.getByRole("dialog", { name: image.filename }));
-  function draw() {
+  async function draw() {
     fireEvent.click(dialog().getByRole("button", { name: "Выделить область" }));
     const surface = dialog().getByRole("group", { name: "Выбор прямоугольной области" });
     vi.spyOn(surface, "getBoundingClientRect").mockReturnValue({ left: 10, top: 20, width: 200, height: 100 } as DOMRect);
     Object.assign(surface, { setPointerCapture: vi.fn() });
     fireEvent.pointerDown(surface, { pointerId: 1, pointerType: "mouse", button: 0, clientX: 30, clientY: 30 });
     fireEvent.pointerUp(surface, { pointerId: 1, pointerType: "mouse", clientX: 130, clientY: 80 });
-    fireEvent.click(dialog().getByRole("button", { name: "Анализировать область" }));
+    await clickAnalysis("Анализировать область");
   }
-  draw();
+  await draw();
   const retry = await dialog().findByRole("button", { name: "Повторить разбор" });
   if (error.status === 401) {
     fireEvent.click(retry);
   } else {
-    fireEvent.click(dialog().getByRole("button", { name: "Анализировать всё изображение" }));
+    await clickAnalysis();
     await dialog().findByText("Разобрано всё изображение");
     fireEvent.click(dialog().getByRole("button", { name: "Закрыть изображение" }));
     fireEvent.click(open);
-    draw();
+    await draw();
   }
   await dialog().findByText("Разобрана область");
   expect(analyzeImage).toHaveBeenNthCalledWith(1, image.session_id, image.id, crop, expect.any(String));
@@ -229,10 +234,10 @@ it("retries a running analysis with its original key after the earlier request c
   render(<Library />);
   const open = await screen.findByRole("button", { name: "Изображения (1)" });
   if (!screen.queryByRole("dialog")) fireEvent.click(open);
-  fireEvent.click(screen.getByRole("button", { name: "Анализировать всё изображение" }));
+  await clickAnalysis();
   fireEvent.click(screen.getByRole("button", { name: "Закрыть изображение" }));
   fireEvent.click(open);
-  fireEvent.click(screen.getByRole("button", { name: "Анализировать всё изображение" }));
+  await clickAnalysis();
   const retry = await screen.findByRole("button", { name: "Повторить разбор" });
   await act(async () => complete(result));
   fireEvent.click(retry);

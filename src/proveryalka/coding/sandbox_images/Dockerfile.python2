@@ -1,0 +1,3 @@
+FROM python:2.7.18-slim-buster
+USER 10001:10001
+WORKDIR /workspace

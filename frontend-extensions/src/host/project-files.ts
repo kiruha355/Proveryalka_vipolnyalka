@@ -18,8 +18,7 @@ export type ProjectFilesSource = {
 };
 
 let source: ProjectFilesSource | null = null;
-const manifests = new Map<string, Generation>();
-const activeGenerations = new Map<string,string>();
+const manifestsByVersion = new Map<string, Generation>();
 let focus: ProjectFocus | null = null;
 const listeners = new Set<() => void>();
 
@@ -32,8 +31,7 @@ const notify = () => {
 export function configureProjectFiles(next: ProjectFilesSource | null): void {
   source = next;
   focus = null;
-  manifests.clear();
-  activeGenerations.clear();
+  manifestsByVersion.clear();
   notify();
 }
 
@@ -41,22 +39,17 @@ export function projectFilesSource(): ProjectFilesSource | null {
   return source;
 }
 
-export function rememberManifest(ref: ProjectRef, manifest: Generation): void {
-  if (manifests.get(ref.projectId) === manifest && activeGenerations.get(manifest.version_id) === ref.projectId) return;
-  activeGenerations.set(manifest.version_id, ref.projectId);
-  manifests.set(ref.projectId, manifest);
+export function rememberManifest(manifest: Generation): void {
+  if (manifestsByVersion.get(manifest.version_id) === manifest) return;
+  manifestsByVersion.set(manifest.version_id, manifest);
   notify();
 }
 
-export function cachedManifest(ref: ProjectRef | null): Generation | null {
-  return ref ? (manifests.get(ref.projectId) ?? null) : null;
-}
 export function manifestForVersion(
   id: string,
   hash: string,
 ): Generation | null {
-  const idOfGeneration=activeGenerations.get(id);
-  const manifest=idOfGeneration ? manifests.get(idOfGeneration) : null;
+  const manifest = manifestsByVersion.get(id);
   return manifest?.spec_hash === hash ? manifest : null;
 }
 

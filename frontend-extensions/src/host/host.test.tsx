@@ -20,16 +20,15 @@ import type {
   HostWorkspaceContext,
 } from "./contract";
 import {
-  cachedManifest,
   configureProjectFiles,
   implementationLinks,
+  manifestForVersion,
   rememberManifest,
 } from "./project-files";
 import {
   DiagramView,
   FilesView,
   IdleSection,
-  ImplementationSection,
   inspectorSections,
   workspaceViews,
 } from "./views";
@@ -74,7 +73,7 @@ function makeContext(overrides: Partial<HostWorkspaceContext> = {}): {
     capabilities: { adapter: "http" },
     versions: [looseVersion(0), looseVersion(1)],
     version: looseVersion(0),
-    checks: [check],
+    propertyResults: new Map(check.results.map(result => [result.property_id, { runId: check.runId, result }])),
     trace: null,
     selection: { versionId: ORDER_VERSIONS[0]!.id, element: null, trace: null },
     ...calls,
@@ -147,11 +146,11 @@ describe("подключение к рабочей области ядра", () 
     render(
       <Host initial={context} onSelect={(element) => selected.push(element)} />,
     );
-    // Своего выбора версии и статуса нет: их показывает ядро.
+    // Версию выбирает ядро. Метка на графе относится к показанной трассе.
     expect(
       screen.queryByRole("combobox", { name: "Версия модели" }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByText(/Нарушено:/)).not.toBeInTheDocument();
+    expect(await screen.findByText("Нарушено: Отменённая заявка не исполняется")).toBeInTheDocument();
 
     const chip = await screen.findByRole("button", {
       name: /Действие «Исполнить»: Cancelled → Executed/,
@@ -196,7 +195,7 @@ describe("подключение к рабочей области ядра", () 
 
   it("состояние описывает карточка под схемой, инспектор ядра закрывается", async () => {
     const selected: Array<HostElementRef | null> = [];
-    const { context } = makeContext({ checks: [] });
+    const { context } = makeContext({ propertyResults: new Map() });
     render(
       <Host initial={context} onSelect={(element) => selected.push(element)} />,
     );
@@ -357,12 +356,9 @@ describe("подключение к рабочей области ядра", () 
 
 describe("файлы проекта в ядре", () => {
   it("связывает настоящие строки генератора с элементом модели", () => {
-    rememberManifest(
-      { projectId: RECORDED_GENERATION.generation_id },
-      RECORDED_GENERATION,
-    );
+    rememberManifest(RECORDED_GENERATION);
     expect(
-      cachedManifest({ projectId: RECORDED_GENERATION.generation_id }),
+      manifestForVersion(RECORDED_GENERATION.version_id, RECORDED_GENERATION.spec_hash),
     ).toBe(RECORDED_GENERATION);
     const links = implementationLinks(RECORDED_GENERATION, {
       kind: "transition",

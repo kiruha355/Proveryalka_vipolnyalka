@@ -191,7 +191,7 @@ export interface VerificationResult {
   version_id: string | null;
   mode: "engine" | "test";
   executed: boolean;
-  engine: { name: string; version: string } | null;
+  engine: { name: string; version: string; compiler_version?: string | null } | null;
   limits: CheckLimits;
   property_id: string;
   status: VerificationStatus;
@@ -203,6 +203,8 @@ export interface VerificationResult {
 }
 
 export interface CheckRun {
+  /** Server check_started time, or the first persisted event if stopped while queued. */
+  started_at?: string | null;
   /** Recorded transcript anchor; absent from live HTTP responses. */
   after_entry_id?: string;
   run: Run;

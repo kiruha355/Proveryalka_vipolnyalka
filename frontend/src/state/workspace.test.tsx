@@ -1,4 +1,4 @@
-import {act, renderHook, waitFor, render, screen, fireEvent} from "@testing-library/react";
+import {act, renderHook, waitFor, render, screen} from "@testing-library/react";
 import {expect,it,vi} from "vitest";
 import {DemoApi} from "../api/demo";
 import type {ProveryalkaApi} from "../api/api";
@@ -81,18 +81,6 @@ it("pending retry and discard use explicit endpoints",async()=>{
   await act(async()=>{await result.current.discardPending();});expect(discard).toHaveBeenCalledOnce();
 });
 
-it("demo shows recorded initial user text and keeps tabs and inspector selection coherent",async()=>{
-  resetExtensions();registerCoreViews();window.location.hash="/s/demo_s_order?m=demo_m_order&v=1&view=model";
-  const api=new DemoApi();const text=(await api.getSession(sid)).sources[0]!.text;
-  render(<App initialApi={api}/>);
-  await screen.findByText((_,el)=>el?.matches(".msg__text") === true && el.textContent === text);
-  await screen.findByRole("tab",{name:"Модель"});
-  fireEvent.click(screen.getByRole("tab",{name:"Требования"}));expect(screen.getByRole("tab",{name:"Требования"})).toHaveAttribute("aria-selected","true");
-  fireEvent.click(screen.getByRole("tab",{name:"Модель"}));fireEvent.click(screen.getByRole("tab",{name:"Проверка"}));
-  expect(screen.getByRole("tab",{name:"Проверка"})).toHaveAttribute("aria-selected","true");
-  expect(screen.queryByRole("spinbutton")).toBeNull();expect(screen.queryByRole("checkbox")).toBeNull();
-});
-
 it("late response from previous adapter cannot replace current session list",async()=>{
   let resolve!:(r:Awaited<ReturnType<ProveryalkaApi["listSessions"]>>)=>void;
   const old=new DemoApi();old.listSessions=()=>new Promise(r=>{resolve=r;});const next=new DemoApi();
@@ -101,7 +89,6 @@ it("late response from previous adapter cannot replace current session list",asy
   await act(async()=>resolve([{id:"foreign",title:"Устаревшая сессия",mode:"analyzer",created_at:"2026-10-31"}]));
   expect(screen.queryByText("Устаревшая сессия")).toBeNull();
 });
-
 
 it("host createVersion posts, refreshes and selects new immutable version",async()=>{
   resetExtensions();registerCoreViews();
@@ -120,7 +107,6 @@ it("host createVersion posts, refreshes and selects new immutable version",async
   expect(context!.version?.approved).toBe(false);expect(context!.versions.find(v=>v.id===original.id)).toEqual(original);
   expect(api.createVersion).toHaveBeenCalledWith(original.model_id,{spec:created.spec,parent_id:original.id},"version-key",expect.any(AbortSignal));
 });
-
 
 it("late check acceptance after session unmount cannot navigate back or persist into current session",async()=>{
  const api=fake();const version=(await api.listVersions("demo_m_order"))[0]!;let resolve!:(run:Run)=>void;

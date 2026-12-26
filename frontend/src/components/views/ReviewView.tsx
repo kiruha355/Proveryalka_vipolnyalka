@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useCore } from "../../app/core";
 import type { WorkspaceViewProps } from "../../app/extensions";
 import type { ElementRef } from "../../app/workspace";
 import { newKey } from "../../api/api";
-import { isAbort } from "../../api/errors";
+import { ApiError, isAbort, requiresSignIn } from "../../api/errors";
 import type { RepositorySnapshot } from "../../api/repositories";
-import type { ModelReview, ReviewFinding } from "../../api/reviews";
+import type { ModelReview, ReviewApi, ReviewFinding } from "../../api/reviews";
 import type { ModelVersion } from "../../api/types";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { repositoryCommit, RepositoryQuote } from "../repositories/RepositoryCitation";
@@ -17,9 +17,19 @@ const KIND: Record<ReviewFinding["kind"], string> = {
   preserved: "Сохраняется", impact: "Изменение", conflict: "Противоречие", coverage: "Границы анализа",
 };
 
-// A review takes minutes; the request keeps running while the user looks at other tabs.
-type PendingReview = { feature: boolean; snapshotId: string; result: Promise<ModelReview> };
-const running = new Map<string, PendingReview>();
+// The signed-in client outlives the review tab. Keep rejections until first shown.
+type PendingReview = {
+  feature?: string;
+  snapshotId: string;
+  requestKey: string;
+  result: Promise<ModelReview>;
+  failure?: "retryable" | "rejected";
+};
+const attempts = new WeakMap<ReviewApi, Map<string, PendingReview>>();
+
+function revealRetry(button: HTMLButtonElement | null) {
+  button?.scrollIntoView({ block: "nearest" });
+}
 
 function snapshotName(item: RepositorySnapshot, snapshots: RepositorySnapshot[]) {
   const project = item.remote_url.replace(/^https?:\/\/[^/]+\//, "").replace(/\.git$/, "");
@@ -57,8 +67,30 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
   const { api, capabilities, session } = context;
   const reviewsApi = api.reviews!;
   const id = useId();
-  const key = `${api.id}:${session.id}:${version.id}`;
-  const [reviews, setReviews] = useState<ModelReview[] | null>(null);
+  const key = `${session.id}:${version.id}`;
+  const pending = attempts.get(reviewsApi) ?? new Map<string, PendingReview>();
+  const current = pending.get(key);
+  const history = useRepositoryLoad(useCallback(signal =>
+    reviewsApi.list(session.id, version.id, signal), [reviewsApi, session.id, version.id]));
+  const [completed, setCompleted] = useState<ModelReview[]>([]);
+  const reviews = useMemo(() => [
+    ...completed, ...(history.data ?? []).filter(saved => !completed.some(item => item.id === saved.id)),
+  ], [completed, history.data]);
+  // A review can finish after this session was reopened with an older source list.
+  const { detail, reloadDetail } = workspace;
+  const requestedSources = useRef(new Set<string>());
+  useEffect(() => {
+    const data = detail.data;
+    if (detail.loading || !data?.linked_source_ids) return;
+    let refresh = false;
+    for (const { source_id: sourceId } of reviews) {
+      if (!sourceId || requestedSources.current.has(sourceId)) continue;
+      if (data.linked_source_ids.includes(sourceId) && data.sources.some(s => s.id === sourceId)) continue;
+      requestedSources.current.add(sourceId);
+      refresh = true;
+    }
+    if (refresh) reloadDetail();
+  }, [detail, reloadDetail, reviews]);
   const repositories = useRepositoryLoad(useCallback(async (signal) => {
     if (!capabilities.repositories || !api.repositories) return [];
     const items = await api.repositories.list(session.id, signal);
@@ -67,14 +99,14 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
   const snapshots = repositories.data ?? [];
   const [chosenId, setChosenId] = useState<string>();
   useEffect(() => setChosenId(undefined), [context.snapshotId]);
-  const snapshotId = running.get(key)?.snapshotId ?? chosenId ?? context.snapshotId
+  const snapshotId = chosenId ?? context.snapshotId
     ?? (snapshots.length === 1 ? snapshots[0]!.id : "");
   const unavailable = Boolean(snapshotId) && !snapshots.some(item => item.id === snapshotId);
   const source = version.spec.sources.some(s => repositoryCommit(s.text)) ? "источники модели" : "ТЗ";
-  const [feature, setFeature] = useState("");
+  const [feature, setFeature] = useState(current?.feature ?? "");
   const [openingProject, setOpeningProject] = useState(false);
   const [busy, setBusy] = useState<"review" | "impact" | "apply" | null>(null);
-  const [error, setError] = useState<{ title: string; cause: unknown } | null>(null);
+  const [error, setError] = useState<{ title: string; cause: unknown; impact?: boolean; applyId?: string } | null>(null);
   const mounted = useRef(true);
 
   const follow = (task: PendingReview) => {
@@ -84,34 +116,37 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
     task.result.then(
       (review) => {
         if (!mounted.current) return;
-        setReviews((items) => [review, ...(items ?? []).filter((item) => item.id !== review.id)]);
+        setCompleted(items => [review, ...items.filter(item => item.id !== review.id)]);
         if (task.feature) setFeature("");
-        workspace.reloadDetail();
       },
-      (cause: unknown) => { if (mounted.current) setError({ title: "Сверка не выполнена", cause }); },
+      (cause: unknown) => {
+        if (!mounted.current) return;
+        if (task.failure === "rejected") pending.delete(key);
+        const title = task.failure === "retryable" ? "Результат сверки не получен" : "Сверка не выполнена";
+        setError({ title, cause, impact: Boolean(task.feature) });
+      },
     ).finally(() => { if (mounted.current) setBusy(null); });
   };
 
   useEffect(() => {
     mounted.current = true;
-    const controller = new AbortController();
-    const fail = (title: string) => (cause: unknown) => { if (!isAbort(cause) && !controller.signal.aborted) setError({ title, cause }); };
-    reviewsApi.list(session.id, version.id, controller.signal).then((items) => {
-      if (!controller.signal.aborted) setReviews((current) => [...(current ?? []).filter((item) => !items.some((saved) => saved.id === item.id)), ...items]);
-    }, fail("Прошлые сверки не загружены"));
-    const task = running.get(key);
-    if (task) follow(task);
-    return () => { mounted.current = false; controller.abort(); };
+    if (current) follow(current);
+    return () => { mounted.current = false; };
   }, []);
 
   const start = (text?: string) => {
-    if (running.has(key)) return;
+    const retry = pending.get(key);
+    if (retry && !retry.failure) return;
+    const requestKey = retry?.failure === "retryable" && retry.snapshotId === snapshotId && retry.feature === text
+      ? retry.requestKey : newKey();
     const result = reviewsApi.create(session.id, version.id,
-      { ...(snapshotId ? { snapshot_id: snapshotId } : {}), ...(text ? { feature: text } : {}) }, newKey());
-    const task = { feature: Boolean(text), snapshotId, result };
-    running.set(key, task);
-    const done = () => { running.delete(key); };
-    result.then(done, done);
+      { ...(snapshotId ? { snapshot_id: snapshotId } : {}), ...(text ? { feature: text } : {}) }, requestKey);
+    const task: PendingReview = { feature: text, snapshotId, requestKey, result };
+    attempts.set(reviewsApi, pending);
+    pending.set(key, task);
+    result.then(() => pending.delete(key), (cause: unknown) => {
+      task.failure = cause instanceof ApiError && (cause.retryable || requiresSignIn(cause)) ? "retryable" : "rejected";
+    });
     follow(task);
   };
 
@@ -121,7 +156,12 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
     try {
       workspace.registerAgentRun(await reviewsApi.apply(session.id, version.id, review.id), review.feature ?? review.summary);
     } catch (cause) {
-      if (mounted.current && !isAbort(cause)) setError({ title: "Новая версия не запущена", cause });
+      if (mounted.current && !isAbort(cause)) {
+        const title = cause instanceof ApiError && cause.retryable
+          ? "Не удалось подтвердить запуск. Можно повторить запрос."
+          : "Новая версия не запущена";
+        setError({ title, cause, applyId: review.id });
+      }
     } finally {
       if (mounted.current) setBusy(null);
     }
@@ -131,10 +171,11 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
     : workspace.activeAgentRun || workspace.send.sending ? "Дождитесь ответа агента в чате."
       : workspace.history?.pending || workspace.send.outbox ? "Завершите или отмените сообщение в чате." : null;
   const disabled = busy !== null || blocked !== null || unavailable || repositories.loading;
+  const notice = error && <ErrorNotice error={error.cause} title={error.title} />;
 
   return (
     <div className="view review-view">
-      {error && <ErrorNotice error={error.cause} title={error.title} />}
+      {!error?.applyId && notice}
       {blocked && <p role="status">{blocked}</p>}
       {repositories.error !== null && <ErrorNotice error={repositories.error} title="Снимки проекта не загружены"
         action={<button type="button" className="button button--small" onClick={repositories.reload}>Повторить</button>} />}
@@ -177,7 +218,7 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
         </div>}
       </section>
       {snapshotId && !unavailable && (
-        <details className="model-section review__impact" open={busy === "impact" || !reviews?.length}>
+        <details className="model-section review__impact" open={busy === "impact" || error?.impact || !reviews.length}>
           <summary>Что затронет новая функция</summary>
           <form className="review-form" onSubmit={(event) => { event.preventDefault(); if (feature.trim() && !disabled) start(feature.trim()); }}>
             <label className="review-field" htmlFor={`${id}-feature`}>Описание функции *
@@ -189,8 +230,10 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
           {busy === "impact" && <QuietStatus busy>Агент ищет затронутые правила и код</QuietStatus>}
         </details>
       )}
-      {reviews === null && !error && <QuietStatus busy>Загрузка прошлых сверок</QuietStatus>}
-      {reviews?.map(review => {
+      {history.error !== null && <ErrorNotice error={history.error} title="Прошлые сверки не загружены"
+        action={<button type="button" className="button button--small" onClick={history.reload}>Повторить</button>} />}
+      {history.loading && !reviews.length && <QuietStatus busy>Загрузка прошлых сверок</QuietStatus>}
+      {reviews.map(review => {
         const commit = reviewSource(review, snapshots);
         const withCode = Boolean(review.source_id || review.snapshot_id);
         return (
@@ -231,10 +274,13 @@ function VersionReviews({ context, version }: WorkspaceViewProps & { version: Mo
                 );
               })}
             </ul>
-            {review.mode === "impact" && (
+            {review.mode === "impact" && <>
+              {error?.applyId === review.id ? notice :
+                <p>Замечания войдут в новую версию. Утвердить её можно отдельно{context.capabilities.coding && " во вкладке «Код»"}.</p>}
               <button type="button" className="button button--primary" disabled={busy !== null || blocked !== null}
+                ref={error?.applyId === review.id ? revealRetry : undefined}
                 onClick={() => void apply(review)}>Согласовать и построить новую версию</button>
-            )}
+            </>}
           </article>
         );
       })}

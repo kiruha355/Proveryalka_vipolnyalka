@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, type FormEvent } from "react";
+import { describeCode } from "../../api/errors";
 import type { GitConnection, GitConnectionsApi } from "../../api/repositories";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { useRepositoryLoad } from "./useRepositoryLoad";
@@ -63,9 +64,14 @@ export function GitConnections({ api, initialRemote, fixedRemote, onCreated, onB
     {list.data && list.data.length > 0 && <ul className="git-connections">
       {list.data.map(connection => <li key={connection.id}>
         <strong>{connection.remote_url}</strong>
-        <p className="small muted">{STATE[connection.state]} · до {time(connection.expires_at)}</p>
-        {connection.last_checked_at !== null && <p className={`small ${connection.last_error ? "warn-text" : "muted"}`}>
-          {connection.last_error ? `Доступ не подтверждён · ${connection.last_error}` : "Доступ подтверждён"} · {time(connection.last_checked_at)}
+        <p className="small muted">
+          {STATE[connection.state]}
+          {connection.state === "active" && ` · до ${time(connection.expires_at)}`}
+          {connection.state === "expired" && ` · ${time(connection.expires_at)}`}
+        </p>
+        {connection.state === "active" && connection.last_checked_at !== null && <p className={`small ${connection.last_error ? "warn-text" : "muted"}`}>
+          {connection.last_error ? "Доступ не подтверждён" : "Доступ подтверждён"} · {time(connection.last_checked_at)}
+          {connection.last_error && <><br />{describeCode(connection.last_error) ?? "Повторите проверку позже."}</>}
         </p>}
         {connection.state !== "revoked" && <div className="repository-actions">
           <button type="button" className="button button--small" disabled={busy || connection.state !== "active"} onClick={() =>

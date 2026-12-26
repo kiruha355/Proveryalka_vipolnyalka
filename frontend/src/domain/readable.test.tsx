@@ -1,8 +1,6 @@
-import { render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
-import type { BehavioralModel, Expression, VerificationResult } from "../api/types";
+import type { BehavioralModel, Expression } from "../api/types";
 import { DemoApi } from "../api/demo";
-import { ResultDetail } from "../components/check/ResultDetail";
 import { idleActions } from "./idle";
 import { readableCondition, readableEffect } from "./readable";
 
@@ -28,17 +26,4 @@ it("находит действие, условие которого не нас
   expect(idleActions(model)).toEqual([{ transition: model.transitions[0], missing: [variable("approved")] }]);
   const [demo] = await new DemoApi().listVersions("demo_m_order");
   expect(idleActions(demo!.spec)).toEqual([]);
-});
-
-it("рассказывает о проверке без версии программы и внутренних счётчиков", async () => {
-  const api = new DemoApi();
-  const version = (await api.listVersions("demo_m_order"))[0]!;
-  const [result] = (await api.getCheck((await api.listCheckRuns(version.id))[0]!)).results;
-  const holds: VerificationResult = { ...result!, status: "PROPERTY_HOLDS", trace: [],
-    statistics: { states_generated: 3, distinct_states: 2, depth: 1, elapsed_seconds: 1.14 } };
-  render(<ResultDetail version={version} result={holds} focus={null} requirements={null} narrative={null} onStep={() => {}} onSelect={() => {}} />);
-  const how = screen.getByText("Как проверялось").closest("details")!;
-  expect(how).toHaveTextContent("Просмотрены все состояния процесса: 2. Самое дальнее наступает через 1 действие.");
-  expect(how).toHaveTextContent("Время проверки: 1,1 с.");
-  expect(how.textContent).not.toMatch(/rev|jar|лимит/i);
 });

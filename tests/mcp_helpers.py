@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 
+from anyio import fail_after
 from fastapi import FastAPI
 import pytest
 import uvicorn
@@ -55,7 +56,7 @@ async def running(tmp_path, *, policy_changes=None, real_tlc=False, sandbox=None
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
     task = asyncio.create_task(server.serve(sockets=[sock]))
     try:
-        async with asyncio.timeout(10):
+        with fail_after(10):
             while not server.started:
                 if task.done():
                     await task

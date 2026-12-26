@@ -34,7 +34,7 @@ def expression_type(expression, variables, depth=0, path=""):
         return value_type(expression.value)
     if isinstance(expression, VariableExpression):
         if expression.name not in variables:
-            raise ModelPathError(path, f"Неизвестная переменная: {expression.name}")
+            raise ModelPathError(path, f"Неизвестная переменная: {expression.name}. Укажите id из variables.")
         return domain_type(variables[expression.name].domain)
     if isinstance(expression, UnaryExpression):
         expected = "boolean" if expression.op == "not" else "integer"
@@ -96,7 +96,8 @@ def validate_elements(variables, transitions, properties, requirement_ids):
         for index, effect in enumerate(transition.effects):
             where = f"{path}.effects[{index}]"
             if effect.variable not in known:
-                raise ModelPathError(f"{where}.variable", f"Неизвестная переменная присваивания: {effect.variable}")
+                raise ModelPathError(f"{where}.variable", f"Неизвестная переменная присваивания: {effect.variable}. "
+                                                           "Укажите id из variables.")
             domain = known[effect.variable].domain
             require_type(expression_type(effect.value, known, path=f"{where}.value"), domain_type(domain), f"{where}.value")
             if domain is not None and isinstance(effect.value, LiteralExpression) and not contains(domain, effect.value.value):

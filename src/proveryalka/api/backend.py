@@ -1,8 +1,9 @@
 import asyncio
 import logging
 import json
+import threading
 from fastapi.responses import StreamingResponse
-from .analyst import run_analyst
+from .analyst import last_impact_attempt, prepare_turn, run_analyst
 from ..services import ServiceError
 
 from ..checker import TLCChecker
@@ -42,6 +43,10 @@ class ApplicationBackend(SQLiteBackend):
         self.artifacts = ArtifactAPI(store, settings.artifacts_path)
         self.loop = None
         self.tasks = {}
+        self.cancellable = set()
+        # FastAPI dispatches synchronous requests on separate threads. A decision to
+        # retry or discard must still refer to the same turn when it is committed.
+        self.turn_lock = threading.Lock()
         self.review_sessions = set()
         self.analyst = analyst or run_analyst
         self.explainer = explainer
@@ -71,14 +76,19 @@ class ApplicationBackend(SQLiteBackend):
         with self.store.transaction() as connection:
             row = self.store._run(connection, run_id)
         try:
+            # A request to cancel can precede the task's first step. Never
+            # cancel a coroutine before its finally block is installed.
+            if row["state"] != "queued":
+                return
+            self.cancellable.add(run_id)
             async with self.semaphores[row["kind"]]:
-                if self.store.get_run(run_id)["state"] == "cancelling":
-                    return
                 await self.execute_unbounded(run_id)
         except asyncio.CancelledError:
             # TLC's cancellation handler terminates child processes before returning here.
+            self.cancellable.discard(run_id)
             await asyncio.to_thread(self.store.fail_run, run_id, "CANCELLED")
         finally:
+            self.cancellable.discard(run_id)
             if row["kind"] == "agent":
                 await asyncio.to_thread(self.release_cancelled_turn, row["session_id"], run_id)
             await asyncio.to_thread(self.store.finalize_events, run_id)
@@ -90,19 +100,21 @@ class ApplicationBackend(SQLiteBackend):
         if run["state"] not in ("cancelling", "cancelled") or run["error_code"] != "CANCELLED":
             return
         from .file_dialogue import pending_file, marker
-        file_pending = pending_file(self.store, session_id)
-        if file_pending:
-            self.store.append_messages(session_id, [marker({"kind": "discarded", "turn_id": file_pending["turn_id"]})])
-        if find_pending(self.store.history(session_id)) is not None:
-            self.store.append_messages(session_id, [CANCELLED_MARK])
+        with self.turn_lock:
+            file_pending = pending_file(self.store, session_id, include_cancelled=True)
+            if file_pending and file_pending["run_id"] == run_id:
+                self.store.append_messages(session_id, [marker({"kind": "discarded", "turn_id": file_pending["turn_id"]})])
+            pending = find_pending(self.store.history(session_id))
+            if pending and pending.run_id == run_id:
+                self.store.append_messages(session_id, [CANCELLED_MARK])
 
     def stop(self, run_id):
         self.checker.cancel(run_id)
-        task = self.tasks.get(run_id)
-        if task is not None and not task.done():
-            # Let newly scheduled coroutines enter their try/finally first.
-            self.loop.call_soon(task.cancel)
-        elif task is None:
+        # A second cancel (or shutdown) must not interrupt cleanup.
+        if run_id in self.cancellable:
+            self.cancellable.remove(run_id)
+            self.tasks[run_id].cancel()
+        elif run_id not in self.tasks:
             self.store.finalize_events(run_id)
 
     async def execute_unbounded(self, run_id):
@@ -115,17 +127,6 @@ class ApplicationBackend(SQLiteBackend):
         else:
             await self.execute_check(run_id)
 
-    def save_version(self, session_id, behavior, run_id, parent_id=None):
-        parent = self.store.session_version(session_id, parent_id) if parent_id else None
-        model_id = parent["model_id"] if parent else self.store.create_model(
-            session_id, {"name": "Analyst model"}, "analyst-model",
-        )["id"]
-        spec = behavior.model_dump(mode="json")
-        latest = parent or self.store.latest_version(model_id)
-        if latest is not None and latest["spec_hash"] == spec_hash(behavior):
-            return latest, False
-        return self.store.create_version(model_id, {"spec": spec, "parent_id": parent_id}, run_id), True
-
     async def execute_agent(self, run_id):
         row = await asyncio.to_thread(self.store.claim_run, run_id)
         if row is None:
@@ -137,60 +138,40 @@ class ApplicationBackend(SQLiteBackend):
             with observe_activity(record_activity):
                 await self.execute_agent_turn(run_id, row)
         except Exception as error:
-            code = "RUN_TIMEOUT" if isinstance(error, TimeoutError) else getattr(error, "code", "AGENT_FAILED")
+            code = "RUN_TIMEOUT" if isinstance(error, (asyncio.TimeoutError, TimeoutError)) else getattr(error, "code", "AGENT_FAILED")
             logger.error("agent_failed run_id=%s session_id=%s code=%s",run_id,row["session_id"],code)
             await asyncio.to_thread(self.store.fail_run, run_id, code)
 
-    async def agent_answer_ready(self, run_id, session_id, after_sequence):
-        from .history import dialogue_entries
-        entries = dialogue_entries(await asyncio.to_thread(self.store.history_rows, session_id), render_turn)
-        reply = next((entry for entry in reversed(entries) if entry["kind"] == "assistant" and entry["sequence"] > after_sequence), None)
-        from ..agent.activity import activity
-        await activity("answer_ready", **({"reply_entry_id": reply["id"]} if reply else {}))
-
     async def execute_agent_turn(self, run_id, row):
         from ..agent.activity import activity
-        previous_rows = await asyncio.to_thread(self.store.history_rows, row["session_id"])
-        after_sequence = previous_rows[-1]["sequence"] if previous_rows else 0
-        body = json.loads(row["request_json"])
-        body["source_key"] = run_id
-        body["run_id"] = run_id
+        from ..agent.dialogue import dialogue_message
         from .file_dialogue import discuss_file, pending_file
-        if body.get("file_context") or (body.get("retry_pending") and pending_file(self.store, row["session_id"])):
-            context, text = await asyncio.wait_for(discuss_file(self.store, row["session_id"], body), timeout=self.settings.agent_timeout_seconds)
-            await asyncio.to_thread(self.store.event, run_id, "message_delta", {"text": text})
-            await self.agent_answer_ready(run_id, row["session_id"], after_sequence)
-            await asyncio.to_thread(self.store.complete_agent, run_id, context["version_id"])
-            return
-        state = await asyncio.wait_for(self.analyst(self.store, row["session_id"], body), timeout=self.settings.agent_timeout_seconds)
-        await activity("saving")
-        await asyncio.to_thread(self.store.save_dialogue_sources, row["session_id"], state.sources)
-        version, changed = None, False
-        if state.analysis.behavior is not None:
-            version, changed = await asyncio.to_thread(
-                self.save_version, row["session_id"], state.analysis.behavior, run_id, getattr(state, "base_version_id", None),
+
+        sid = row["session_id"]
+        body = json.loads(row["request_json"])
+        body["source_key"] = body["run_id"] = run_id
+        if body.get("file_context") or (body.get("retry_pending") and pending_file(self.store, sid)):
+            context, text, reply = await asyncio.wait_for(
+                discuss_file(self.store, sid, body), timeout=self.settings.agent_timeout_seconds,
             )
-            if hasattr(state, "base_version_id"):
-                await asyncio.to_thread(self.store.append_messages, row["session_id"], [
-                    {"role": "assistant", "content": json.dumps({"analyst_version": version["id"]})},
-                ])
-        await asyncio.to_thread(self.store.event, run_id, "dialogue_updated", {
-            "status": state.status, "round": getattr(state, "round", None),
-            "open_question_ids": [question.id for question in state.pending_questions],
-            "version_id": version["id"] if version else None,
-        })
-        for question in state.pending_questions:
-            await asyncio.to_thread(self.store.event, run_id, "clarification_requested", question.model_dump(mode="json"))
-        if version is not None:
-            await asyncio.to_thread(self.store.event, run_id, "model_proposed", {
-                "model_id": version["model_id"], "version_id": version["id"], "number": version["number"],
-                "spec_hash": version["spec_hash"], "changed": changed,
-            })
-        # The analyst returns a complete structured turn, not token streaming.
+            await asyncio.to_thread(self.store.complete_agent, run_id, text, reply, version_id=context["version_id"])
+            return
+
+        if self.analyst is not run_analyst:
+            previous_rows = await asyncio.to_thread(self.store.history_rows, sid)
+            after = previous_rows[-1]["sequence"] if previous_rows else 0
+        state = await asyncio.wait_for(self.analyst(self.store, sid, body), timeout=self.settings.agent_timeout_seconds)
+        await activity("saving")
         text = getattr(state, "reply", None) or render_turn(state)
-        await asyncio.to_thread(self.store.event, run_id, "message_delta", {"text": text})
-        await self.agent_answer_ready(run_id, row["session_id"], after_sequence)
-        await asyncio.to_thread(self.store.complete_agent, run_id, version["id"] if version else None)
+        reply = reply_id = None
+        if self.analyst is run_analyst:
+            reply = dialogue_message(state)
+        else:
+            # Custom analysts own their history. Link their existing answer.
+            from .history import dialogue_entries
+            entries = dialogue_entries(await asyncio.to_thread(self.store.history_rows, sid), render_turn)
+            reply_id = next((e["id"] for e in reversed(entries) if e["kind"] == "assistant" and e["sequence"] > after), None)
+        await asyncio.to_thread(self.store.complete_agent, run_id, text, reply, state=state, reply_id=reply_id)
 
     def stream(self, run_id, after):
         self.store.events(run_id, after)  # Validate before sending HTTP headers.
@@ -221,7 +202,7 @@ class ApplicationBackend(SQLiteBackend):
             self.store.append_messages(session_id, [{"role": "assistant", "content": json.dumps(
                 {"analyst_verification": outcome.model_dump(mode="json")}, ensure_ascii=False)}])
         except Exception:
-            # Отчёт и объяснение уже сохранены в runs; без записи в историю теряется только контекст диалога.
+            # Отчёт и объяснение уже сохранены в runs, откуда их получит аналитик.
             logger.error("verification_history_failed session_id=%s check_id=%s", session_id, outcome.check_id)
 
     async def execute_check(self, run_id):
@@ -240,7 +221,8 @@ class ApplicationBackend(SQLiteBackend):
                 await asyncio.to_thread(self.store.fail_run, run_id, "INVALID_CHECKER_RESULT")
                 return
             # Отчёт сохраняется до любого вызова LLM; сбой объяснения его не отменяет.
-            await asyncio.to_thread(self.store.finish_check, run_id, report, result.directory is not None)
+            if not await asyncio.to_thread(self.store.finish_check, run_id, report, result.directory is not None):
+                return
             from ..agent.verification import VerificationOutcome
             outcome = VerificationOutcome(request=request, report=report, explanation=None, check_id=run_id)
             await asyncio.to_thread(self.remember_report, row["session_id"], outcome)
@@ -287,13 +269,14 @@ class ApplicationBackend(SQLiteBackend):
             await asyncio.to_thread(self.remember_report, row["session_id"], outcome)
             await asyncio.to_thread(self.store.event, run_id, "explanation_ready", {"check_run_id": check["run_id"], "version_id": check["version_id"], "narrative": data})
         except Exception as error:
-            code = "RUN_TIMEOUT" if isinstance(error, TimeoutError) else getattr(error, "code", "EXPLANATION_FAILED")
+            code = "RUN_TIMEOUT" if isinstance(error, (asyncio.TimeoutError, TimeoutError)) else getattr(error, "code", "EXPLANATION_FAILED")
             logger.error("explanation_failed run_id=%s code=%s", run_id, code)
             await asyncio.to_thread(self.store.fail_run, run_id, code)
 
     async def close(self):
         # Stop the actual tool before waiting for persistence and loop shutdown.
         self.closing = True
+        await asyncio.sleep(0)  # Drain schedule callbacks for requests already accepted.
         for run_id in list(self.tasks):
             # Не пользовательская отмена: незавершённый ход остаётся доступным для повтора.
             self.store.request_cancel(run_id, "SERVER_SHUTDOWN")
@@ -344,11 +327,17 @@ class ApplicationBackend(SQLiteBackend):
                 analysis=state.analysis.model_dump(mode="json"),
                 model=model,
             )
-        if pending is None:
-            # Explicit cancellation may already be durable before its history marker.
-            for entry in view["entries"]:
-                if entry.get("status") == "pending" and not (entry.get("file_context") and file_pending and entry["id"] == file_pending["turn_id"]):
-                    entry["status"] = "discarded"
+        # Explicit cancellation may be durable even if the server stopped
+        # before the corresponding history marker was written.
+        for entry in view["entries"]:
+            if entry.get("status") != "pending":
+                continue
+            if entry.get("file_context"):
+                current = file_pending and entry["id"] == file_pending["turn_id"]
+            else:
+                current = pending and entry.get("source_id") == pending.source.id
+            if not current:
+                entry["status"] = "discarded"
         if pending is not None:
             run = self.store.get_run(pending.run_id) if pending.run_id else None
             view["pending"] = {"source_id": pending.source.id, "text": pending.source.text, "question_id": pending.question_id,
@@ -363,54 +352,78 @@ class ApplicationBackend(SQLiteBackend):
         text = body.get("text")
         if text is not None and (not text.strip() or len(text) > self.settings.max_input_chars):
             raise ServiceError(422, "INPUT_LIMIT", "Message is empty or exceeds configured input limit")
-        if self.store.idempotent_response(f"agent:{session_id}", key, body) is None:
-            if self.store.active_agent_run(session_id) is not None:
-                raise ServiceError(409, "SESSION_BUSY", "An agent run is already active in this session")
-            state, pending = self.dialogue_items(session_id, repair=True)
-            base_version = None
-            if body.get("base_version_id"):
-                base_version = self.store.session_version(session_id, body["base_version_id"])
-            same_branch = (state is not None and (base_version is None or state.base_version_id == base_version["id"]
-                           or (state.analysis.behavior is not None and spec_hash(state.analysis.behavior) == base_version["spec_hash"])))
-            question_id = body.get("question_id")
-            if question_id and (not same_branch or all(question.id != question_id for question in state.pending_questions)):
-                raise ServiceError(422, "UNKNOWN_QUESTION", "question_id is not an open question of the selected version")
-            from .file_dialogue import pending_file, resolve_file
-            if pending_file(self.store, session_id):
-                raise ServiceError(409, "PENDING_MESSAGE", "Retry or discard the unfinished file discussion")
-            if body.get("file_context"):
-                if pending is not None:
-                    raise ServiceError(409, "PENDING_MESSAGE", "Finish the pending business message first")
-                resolve_file(self.store, session_id, body["file_context"])
-            elif pending is not None:
-                if (body.get("source_id") is not None or pending.source.text != text
-                        or body.get("question_id") != pending.question_id or body.get("base_version_id") != pending.base_version_id):
-                    raise ServiceError(409, "PENDING_MESSAGE", "Retry or discard the unfinished message before sending a new one")
-            elif same_branch and state.status == "limit_reached":
-                raise ServiceError(409, "CLARIFICATION_LIMIT", "The clarification round limit is reached; start a new session")
-            elif body.get("source_id") is not None:
-                existing_sources = [source.id for source in state.sources] if same_branch else [
-                    source["id"] for source in (base_version["spec"]["sources"] if base_version else [])
-                ]
-                if body["source_id"] in existing_sources and text is None:
-                    raise ServiceError(409, "SOURCE_ALREADY_ANALYZED", "This source is already in the dialogue")
-                self.store.get_source(session_id, body["source_id"])
-        run = self.store.create_agent_run(session_id, body, key)
+        if replay := self.store.idempotent_response(f"agent:{session_id}", key, body):
+            review_id = body.get("impact_review_id")
+            if not review_id or self.store.get_run(replay["run_id"])["state"] not in ("failed", "cancelled"):
+                return replay
+            # /apply has a server-generated key per proposal. A new attempt starts
+            # only after explicit cancellation or discard, never on a lost response.
+            run_id, discarded = last_impact_attempt(self.store.history(session_id), review_id)
+            last = self.store.get_run(run_id or replay["run_id"])
+            if not discarded and not (last["state"] == "cancelled" and last["error_code"] == "CANCELLED"):
+                return last
+            key = f"{key}:{last['run_id']}"
+        if self.store.active_agent_run(session_id) is not None:
+            raise ServiceError(409, "SESSION_BUSY", "An agent run is already active in this session")
+        state, pending = self.dialogue_items(session_id, repair=True)
+        base_version = None
+        if body.get("base_version_id"):
+            base_version = self.store.session_version(session_id, body["base_version_id"])
+        same_branch = (state is not None and (base_version is None or state.base_version_id == base_version["id"]
+                       or (state.analysis.behavior is not None and spec_hash(state.analysis.behavior) == base_version["spec_hash"])))
+        question_id = body.get("question_id")
+        if question_id and (not same_branch or all(question.id != question_id for question in state.pending_questions)):
+            raise ServiceError(422, "UNKNOWN_QUESTION", "question_id is not an open question of the selected version")
+        from .file_dialogue import marker, pending_file, resolve_file
+        if pending_file(self.store, session_id):
+            raise ServiceError(409, "PENDING_MESSAGE", "Retry or discard the unfinished file discussion")
+        source = None
+        if body.get("file_context"):
+            if pending is not None:
+                raise ServiceError(409, "PENDING_MESSAGE", "Finish the pending business message first")
+            context, _ = resolve_file(self.store, session_id, body["file_context"])
+            def file_input(run_id):
+                return [marker({"kind": "user", "turn_id": run_id, "run_id": run_id, "text": text, "file_context": context})]
+            return self._enqueue(session_id, body, key, file_input)
+        elif pending is not None:
+            if (body.get("source_id") is not None or pending.source.text != text
+                    or body.get("question_id") != pending.question_id or body.get("base_version_id") != pending.base_version_id):
+                raise ServiceError(409, "PENDING_MESSAGE", "Retry or discard the unfinished message before sending a new one")
+        elif same_branch and state.status == "limit_reached":
+            raise ServiceError(409, "CLARIFICATION_LIMIT", "The clarification round limit is reached; start a new session")
+        elif body.get("source_id") is not None:
+            existing_sources = [source.id for source in state.sources] if same_branch else [
+                source["id"] for source in (base_version["spec"]["sources"] if base_version else [])
+            ]
+            if body["source_id"] in existing_sources and text is None:
+                raise ServiceError(409, "SOURCE_ALREADY_ANALYZED", "This source is already in the dialogue")
+            source = self.store.get_source(session_id, body["source_id"])
+        # A custom analyst owns its own history. The built-in analyst resumes
+        # the turn persisted atomically with the run, even after a restart.
+        if self.analyst is not run_analyst:
+            return self._enqueue(session_id, body, key)
+        turn = pending or prepare_turn(self.store, session_id, body, state, base_version, source)
+        return self._enqueue(session_id, body, key, lambda rid: turn.model_copy(update={"run_id": rid}).messages(retry=bool(pending)))
+
+    def _enqueue(self, session_id, body, key, input_items=None):
+        run = self.store.create_agent_run(session_id, body, key, input_items=input_items)
         self.loop.call_soon_threadsafe(self.schedule, run["run_id"])
         return run
 
     def retry_pending(self, session_id, key):
         body = {"retry_pending": True}
-        if self.store.idempotent_response(f"agent:{session_id}", key, body) is None:
-            if self.store.active_agent_run(session_id) is not None:
-                raise ServiceError(409, "SESSION_BUSY", "An agent run is already active in this session")
-            _, pending = self.dialogue_items(session_id, repair=True)
-            from .file_dialogue import pending_file
-            if pending is None and pending_file(self.store, session_id) is None:
-                raise ServiceError(409, "NO_PENDING", "There is no unfinished message to retry")
-        run = self.store.create_agent_run(session_id, body, key)
-        self.loop.call_soon_threadsafe(self.schedule, run["run_id"])
-        return run
+        if replay := self.store.idempotent_response(f"agent:{session_id}", key, body):
+            return replay
+        if self.store.active_agent_run(session_id) is not None:
+            raise ServiceError(409, "SESSION_BUSY", "An agent run is already active in this session")
+        _, pending = self.dialogue_items(session_id, repair=True)
+        if pending:
+            return self._enqueue(session_id, body, key, lambda rid: pending.model_copy(update={"run_id": rid}).messages(retry=True))
+        from .file_dialogue import marker, pending_file
+        file = pending_file(self.store, session_id)
+        if not file:
+            raise ServiceError(409, "NO_PENDING", "There is no unfinished message to retry")
+        return self._enqueue(session_id, body, key, lambda rid: [marker({"kind": "retry", "turn_id": file["turn_id"], "run_id": rid})])
 
     def discard_pending(self, session_id):
         if self.store.active_agent_run(session_id) is not None:
@@ -423,13 +436,13 @@ class ApplicationBackend(SQLiteBackend):
         if file_pending: self.store.append_messages(session_id, [marker({"kind": "discarded", "turn_id": file_pending["turn_id"]})])
         return self.get_dialogue(session_id)
 
-    def create_document(self, session_id, filename, data, key):
-        text, document = extract_document(filename, data, self.settings.max_document_bytes, self.settings.max_input_chars)
-        return self.store.create_document(session_id, document, text, key)
+    def create_document(self, session_id, filename, data, key, charset=None):
+        text, document = extract_document(filename, data, self.settings.max_document_bytes, self.settings.max_input_chars, charset=charset)
+        return self.store.create_document(session_id, document, text, key, charset=charset)
 
-    def create_session_from_document(self, title, filename, data, key):
-        text, document = extract_document(filename, data, self.settings.max_document_bytes, self.settings.max_input_chars)
-        return self.store.create_session_from_document(title, document, text, key)
+    def create_session_from_document(self, title, filename, data, key, charset=None):
+        text, document = extract_document(filename, data, self.settings.max_document_bytes, self.settings.max_input_chars, charset=charset)
+        return self.store.create_session_from_document(title, document, text, key, charset=charset)
 
     def call(self, operation, **arguments):
         if operation == "delete_session":
@@ -451,7 +464,10 @@ class ApplicationBackend(SQLiteBackend):
             if run["state"] == "cancelling":
                 self.loop.call_soon_threadsafe(self.stop, run["run_id"])
             return run
-        if operation in ("send_message", "retry_pending", "discard_pending", "get_dialogue", "create_document", "create_session_from_document"):
+        if operation in ("send_message", "retry_pending", "discard_pending"):
+            with self.turn_lock:
+                return getattr(self, operation)(**arguments)
+        if operation in ("get_dialogue", "create_document", "create_session_from_document"):
             return getattr(self, operation)(**arguments)
         if operation == "events":
             return self.stream(**arguments)

@@ -8,6 +8,7 @@ import { CoreContext, type CoreActions } from "../app/core";
 import { workspaceViews } from "../app/extensions";
 import { formatRoute, parseRoute, type Route } from "../app/route";
 import { WorkspaceContext, type ElementRef, type TraceFocus, type WorkspaceContextValue } from "../app/workspace";
+import { legacyConfigCollision } from "../domain/checkHistory";
 import { indexRequirements } from "../domain/requirements";
 import { traceRole } from "../domain/status";
 import { buildSteps, focusIndex } from "../domain/trace";
@@ -26,7 +27,6 @@ interface Props {
   api: ProveryalkaApi;
   capabilities: ApiCapabilities;
   sessionId: string;
-  resume?: number;
   listed: Session | undefined;
   route: Route;
   navigate(route: Route, options?: { replace?: boolean }): void;
@@ -85,7 +85,8 @@ export function resolveTrace(version: ModelVersion | null, checks: WorkspaceCont
   const check = checks.find((c) => c.runId === route.check);
   // Only a result produced for this exact version and model hash is shown as its trace.
   const result = check?.results?.find((r) => r.property_id === route.property && r.version_id === version.id && r.spec_hash === version.spec_hash);
-  if (!check || !result) return null;
+  // Keep the archived report addressable, but never project an ambiguous trace onto this model.
+  if (!check || !result || legacyConfigCollision(result, version)) return null;
   const property = version.spec.properties.find((p) => p.id === result.property_id);
   const role = traceRole(result, property?.kind);
   const steps = buildSteps(result, version.spec, property);
@@ -95,7 +96,7 @@ export function resolveTrace(version: ModelVersion | null, checks: WorkspaceCont
   return { check, result, property, role, steps, step, focus };
 }
 
-export function SessionView({ api, capabilities, sessionId, resume, listed, route, navigate, onReturnToChats }: Props) {
+export function SessionView({ api, capabilities, sessionId, listed, route, navigate, onReturnToChats }: Props) {
   const chatPane = usePaneWidth("proveryalka:chat-width", .36, 250, 390, .65);
   const lifetime = useRef(new AbortController());
   useEffect(() => {const controller = new AbortController(); lifetime.current = controller; return () => controller.abort();}, []);
@@ -103,7 +104,7 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
   routeRef.current = route;
   const automaticReportLocation = useRef<string | null>(null);
   const [pane, setPane] = useState<"chat" | "workspace">(() =>
-    route.check || route.modelId || route.version !== undefined ? "workspace" : "chat",
+    route.view || route.check || route.modelId || route.version !== undefined ? "workspace" : "chat",
   );
   const [element, setElement] = useState<ElementRef | null>(null);
   const [requestedFile, setRequestedFile] = useState<FileContextRef | null>(null);
@@ -144,8 +145,11 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
   }, [go]);
 
   const workspace = useSessionWorkspace({
-    api, capabilities, sessionId, resume,
-    onModelProposed: (proposal) => { setElement(null); go({ modelId: proposal.model_id, version: proposal.number, check: undefined, property: undefined, step: undefined }); },
+    api, capabilities, sessionId,
+    onModelProposed: (proposal) => {
+      setElement(null);
+      go({ modelId: proposal.model_id, version: proposal.number, check: undefined, property: undefined, step: undefined }, true);
+    },
   });
   const sourceDetail = workspace.detail.data;
   const imageSourceIds = useMemo(() => {
@@ -183,6 +187,7 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
     return resolveVersionState(route, workspace.models, workspace.versions);
   }, [route, workspace.models, workspace.versions, linkedVersion, missingLinkedVersion]);
   const version = versionState.version;
+  useEffect(() => workspace.watchApproval(version), [workspace.watchApproval, version?.id, version?.approved]);
   const hasCoding = Boolean(version && capabilities.coding && api.coding);
   const codeChat = hasCoding && (route.chat ? route.chat === "code" : route.view === "coding");
   const showChat = useCallback((chat: "code" | "tz") => {
@@ -219,8 +224,8 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
       automaticReportLocation.current = null;
       return;
     }
-    if (route.check) setPane("workspace");
-  }, [reportLocation, route.check]);
+    if (route.view || route.check) setPane("workspace");
+  }, [reportLocation, route.check, route.view]);
 
   useEffect(() => {
     if (route.check) workspace.ensureCheck(route.check);
@@ -290,19 +295,25 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
         if (!trace) return;
         go({ step: Math.max(0, Math.min(step, trace.steps.length - 1)) });
       },
-      createVersion: capabilities.adapter === "http" && api.createVersion ? async (modelId, body, key) => {
+      createVersion: capabilities.adapter === "http" && api.createVersion ? async (modelId, body, key, select = true) => {
         const signal = lifetime.current.signal;
+        // Без номера в URL перезагрузка списка сама выберет последнюю версию до сверки ответа.
+        if (!select && version && routeRef.current.version === undefined) {
+          go({ modelId: version.model_id, version: version.number }, true);
+        }
         const created = await api.createVersion!(modelId, body, key, signal);
-        if (signal.aborted) throw new DOMException("Session changed", "AbortError");
+        if (signal.aborted) return created;
         await workspace.reloadModels();
-        if (signal.aborted) throw new DOMException("Session changed", "AbortError");
+        if (signal.aborted || !select) return created;
         setElement(null);
         go({modelId: created.model_id, version: created.number, check: undefined, property: undefined, step: undefined});
         return created;
       } : undefined,
       approveVersion: version ? () => workspace.approve(version) : undefined,
-      selectVersion: (versionId) => {
-        const target = workspace.versions.find((v) => v.id === versionId);
+      recordApproval: version ? () => workspace.recordApproval(version) : undefined,
+      selectVersion: (versionId, created) => {
+        // POST может завершиться до отрисовки обновлённого списка версий.
+        const target = created?.id === versionId ? created : workspace.versions.find((v) => v.id === versionId);
         if (!target || target.id === version?.id) return;
         setElement(null);
         go({ modelId: target.model_id, version: target.number, check: undefined, property: undefined, step: undefined });
@@ -349,7 +360,9 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
     setLimits,
     runCheck: () => {
       if (!version || selectedProperties.length === 0) return;
+      const from = routeRef.current;
       void workspace.startCheck(version, null, DEFAULT_LIMITS).then((runId) => {
+        if (from.modelId !== routeRef.current.modelId || from.version !== routeRef.current.version) return;
         if (runId) go({ modelId: version.model_id, version: version.number, view: "check", check: runId, property: undefined, step: undefined });
       });
       setPane("workspace");

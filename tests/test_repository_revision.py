@@ -1,16 +1,65 @@
+import asyncio
+
+import pytest
 from fastapi.testclient import TestClient
+from test_analyst_http import Script
+from test_check_api import wait_run
+from test_clarification import draft as dialogue_draft
+from test_repositories import REMOTE, GitFixture
+from test_versions import setup_model
 
 from proveryalka.agent import dialogue
 from proveryalka.agent.analysis import ExtractionDraft
-from proveryalka.agent.clarification import DialogueDraft
+from proveryalka.agent.clarification import DialogueDraft, build_state
 from proveryalka.agent.review import Finding, ReviewDraft
 from proveryalka.api import reviews
 from proveryalka.api.app import create_app
+from proveryalka.behavior import BehavioralModel
 from proveryalka.config import Settings
-from test_analyst_http import Script
-from test_check_api import wait_run
-from test_repositories import GitFixture, REMOTE
-from test_versions import setup_model
+from proveryalka.contracts import Source
+from proveryalka.storage.session import StoredSession
+
+
+def test_review_quotes_only_file_content_and_keeps_user_selection(tmp_path):
+    repo = GitFixture(tmp_path / "git")
+    repo.write("app.py", "class TrafficLight:\n    def pause(self): pass\n")
+    repo.write("README", "Traffic light simulator\n")
+    repo.commit()
+    app = create_app(Settings(database_path=tmp_path / "db"), codegen_sandbox=object())
+    service = app.state.repositories
+    service.transport = repo
+    with TestClient(app):
+        backend = app.state.backend
+        store = backend.store
+        session, model, spec = setup_model(store)
+        version = store.create_version(model["id"], {"spec": spec}, "version")
+        sid = session["id"]
+        snapshot = service.import_snapshot(sid, {"remote_url": REMOTE}, "snapshot")["id"]
+        selected = service.plan(sid, snapshot, "README")["selection"]
+        service.materialize(sid, snapshot, selected, "retry")
+        query = "Только app.py. Когда разрешён def pause(self)?"
+        request = (sid, snapshot, version["id"], query, "retry")
+        context = service.review_context(*request)
+        assert service.review_context(*request) == context
+        assert service.repositories.latest_context(sid, snapshot)["query"] == "README"
+        source = Source.model_validate(context["source"])
+        reviewer = reviews.VersionReviews(store, service, backend)
+
+        def locate(quote):
+            finding = Finding(kind="impact", text="Добавить паузу", element_id=None, source_id=source.id, quote=quote)
+            return asyncio.run(reviewer.finding(sid, finding, "impact", BehavioralModel.model_validate(spec), {source.id: source}))
+
+        assert source.text.count("def pause(self)") == 2  # scope header and file body
+        assert locate("\nclass TrafficLight:")["location"]["start_line"] == 1
+        location = locate("def pause(self)")["location"]
+        assert location["path"] == "app.py" and location["start_line"] == location["end_line"] == 2
+        with pytest.raises(ValueError, match="Requested analysis scope"):
+            locate("Requested analysis scope")
+        ranges = asyncio.run(StoredSession(store, sid).repository_ranges([source]))
+        turn = dialogue_draft([{"source_id": source.id, "text": "Метод паузы", "quote": "def pause(self)"}])
+        state = build_state([source], turn, None, None, 5, repository_ranges=ranges)
+        ref = state.analysis.requirements[0].source_refs[0]
+        assert service.locate_reference(sid, source.id, ref.start, ref.end) == location
 
 
 def test_reviewed_repository_feature_continues_the_selected_version(tmp_path, monkeypatch):

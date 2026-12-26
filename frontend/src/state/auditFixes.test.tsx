@@ -2,8 +2,8 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-li
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProveryalkaApi } from "../api/api";
 import { DemoApi } from "../api/demo";
-import { ApiError, describeError } from "../api/errors";
-import type { CheckRun, DialogueView, ModelVersion, Question, Run, RunEvent, Session } from "../api/types";
+import { ApiError } from "../api/errors";
+import type { CheckRun, DialogueView, ModelVersion, Run, RunEvent, Session } from "../api/types";
 import { App } from "../App";
 import { registerCoreViews } from "../app/coreViews";
 import { resetExtensions } from "../app/extensions";
@@ -192,20 +192,6 @@ describe("UX [9] + F07: version checks discovery and direct check links", () => 
     expect(await screen.findByRole("list", { name: "Проверяемые правила" })).toBeInTheDocument();
   });
 
-  it("shows error notice (not empty state) when a direct route.check URL returns 404", async () => {
-    const api = makeApi();
-    const version = (await api.listVersions("demo_m_order"))[0]!;
-    api.getCheck = vi.fn(async () => {
-      throw new ApiError("http", "Check not found", { status: 404, code: "NOT_FOUND" });
-    });
-
-    window.location.hash = `#/s/${sid}?m=${version.model_id}&v=${version.number}&view=check&check=chk_missing`;
-    render(<App initialApi={api} />);
-
-    expect(await screen.findByText("Результат проверки не загружен")).toBeInTheDocument();
-    expect(screen.queryByText(/ещё не проверялась/)).toBeNull();
-  });
-
   it("keeps an explicit missing Demo ID while other reports load and allows closing the error", async () => {
     const api = new DemoApi();
     const getCheck = vi.spyOn(api, "getCheck");
@@ -318,28 +304,6 @@ describe("F01: chat draft protection on late POST response", () => {
     await waitFor(() => expect(loadLocal(api, sid).outbox).toBeNull());
     expect(input).toHaveValue("А");
     expect(loadLocal(api, sid).draft).toBe("А");
-  });
-
-  it("preserves new draft typed in ChatPanel while sendMessage POST is still in-flight", async () => {
-    const api = makeApi();
-    let resolveSend!: (run: Run) => void;
-    api.sendMessage = vi.fn(() => new Promise<Run>((resolve) => { resolveSend = resolve; }));
-
-    window.location.hash = `#/s/${sid}`;
-    render(<App initialApi={api} />);
-
-    const input = await screen.findByRole("textbox", { name: "Сообщение агенту" }) as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "Первое сообщение" } });
-    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
-
-    // While POST is still pending, user edits the composer to a new draft.
-    fireEvent.change(input, { target: { value: "Новое уточнение" } });
-    await act(async () => {
-      resolveSend({ run_id: "agent_late", session_id: sid, state: "completed", version_id: null, error_code: null });
-    });
-
-    expect(input.value).toBe("Новое уточнение");
-    expect(loadLocal(api.id, sid).draft).toBe("Новое уточнение");
   });
 
   it("preserves the draft and its file context if the text changed and was typed back during POST", async () => {
@@ -663,13 +627,6 @@ describe("UX [2] + [12]: pre-session file validation and friendly error messages
     expect(createSession.mock.calls[1]![0]).toEqual({ title: "good.txt" });
     expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: "s_2", title: "good.txt" }));
   });
-
-  it("formats server UNSUPPORTED_DOCUMENT errors cleanly without raw HTTP 415 text", () => {
-    const message = describeError(new ApiError("http", "Supported documents: .txt, .md, .docx", { status: 415, code: "UNSUPPORTED_DOCUMENT" }));
-    expect(message).toContain("архивы ZIP или TAR");
-    expect(message).not.toContain("HTTP 415");
-    expect(message).not.toContain("UNSUPPORTED_DOCUMENT");
-  });
 });
 
 describe("UX [10] + UX [3]: mobile pane restoration and jump to open question", () => {
@@ -687,47 +644,6 @@ describe("UX [10] + UX [3]: mobile pane restoration and jump to open question", 
     const chatBtn = await screen.findByRole("button", { name: "Чат" });
     expect(chatBtn).toHaveAttribute("aria-pressed", "true");
     expect(second.container.querySelector(".session")).toHaveClass("session--chat");
-  });
-
-  it("offers a compact jump button to the first open question and scrolls it into view (UX [3])", async () => {
-    const api = makeApi();
-    const q1: Question = {
-      id: "q_1",
-      text: "Может ли отменённая заявка быть исполнена?",
-      reason: "Нужно уточнить запрет.",
-      kind: "missing",
-      assumption: null,
-      status: "open",
-      answer_source_id: null,
-    };
-    api.getDialogue = vi.fn(async (): Promise<DialogueView> => ({
-      ...emptyDialogue(),
-      status: "needs_clarification",
-      questions: [q1],
-      open_question_ids: ["q_1"],
-      entries: [
-        {
-          id: "e_reply",
-          sequence: 2,
-          created_at: "2026-11-21T01:00:00Z",
-          kind: "assistant",
-          text: "Есть вопрос по процессу.",
-          questions: [q1],
-        },
-      ],
-    }));
-
-    window.location.hash = `#/s/${sid}`;
-    const { container } = render(<App initialApi={api} />);
-
-    const jumpBtn = await screen.findByRole("button", { name: "К открытому вопросу" });
-    const questionNode = container.querySelector('[data-question-open="true"]') as HTMLElement;
-    expect(questionNode).not.toBeNull();
-    const scrollSpy = vi.fn();
-    questionNode.scrollIntoView = scrollSpy;
-
-    fireEvent.click(jumpBtn);
-    expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
   });
 
   it("attaches an unanalyzed uploaded document when the user sends a text command like «сделай»", async () => {

@@ -42,6 +42,7 @@ class VerificationRequest(Contract):
 class EngineInfo(Contract):
     name: str = Field(min_length=1)
     version: str = Field(min_length=1)
+    compiler_version: str | None = Field(default=None, min_length=1)
 
 
 class CheckStatistics(Contract):

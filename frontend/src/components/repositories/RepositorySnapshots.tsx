@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newKey, type ApiCapabilities } from "../../api/api";
-import { describeCode } from "../../api/errors";
+import { ApiError, describeCode, requiresSignIn } from "../../api/errors";
 import type { GitConnectionsApi, RepositoryApi, RepositoryFile, RepositoryImport as ImportBody, RepositoryPlan, RepositoryRange, RepositorySelection, RepositorySnapshot } from "../../api/repositories";
 import type { Run } from "../../api/types";
 import { ErrorNotice, QuietStatus } from "../Notice";
@@ -17,6 +17,7 @@ const EXCLUDED: Record<string, string> = {
   link_or_special: "Ссылки и специальные файлы",
   secret_pattern: "Обнаружены признаки секретов",
   lfs_pointer: "Указатели Git LFS",
+  oversized_dependency_lock: "Крупные файлы фиксации версий зависимостей (package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml)",
 };
 
 const countLines = (ranges: RepositoryRange[]) => ranges.reduce((sum, range) => sum + Math.max(0, range.end_line - range.start_line + 1), 0);
@@ -42,7 +43,8 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
     : Promise.resolve(null), [api, capabilities.repositoryContent, sessionId, snapshot.id]));
   const [draft, setDraft] = useState<RepositoryRange[] | null>(null);
   const [file, setFile] = useState<RepositoryFileTarget | null>(null);
-  const [query, setQuery] = useState("");
+  const [draftQuery, setQuery] = useState<string | null>(null);
+  const query = draftQuery ?? latest.data?.query ?? "";
   const [plan, setPlan] = useState<RepositoryPlan | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const [busy, setBusy] = useState<"plan" | "send" | null>(null);
@@ -54,7 +56,9 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
     || range.end_line > (snapshot.files.find(item => item.path === range.path)?.lines ?? 0));
   const run = runId ? runs.get(runId) : undefined;
   const runOngoing = Boolean(runId && (!run || run.state === "queued" || run.state === "running" || run.state === "cancelling"));
-  const submissionsBlocked = Boolean(blocked || busy || runOngoing);
+  const invalidScope = (error?.mode === "plan" || error?.mode === "extend")
+    && error.error instanceof ApiError && !error.error.retryable && !requiresSignIn(error.error);
+  const submissionsBlocked = Boolean(blocked || busy || runOngoing || invalidScope);
   const lines = snapshot.files.reduce((total, file) => total + file.lines, 0);
 
   async function selectAutomatically(extend = false) {
@@ -106,6 +110,7 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
   }
 
   function selectFile(item: RepositoryFile) {
+    setError(null);
     setPlan(null);
     setDraft(ranges.some(range => range.path === item.path)
       ? ranges.filter(range => range.path !== item.path)
@@ -135,7 +140,8 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
       <section aria-label="Контекст анализа" className="repository-context">
         <h3>Контекст анализа</h3>
         {capabilities.repositoryPlan && <div className="repository-form">
-          <label>Область анализа<input className="input" value={query} maxLength={500} placeholder="Весь проект" disabled={!!busy} onChange={event => setQuery(event.target.value)} /></label>
+          <label>Область анализа<input className="input" value={query} maxLength={500} placeholder="Весь проект"
+            disabled={!!busy} onChange={event => { setError(null); setQuery(event.target.value); }} /></label>
           <button type="button" className="button" disabled={!!busy || runOngoing || !snapshot.files.length} onClick={() => void selectAutomatically()}>
             {query.trim() ? "Подобрать файлы по запросу" : "Подобрать файлы по всему проекту"}
           </button>
@@ -156,6 +162,7 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
               <input type="number" className="input" aria-label={`${index === 0 ? "Начало" : "Конец"} диапазона ${range.path}`}
                 min={1} max={snapshot.files.find(item => item.path === range.path)?.lines} value={range[side] || ""} disabled={!!busy}
                 onChange={event => {
+                  setError(null);
                   setPlan(null);
                   setDraft(ranges.map(item => item.path === range.path ? { ...item, [side]: Number(event.target.value) } : item));
                 }} />
@@ -172,7 +179,7 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
           detail={describeCode(run.error_code) ?? run.error_code ?? undefined}
           action={blocked ? <button type="button" className="button button--small" onClick={onClose}>К чату</button> : undefined} />}
         {error && <ErrorNotice title={error.mode === "analysis" ? "Анализ не запущен" : "Файлы не подобраны"} error={error.error}
-          action={<button type="button" className="button button--small" disabled={busy !== null || runOngoing || (error.mode === "analysis" && Boolean(blocked))}
+          action={!invalidScope && <button type="button" className="button button--small" disabled={busy !== null || runOngoing || (error.mode === "analysis" && Boolean(blocked))}
             onClick={() => void (error.mode === "analysis" ? analyze() : selectAutomatically(error.mode === "extend"))}>Повторить</button>} />}
         {!runOngoing && !busy && blocked && <p className="muted small">{blocked}</p>}
       </section>

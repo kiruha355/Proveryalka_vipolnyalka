@@ -39,7 +39,7 @@
 | `POST /api/sessions/from-document` | `multipart/form-data`: `title`, `file` + ключ | `201`, чат и документ одним запросом |
 | `GET /api/sessions/{sid}/versions/{vid}/reviews` | — | `200`, сохранённые ревью версии |
 | `POST /api/sessions/{sid}/versions/{vid}/reviews` | `{snapshot_id?, feature?}` + ключ | `201`, ревью модели или оценка влияния функции |
-| `POST /api/sessions/{sid}/versions/{vid}/reviews/{rid}/apply` | без тела + ключ | `202 Run`, подготовка новой версии |
+| `POST /api/sessions/{sid}/versions/{vid}/reviews/{rid}/apply` | без тела, ключ задаёт сервер по предложению | `202 Run`, подготовка новой версии. Повтор возвращает существующий запуск. После явной отмены или отказа от незавершённого разбора можно запустить заново. |
 
 Маршруты репозиториев, изображений, генерации и аккаунтов описаны в README [репозиториев](../sources/repositories/README.md), [изображений](../images/README.md), [генератора](../codegen/README.md) и в [контракте аккаунтов](../../../reports/auth-contract.md).
 

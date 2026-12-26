@@ -18,6 +18,7 @@ from proveryalka.api.app import create_app
 from proveryalka.coding.ledger import (
     VerificationLedger, compute_tree_hash, diff_files, file_hashes, publication_changes,
 )
+from proveryalka.coding.python_project import PythonProject
 from proveryalka.coding.runner import CodingEvent, CodingTurnResult
 from proveryalka.coding.sandbox import SandboxCapabilities, UnavailableWorkspaceSandbox, detect_stack
 from proveryalka.config import Settings
@@ -84,7 +85,7 @@ def test_verification_ledger_staleness_and_zero_tests(tmp_path):
 
     r1 = ledger.record_command(
         command="pytest", purpose="unit_test", exit_code=0, duration_ms=50,
-        stdout="== 3 passed in 0.05s ==", stderr="", network_mode="none",
+        stdout="--- FAIL: previous operation\n== 3 passed in 0.05s ==", stderr="", network_mode="none",
         sandbox_profile="docker:python", workspace_tree_hash=h1,
     )
     assert r1.verification_status == "verified_empirically"
@@ -106,12 +107,89 @@ def test_verification_ledger_staleness_and_zero_tests(tmp_path):
     assert r2.verification_status == "zero_tests_executed"
 
 
+def test_go_verbose_report_confirms_only_the_same_test_target():
+    ledger = VerificationLedger("tree")
+
+    def run(command, output, status=0, purpose="unit_test"):
+        ledger.record_command(command=command, purpose=purpose, exit_code=status, duration_ms=20,
+                              stdout=output, stderr="", network_mode="none", sandbox_profile="docker:go",
+                              workspace_tree_hash=ledger.current_tree_hash)
+        return ledger.summary(tlc_summary={"state": "holds"}, sandbox_available=True,
+                              conformance_run={"verdict": "matches", "workspace_tree_hash": ledger.current_tree_hash})
+
+    terse = "?   example/cmd  [no test files]\nok   example  0.001s\n"
+    verbose = (
+        "=== RUN   TestOpen\n    example_test.go:12: recovered after 1 error\n5 passed\n"
+        "--- PASS: TestOpen (0.00s)\nPASS\nok   example  0.001s\n"
+    )
+    assert run("go test ./...", terse)["unconfirmed_tests"]
+    assert run("go test -count=1 ./...", terse)["recommended_pr_draft"]
+    assert run("gofmt -w . && go vet ./... && go test ./...", terse)["unconfirmed_tests"]
+    result = run("go test -v -count=1 ./...", verbose)
+    assert result["tests_passed"] and not result["recommended_pr_draft"]
+    assert ledger.receipts[-1].parsed_tests == {"passed": 1, "failed": 0, "skipped": 0}
+    assert len(ledger.receipts) == 4
+    run("go vet ./... && go test ./...", "Command timed out", 124)
+    assert not run("go test -v ./...", verbose)["tests_passed"]
+    run("go vet ./...", "", purpose="lint")
+    assert run("go test -v ./...", verbose)["tests_passed"]
+    run("go test -run '^TestOpen$' ./...", "? example/cmd [no test files]\n--- FAIL: TestOpen (0.00s)\n", 1)
+    assert ledger.receipts[-1].parsed_tests["failed"] == 1
+    assert run("go test -v '-run=^TestOpen$' ./...", verbose)["tests_passed"]
+    ledger.mark_tree_changed("updated")
+    run("go test -v -run Missing ./...", "ok   example  0.001s  [no tests to run]\n")
+    assert not run("go test -v ./...", verbose)["tests_passed"]
+
+
+def test_library_smoke_does_not_confirm_a_legacy_python_console():
+    project = PythonProject.from_snapshot("python", {
+        "setup.py": b"""print 'preparing package'
+setup(description='literal )',
+      entry_points={'console_scripts': ['demo=pkg:main [cli]']})
+""",
+        "src/pkg/__init__.py": b"def main():\n    print 'started'\n",
+    })
+    ledger = VerificationLedger("tree", python_project=project)
+
+    def run(profile, purpose, script=None):
+        command = "python tests.py" if purpose == "unit_test" else "python -c 'from pkg import api; api.start()'"
+        ledger.record_command(command=script or command,
+                              purpose=purpose, exit_code=0, duration_ms=20, stdout="started",
+                              stderr="Ran 2 tests in 0.003s\n\nOK\n" if purpose == "unit_test" else "",
+                              network_mode="none", sandbox_profile=profile, console_script=script,
+                              workspace_tree_hash="tree")
+        return ledger.summary(tlc_summary={"state": "holds"}, sandbox_available=True, require_smoke=True,
+                              conformance_run={"verdict": "matches", "workspace_tree_hash": "tree"})
+
+    run("docker:python:3.12", "unit_test")
+    assert not run("docker:python:3.12", "smoke")["runtime_verified"]
+    assert not run("docker:python2:2.7", "unit_test")["runtime_verified"]
+    assert run("docker:python2:2.7", "smoke")["recommended_pr_draft"]
+    assert run("docker:python2:2.7", "smoke", "demo")["runtime_verified"]
+
+
+def test_python_console_excludes_plugins_and_honors_the_declared_runtime():
+    files = {"setup.cfg": b"""[metadata]
+classifiers = Programming Language :: Python :: 2.7
+[options]
+python_requires = >=2.7, <3
+[options.entry_points]
+console_scripts =
+    demo = pkg:main
+pytest11 =
+    plugin = pkg:hook
+"""}
+    assert PythonProject.from_snapshot("python", files) == PythonProject(True, {"demo": "pkg:main"})
+    files["pyproject.toml"] = b'[project]\nrequires-python = ">=3.9"\nscripts = { demo = "pkg.cli:main" }\n'
+    assert PythonProject.from_snapshot("python", files) == PythonProject(False, {"demo": "pkg.cli:main"})
+
+
 def test_repository_needs_a_successful_launch_on_the_tested_code():
     ledger = VerificationLedger("tree")
 
-    def summary():
+    def summary(verdict="matches"):
         return ledger.summary(tlc_summary={"state": "holds"}, sandbox_available=True, require_smoke=True,
-                              conformance_run={"verdict": "matches", "workspace_tree_hash": ledger.current_tree_hash})
+                              conformance_run={"verdict": verdict, "workspace_tree_hash": ledger.current_tree_hash})
 
     def record(purpose, command, status, output):
         ledger.record_command(command=command, purpose=purpose, exit_code=status, duration_ms=10,
@@ -124,6 +202,9 @@ def test_repository_needs_a_successful_launch_on_the_tested_code():
     assert summary()["recommended_pr_draft"]
     record("smoke", "python app.py", 0, "red")
     assert summary()["runtime_verified"] and not summary()["recommended_pr_draft"]
+    partial = summary("partial")
+    assert partial["runtime_verified"] and not partial["verified_by_conformance_oracle"]
+    assert partial["recommended_pr_draft"]
     ledger.mark_tree_changed("updated")
     record("unit_test", "python tests.py", 0, "Ran 21 tests in 0.010s\n\nOK")
     assert not summary()["runtime_verified"] and summary()["recommended_pr_draft"]
@@ -161,6 +242,11 @@ def test_import_node_project_and_export_its_sources(tmp_path):
         assert client.get(f"{base}/files/asset.bin").json()["content"] is None
         assert client.get(f"{base}/files/src/app.mjs").json()["content"] == "export const x = 2\r\n"
         assert client.get(f"{base}/project.zip", params={"expected_tree": initial["workspace_tree_hash"]}).status_code == 409
+        outdated = client.post(f"{base}/publish-pr", json={
+            "expected_publication_revision": view["publication_revision"], "remote_url": "https://example.invalid/org/project",
+            "token": "local-test-only", "branch": "changes",
+        })
+        assert outdated.status_code == 409 and outdated.json()["error"]["code"] == "PUBLICATION_CHANGED"
         current = client.get(f"{base}/project.zip", params={"expected_tree": index["workspace_tree_hash"]})
         with zipfile.ZipFile(io.BytesIO(current.content)) as archive:
             assert {f["path"]: f["sha256"] for f in index["files"]} == file_hashes({p: archive.read(p) for p in archive.namelist()})

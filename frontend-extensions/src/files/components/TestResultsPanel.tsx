@@ -1,4 +1,4 @@
-import type { TestRun } from "../contract";
+import { isTerminalTestRun, type TestRun } from "../contract";
 import type { TestsProvenance } from "../manifest";
 const labels: Record<TestRun["status"], string> = {
   queued: "Тесты в очереди",
@@ -25,6 +25,11 @@ export function TestResultsPanel({
           {tests ? labels[tests.status] : "не запускались"}
         </span>
         {tests && (
+          <time dateTime={tests.created_at} title={tests.test_run_id}>
+            {new Date(tests.created_at).toLocaleString("ru-RU")}
+          </time>
+        )}
+        {tests && (tests.counts.total != null || !isTerminalTestRun(tests)) && (
           <span>
             пройдено {tests.counts.passed ?? "?"} из {tests.counts.total ?? "?"}
             ; ошибок {tests.counts.errors ?? "?"}; упало{" "}
@@ -41,10 +46,13 @@ export function TestResultsPanel({
           Результаты относятся к другой генерации, версии или набору файлов.
         </p>
       )}
-      {tests?.message && tests.error_code && (
+      {tests?.message && tests.error_code && tests.error_code !== "CANCELLED" && (
         <p role="alert">
           {tests.message} {tests.error_code}
         </p>
+      )}
+      {tests?.cancel_requested && (tests.status === "passed" || tests.status === "failed") && (
+        <p className="pv-note">Тесты завершились до обработки отмены.</p>
       )}
       {tests?.sandbox && (
         <details>

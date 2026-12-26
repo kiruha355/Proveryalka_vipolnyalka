@@ -11,12 +11,14 @@ dependencies = [
     "pydantic==2.14.1",
     "uvicorn==0.34.2",
     "openai-agents==0.24.0",
+    "packaging==26.3",
     "python-dotenv==1.2.4",
     "python-multipart==0.0.32",
     "Pillow==12.1.1",
     "cryptography==50.0.2",
     "pypdf==7.3.1",
     "striprtf==0.0.35",
+    "tomli==2.2.1; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

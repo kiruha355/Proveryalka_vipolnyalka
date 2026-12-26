@@ -97,6 +97,67 @@ def decode(result):
     return result.json()
 
 
+@pytest.fixture
+def mcp_account(tmp_path):
+    app = create_app(
+        Settings(database_path=tmp_path / 'db', artifacts_path=tmp_path / 'artifacts'),
+        auth_settings=AuthSettings(enabled=True, origin='http://localhost'),
+        mcp_policy=LocalAccessPolicy(tools=frozenset({'list_models', 'get_model', 'create_model'})),
+    )
+    with TestClient(app, base_url='http://localhost', client=('127.0.0.1', 1234)) as c:
+        c.headers['Origin'] = 'http://localhost'
+        assert register(c).status_code == 201
+        assert login(c).status_code == 200
+        yield c
+
+
+def test_mcp_token_inventory_discovery_and_revocation(mcp_account):
+    c, path = mcp_account, '/api/auth/mcp-tokens'
+    previous_tab = c.headers['X-CSRF-Token']
+    assert login(c).status_code == 200
+    assert c.get(path, headers={'X-CSRF-Token': previous_tab}).status_code == 401
+    assert c.post(path, json={'scope': 'owner_all', 'tool_profile': 'full', 'tools': []}).status_code == 422
+    assert c.get(path).json() == {'tokens': []}
+    issued = c.post(path, json={'scope': 'owner_all', 'tools': ['list_models']}).json()
+    item, = c.get(path).json()['tokens']
+    assert 'token' not in item and item['token_id'] == issued['token_id']
+    assert item['created_at'] < item['expires_at'] == issued['expires_at']
+    c.headers.pop('Origin')
+    result = c.post('/mcp', json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}, headers={
+        'Authorization': 'Bearer ' + issued['token'], 'Accept': 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2025-11-25',
+    })
+    assert [tool['name'] for tool in decode(result)['result']['tools']] == ['list_models']
+    c.headers['Origin'] = 'http://localhost'
+    assert c.delete(path + '/' + item['token_id']).status_code == 204
+    assert c.get(path).json() == {'tokens': []}
+
+
+def test_deleting_chat_revokes_only_mcp_tokens_losing_their_last_grant(mcp_account):
+    c, path = mcp_account, '/api/auth/mcp-tokens'
+
+    def create_chat(name):
+        headers = {'Idempotency-Key': name}
+        sid = c.post('/api/sessions', json={'title': name}, headers=headers).json()['id']
+        mid = c.post(f'/api/sessions/{sid}/models', json={'name': name}, headers=headers).json()['id']
+        return sid, mid
+
+    first, a = create_chat('first')
+    second, b = create_chat('second')
+    assert c.post(path, json={'scope': 'owner_all', 'model_ids': [a]}).status_code == 422
+    assert c.post(path, json={'session_id': first, 'model_ids': [a]}).status_code == 422
+    assert c.post(path, json={'scope': 'session', 'session_id': first}).status_code == 201
+    assert c.post(path, json={'model_ids': [a]}).status_code == 201
+    shared = c.post(path, json={'model_ids': [a, b, a]}).json()
+    assert shared['model_ids'] == sorted([a, b])
+    owner = c.post(path, json={'scope': 'owner_all'}).json()['token_id']
+    assert c.delete('/api/sessions/' + first).status_code == 204
+    grants = {t['token_id']: t['model_ids'] for t in c.get(path).json()['tokens']}
+    assert grants == {shared['token_id']: [b], owner: []}
+    assert c.delete('/api/sessions/' + second).status_code == 204
+    assert [t['token_id'] for t in c.get(path).json()['tokens']] == [owner]
+
+
 def test_chat_created_from_document_belongs_to_its_creator(users):
     users.switch('alice')
     response = users.post('/api/sessions/from-document', data={'title': 'Rules'},

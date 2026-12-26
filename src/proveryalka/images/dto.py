@@ -77,6 +77,7 @@ class ImageAnalysis(Contract):
 class ImageAnalysisRecord(Contract):
     id: str
     source_id: str
+    region: ImageRegion | None = Field(default=None, exclude_if=lambda value: value is None)
     state: Literal["running", "completed", "failed"]
     error_code: str | None
     result: ImageAnalysis | None

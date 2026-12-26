@@ -1,9 +1,10 @@
-import { useRef, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useRef, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useCore } from "../../app/core";
 import { Chevron } from "../icons";
 import { workspaceViews, type WorkspaceViewDefinition } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import type { ModelVersion } from "../../api/types";
+import { latestByProperty } from "../../domain/checkHistory";
 import type { VersionResolution } from "../SessionView";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { useHorizontalScrollCue } from "../ScrollCue";
@@ -68,6 +69,7 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
   }, []);
   const core = useCore();
   const { workspace } = core;
+  const checkFailure = workspace.checkStart.failure;
   const isMissingVersion = versionState.status === "missing";
   const isLoadingVersion = versionState.status === "loading";
   const isReady = versionState.status === "ready";
@@ -100,6 +102,17 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
   };
 
   const ActiveView = active?.component;
+  const [graphDraft, setDraft] = useState<ModelVersion["spec"] | null>(null);
+  const [graphFormOpen, setGraphFormOpen] = useState(false);
+  const setGraphDraft = useCallback((spec: ModelVersion["spec"] | null, editing = false) => {
+    setDraft(spec);
+    setGraphFormOpen(editing);
+  }, []);
+  const graphOpen = active?.id === "diagram";
+  const draft = graphOpen ? graphDraft : null;
+  const activeContext = useMemo(() => graphOpen && context.version ? {
+    ...context, setGraphDraft, propertyResults: latestByProperty(context.checks, context.version),
+  } : context, [context, graphOpen, setGraphDraft]);
   const CodingView = views.find(view => view.id === "coding")?.component;
   const codingSelected = active?.id === "coding";
   const nothing = !context.version && !dialogue && !context.selection.trace;
@@ -123,14 +136,19 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
         <div className="workspace__toolbar">
           <VersionPicker context={context} />
           {context.version && (
-            <CheckLauncher version={context.version} busy={workspace.checkStart.starting} onRun={core.runCheck} />
+            <CheckLauncher version={context.version} editing={Boolean(draft)} busy={workspace.checkStart.starting} onRun={core.runCheck} />
           )}
         </div>
         </div>
-        {workspace.checkStart.error !== null && (
-          <ErrorNotice error={workspace.checkStart.error} title="Проверка не запущена"
-            action={workspace.checkStart.retry
-              ? <button type="button" className="button button--small" onClick={workspace.checkStart.retry}>Повторить запуск</button>
+        {draft && context.version && (
+          <p className="small tone--incomplete" role="note" id="draft-check-note">
+            Проверка запустится для сохранённой версии {context.version.number}. Чтобы проверить изменения, создайте новую версию.
+          </p>
+        )}
+        {checkFailure && checkFailure.versionId === context.version?.id && (
+          <ErrorNotice error={checkFailure.error} title={checkFailure.retryable ? "Не удалось подтвердить запуск проверки" : "Проверка не запущена"}
+            action={checkFailure.retryable
+              ? <button type="button" className="button button--small" onClick={core.runCheck}>Повторить запуск</button>
               : undefined} />
         )}
         {isReady && !nothing && compact && (
@@ -213,7 +231,7 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
         )}
         {isReady && ActiveView && !codingSelected && !nothing && !(fileOpenNotice && active?.id === "files") && (
           <div role="tabpanel" id={`panel-${active!.id}`} aria-labelledby={`tab-${active!.id}`} className={`workspace__view${active!.id === "files" ? " workspace__view--files" : active!.id === "diagram" ? " workspace__view--diagram" : ""}`}>
-            <ActiveView context={context} />
+            <ActiveView context={activeContext} />
           </div>
         )}
         {/* Keep the selected task alive when reading a file or a check next to its chat. */}
@@ -223,7 +241,7 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
           </div>
         )}
       </div>
-      {isReady && <Inspector context={context} />}
+      {isReady && !(graphOpen && graphFormOpen) && <Inspector context={context} draft={draft} />}
     </section>
   );
 }

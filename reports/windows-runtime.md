@@ -7,15 +7,18 @@ Windows-правки не перезаписывались и не объявл�
 
 ## Подготовка Windows
 
-Нужны Python 3.10+ (для воспроизводимого тестирования 3.12), Node 22.12+,
+Нужны Python 3.10+ (для воспроизводимого тестирования 3.12),
 Java 11+ (рекомендуется 21), Git, Docker Desktop в режиме Linux containers.
+Для сборки интерфейса рекомендуем Node.js 24.15.0 или новее в ветке 24.x с npm.
+Проверьте `node --version`. Допустимый диапазон — `^22.22.2 || ^24.15.0 || >=26.0.0`.
 В PowerShell из корня проекта:
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-runtime.lock
 .\.venv\Scripts\python.exe -m pip install --no-deps -e .
-npm --prefix frontend ci
+npm --engine-strict --prefix frontend ci
+npm --engine-strict --prefix frontend-extensions ci
 npm --prefix frontend run build
 # Git Bash: скачивание TLC с обязательной проверкой закреплённого SHA-256
 bash scripts/fetch_tla2tools.sh
@@ -28,8 +31,9 @@ bash scripts/fetch_tla2tools.sh
 .env загружается python-dotenv. Java выбирается в порядке: явно заданный путь /
 PROVERYALKA_JAVA → JAVA_HOME/bin/java → PATH. Явно неверный путь не маскируется
 fallback. Java 8 отклоняется до миграции БД и запуска сервера с инструкцией,
-какую настройку исправить. Пустой/отсутствующий frontend build, Node, Docker daemon
-или sandbox image дают ошибку preflight. Launcher ничего не скачивает автоматически.
+какую настройку исправить. При запуске проверяются готовая сборка интерфейса,
+Docker daemon и образ песочницы. Для готовой сборки Node.js и npm не нужны.
+Launcher ничего не скачивает автоматически.
 Если политика исполнения блокирует ps1, используйте установленную политику своей
 организации или эквивалентный вызов Python ниже; отключать политику не требуется.
 

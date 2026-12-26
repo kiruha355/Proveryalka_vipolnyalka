@@ -138,7 +138,12 @@ class SQLiteStore(VersionStore, RunStore):
             return self._idempotent(connection, f"session:create:{owner}" if owner else "session:create", key, body,
                                     lambda: self._insert_session(connection, body, owner))
 
-    def create_session_from_document(self, title, document, text, key):
+    @staticmethod
+    def _document_request(document, charset):
+        # Сохраняем вид запроса для повторов загрузок без объявленной кодировки.
+        return {**document, "charset": charset} if charset else document
+
+    def create_session_from_document(self, title, document, text, key, *, charset=None):
         body = SessionCreate(title=title).model_dump()
         user = principal.get()
         owner = user['id'] if user else None
@@ -148,7 +153,8 @@ class SQLiteStore(VersionStore, RunStore):
                 return {"session": session, **self._insert_document(connection, session["id"], document, text)}
 
             scope = f"session:document:{owner}" if owner else "session:document"
-            return self._idempotent(connection, scope, key, {"session": body, "document": document}, action)
+            request = {"session": body, "document": self._document_request(document, charset)}
+            return self._idempotent(connection, scope, key, request, action)
 
     def delete_session(self, session_id, finishing_runs=()):
         """Удаляет чат и возвращает ID проверок и рабочих каталогов для очистки после commit."""
@@ -181,6 +187,7 @@ class SQLiteStore(VersionStore, RunStore):
                 WHERE (scope GLOB 'session:create*' AND json_extract(response_json, '$.id')=:session_id)
                    OR (scope GLOB 'draft:*' AND json_extract(response_json, '$.session_id')=:session_id)
                    OR (scope GLOB 'session:document*' AND json_extract(response_json, '$.session.id')=:session_id)
+                   OR (scope GLOB 'session:repository*' AND json_extract(response_json, '$.session.id')=:session_id)
                    OR instr(':' || scope || ':', ':' || :session_id || ':') > 0
                    OR EXISTS (SELECT 1 FROM models WHERE session_id=:session_id
                               AND instr(':' || scope || ':', ':' || models.id || ':') > 0)
@@ -189,6 +196,16 @@ class SQLiteStore(VersionStore, RunStore):
                               AND instr(':' || scope || ':', ':' || generation_id || ':') > 0)
             """, params)
             connection.execute("DELETE FROM image_source_contexts WHERE session_id=:session_id", params)
+            # Revoke chat tokens and model tokens losing their last grant. Other grants survive.
+            connection.execute("""
+                DELETE FROM user_sessions WHERE kind='mcp' AND token_hash IN (
+                    SELECT token_hash FROM mcp_token_policies
+                    WHERE scope_kind='session' AND session_id=:session_id
+                    UNION ALL
+                    SELECT g.token_hash FROM mcp_grants g JOIN models m ON m.id=g.model_id
+                    GROUP BY g.token_hash HAVING count(*)=sum(m.session_id=:session_id)
+                )
+            """, params)
             for table, foreign_key, parent, parent_key in (
                 ("run_events", "run_id", "runs", "run_id"),
                 ("codegen_files", "generation_id", "codegen_generations", "generation_id"),
@@ -201,7 +218,6 @@ class SQLiteStore(VersionStore, RunStore):
                 connection.execute(
                     f"DELETE FROM {table} WHERE {foreign_key} IN (SELECT {parent_key} FROM {parent} WHERE session_id=:session_id)", params,
                 )
-            connection.execute("DELETE FROM mcp_token_policies WHERE session_id=:session_id", params)
             # Ссылки внутри таблицы (родительский запуск, снимок, версия) проверяются в конце каждого DELETE.
             for table in (
                 "coding_turns", "judge_runs", "coding_sessions", "conformance_runs", "conformance_challenges",
@@ -296,11 +312,11 @@ class SQLiteStore(VersionStore, RunStore):
         )
         return {"source": result, "document": info}
 
-    def create_document(self, session_id, document, text, key):
+    def create_document(self, session_id, document, text, key, *, charset=None):
         """Источник из загруженного документа: текст в sources, происхождение в source_documents."""
         with self.transaction(write=True) as connection:
             self._session(connection, session_id)
-            return self._idempotent(connection, f"document:create:{session_id}", key, document,
+            return self._idempotent(connection, f"document:create:{session_id}", key, self._document_request(document, charset),
                                     lambda: self._insert_document(connection, session_id, document, text))
 
     def get_source(self, session_id, source_id):
@@ -314,19 +330,24 @@ class SQLiteStore(VersionStore, RunStore):
             return dict(row)
 
     def append_messages(self, session_id, items):
-        # Serialize the whole batch first; failure cannot leave a partial history.
         if any(not isinstance(item, dict) for item in items):
             raise ServiceError(422, "INVALID_REQUEST", "History items must be JSON objects")
-        serialized = [encode(item) for item in items]
         with self.transaction(write=True) as connection:
             self._session(connection, session_id)
-            number = connection.execute("SELECT next_message FROM sessions WHERE id=?", (session_id,)).fetchone()[0]
-            for item in serialized:
-                connection.execute("INSERT INTO agent_messages VALUES (?,?,?,?,?)", (
-                    identifier("msg"), session_id, number, item, now(),
-                ))
-                number += 1
-            connection.execute("UPDATE sessions SET next_message=? WHERE id=?", (number, session_id))
+            self._append_messages(connection, session_id, items)
+
+    @staticmethod
+    def _append_messages(connection, session_id, items):
+        number = connection.execute("SELECT next_message FROM sessions WHERE id=?", (session_id,)).fetchone()[0]
+        message_id = None
+        for item in items:
+            message_id = identifier("msg")
+            connection.execute("INSERT INTO agent_messages VALUES (?,?,?,?,?)", (
+                message_id, session_id, number, encode(item), now(),
+            ))
+            number += 1
+        connection.execute("UPDATE sessions SET next_message=? WHERE id=?", (number, session_id))
+        return message_id
 
     def history_rows(self, session_id):
         """Persisted identity/order for public history projections; no raw mutation."""

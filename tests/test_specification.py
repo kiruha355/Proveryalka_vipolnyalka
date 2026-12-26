@@ -97,15 +97,18 @@ def test_unknown_host_is_refused_before_any_request():
     assert error.value.code == "REPOSITORY_URL_DENIED"
 
 
-def test_export_names_rules_and_requirements():
-    model = BehavioralModel.model_validate_json((MODELS / "order_fixed.json").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("fixture", ["order_fixed", "tickets"])
+def test_export_names_rules_and_requirements(fixture):
+    model = BehavioralModel.model_validate_json((MODELS / f"{fixture}.json").read_text(encoding="utf-8"))
+    # Клиент MCP может отсортировать ключи JSON в порядке R1, R10, …, R2.
+    model.requirements.sort(key=lambda item: item.id)
     files = {item["path"]: item["content"] for item in export_specification(model, 2)}
     assert set(files) >= {"Spec.tla", "Spec.cfg", "README.md"}
     assert "TLCGet" not in files["Spec.tla"] and "LimitStates" not in files["Spec.cfg"]
     used = {i for item in (*model.transitions, *model.properties) for i in item.requirement_ids}
-    for index, requirement in enumerate(model.requirements, 1):
-        assert f"- R{index}. {requirement.text}" in files["README.md"]
-        assert (f"\\* R{index}. {requirement.text}" in files["Spec.tla"]) == (requirement.id in used)
+    for requirement in model.requirements:
+        assert f"- {requirement.id}. {requirement.text}" in files["README.md"]
+        assert (f"\\* {requirement.id}. {requirement.text}" in files["Spec.tla"]) == (requirement.id in used)
     for prop in model.properties:
         assert (f"INVARIANT p_{prop.id}\n" in files["Spec.cfg"]) == (prop.kind != "reachable")
         assert f"`p_{prop.id}`" in files["README.md"]

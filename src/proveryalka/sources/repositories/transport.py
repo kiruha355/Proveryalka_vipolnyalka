@@ -135,6 +135,8 @@ class SafeHTTPS:
                     raise ServiceError(403, "REPOSITORY_ACCESS_REQUIRED", "Repository/ref is missing or requires authorized access")
                 if response.status == 403:
                     raise ServiceError(403, "REPOSITORY_ACCESS_DENIED", "Repository access denied or provider rate limit reached")
+                if response.status == 422 and self.host_policy.provider == "github" and "/commits/" in parsed.path:
+                    raise ServiceError(422, "REPOSITORY_REVISION_INVALID", "Check the branch name or commit SHA")
                 if response.status == 429:
                     raise ServiceError(429, "REPOSITORY_RATE_LIMIT", "Repository provider rate limit reached")
                 if response.status != 200:

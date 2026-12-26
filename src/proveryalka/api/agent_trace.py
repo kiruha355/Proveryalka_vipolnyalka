@@ -57,6 +57,10 @@ def _history_links(rows):
                 pending_run = turn.get("run_id")
                 if pending_run:
                     links.setdefault(pending_run, {}).update(input_entry_id=last_user, source_id=turn.get("source", {}).get("id"))
+            elif "analyst_retry" in payload:
+                retry = payload["analyst_retry"]
+                pending_run = retry["run_id"]
+                links[pending_run] = {"input_entry_id": last_user, "source_id": retry["source_id"]}
             elif "analyst_pending_cancelled" in payload:
                 pending_run = None
             elif "analyst_dialogue" in payload:

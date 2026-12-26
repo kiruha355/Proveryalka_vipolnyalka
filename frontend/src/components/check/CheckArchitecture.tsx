@@ -15,6 +15,7 @@ interface Props {
   runId: string;
   artifacts: Loadable<ArtifactEntry[]>;
   artifactsEnabled: boolean;
+  archiveWarning?: string;
   selectedFile: string | null;
   onSelectFile(name: string): void;
 }
@@ -35,16 +36,22 @@ function tlaIdentifier(prefix: string, id: string): string {
   return `${prefix}_${clean}`;
 }
 
-function quickTabsFor(propertyId: string, files: ArtifactEntry[]): QuickTab[] {
+function quickTabsFor(result: VerificationResult, files: ArtifactEntry[]): QuickTab[] {
   const names = new Set(files.map((f) => f.name));
+  // The checker disambiguates IDs differing only by case with a numeric suffix.
+  const base = `properties/${result.property_id}`;
+  const dir = files.find(({ name }) => name.startsWith(`${base}-`))?.name.split("/", 2).join("/") ?? base;
+  const bounded = names.has(`${dir}/bounded/Spec.cfg`);
+  const traceLabel = result.trace.length ? "Трасса JSON" : "Диагностика TLC (JSON)";
   const candidates: QuickTab[] = [
     { name: "Spec.tla", label: "Spec.tla" },
-    { name: `properties/${propertyId}/Spec.cfg`, label: "Spec.cfg" },
-    { name: `properties/${propertyId}/tlc.stdout.log`, label: "Журнал TLC" },
+    { name: `${dir}/Spec.cfg`, label: "Spec.cfg" },
+    { name: `${dir}/tlc.stdout.log`, label: "Журнал TLC" },
     { name: "sany.stdout.log", label: "Проверка SANY" },
-    { name: `properties/${propertyId}/bounded/Spec.cfg`, label: "Bounded Spec.cfg" },
-    { name: `properties/${propertyId}/bounded/tlc.stdout.log`, label: "Bounded TLC" },
-    { name: `properties/${propertyId}/trace.json`, label: "Трасса JSON" },
+    { name: `${dir}/bounded/Spec.cfg`, label: "Bounded Spec.cfg" },
+    { name: `${dir}/bounded/tlc.stdout.log`, label: "Bounded TLC" },
+    { name: `${dir}/bounded/trace.json`, label: traceLabel },
+    { name: `${dir}/trace.json`, label: bounded ? "Выход за границы (JSON)" : traceLabel },
   ];
   return candidates.filter((item) => names.has(item.name));
 }
@@ -87,11 +94,12 @@ export function CheckArchitecture({
   runId,
   artifacts,
   artifactsEnabled,
+  archiveWarning,
   selectedFile,
   onSelectFile,
 }: Props) {
   const files = artifacts.data ?? [];
-  const quickTabs = useMemo(() => quickTabsFor(result.property_id, files), [result.property_id, files]);
+  const quickTabs = useMemo(() => quickTabsFor(result, files), [result, files]);
 
   const effectiveFile = useMemo(() => {
     if (selectedFile && files.some((item) => item.name === selectedFile)) return selectedFile;
@@ -111,6 +119,7 @@ export function CheckArchitecture({
     error: null,
   });
   const [downloading, setDownloading] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   const canInlineLoad = Boolean(artifactsEnabled && api.downloadArtifact && effectiveFile && activeEntry);
   const tooLarge = Boolean(activeEntry && activeEntry.size > MAX_PREVIEW_BYTES);
@@ -138,7 +147,7 @@ export function CheckArchitecture({
         }
       });
     return () => controller.abort();
-  }, [api, canInlineLoad, effectiveFile, runId, tooLarge]);
+  }, [api, canInlineLoad, effectiveFile, runId, tooLarge, attempt]);
 
   const downloadCurrent = async () => {
     if (!effectiveFile || !api.downloadArtifact || downloading) return;
@@ -191,6 +200,7 @@ export function CheckArchitecture({
           )}
           <code>{result.spec_hash.slice(0, 12)}</code>
         </div>
+        {archiveWarning && <p className="warn-text small" role="note">{archiveWarning}</p>}
       </header>
 
       <div className="check-arch__viewer">
@@ -256,7 +266,9 @@ export function CheckArchitecture({
               ) : activeLoading ? (
                 <div className="arch-code__state"><QuietStatus busy>Загрузка файла</QuietStatus></div>
               ) : activeError !== null ? (
-                <p className="arch-code__state warn-text" role="alert">{describeError(activeError)}</p>
+                <p className="arch-code__state warn-text" role="alert">{describeError(activeError)}{" "}
+                  <button type="button" className="link-button" onClick={() => setAttempt(n => n + 1)}>Повторить</button>
+                </p>
               ) : activeText !== null ? (
                 lines.length === 1 && lines[0] === "" ? (
                   <p className="arch-code__state muted">Файл пустой.</p>

@@ -12,7 +12,9 @@ from ..behavior.expressions import Identifier
 from ..contracts import Contract
 from ..verification import BehaviorChecker, CheckLimits, VerificationReport, VerificationRequest, check_behavior
 from ..verification.contracts import VerificationEvent
-from ..verification.checker import InvalidCheckResult, make_request, spec_hash, validate_report
+from ..verification.checker import (
+    InvalidCheckResult, latest_property_results, make_request, spec_hash, usable_property_results, validate_report,
+)
 from .agent import create_agent
 from .dialogue import load_dialogue, load_pending
 from .llm_config import create_client
@@ -127,14 +129,19 @@ def validate_explanation(report, narrative):
 
 def model_context(request: VerificationRequest):
     model = request.model
+    selected = [prop for prop in model.properties if prop.id in request.property_ids]
+    linked = {rid for prop in selected for rid in prop.requirement_ids}
     return {
         "model_name": model.name,
         "spec_hash": spec_hash(model), "version_id": request.version_id,
         "limits": request.limits.model_dump(), "property_ids": request.property_ids,
         "variables": [{"id": item.id, "name": item.name} for item in model.variables],
         "transitions": [item.model_dump() for item in model.transitions],
-        "properties": [item.model_dump() for item in model.properties if item.id in request.property_ids],
+        "properties": [prop.model_dump() for prop in selected],
+        "unchecked_properties": [prop.model_dump(include={"id", "name", "requirement_ids"})
+                                 for prop in model.properties if prop.id not in request.property_ids],
         "requirements": [{"id": item.id, "text": item.text} for item in model.requirements],
+        "requirements_without_selected_property": [item.id for item in model.requirements if item.id not in linked],
     }
 
 
@@ -234,15 +241,71 @@ async def verify_dialogue(session: Session, checker: BehaviorChecker | None = No
     state = await load_dialogue(session)
     if state is None or state.status != "ready" or state.analysis.behavior is None:
         raise ValueError("Для проверки нужна готовая модель без открытых вопросов")
+    if not state.analysis.behavior.properties:
+        raise ValueError("В модели нет правил для проверки. Укажите проверяемое ограничение или цель.")
     return await verify_and_explain(state.analysis.behavior, checker, property_ids, limits, session, version_id=version_id, on_event=on_event)
 
 
-async def load_verification(session: Session) -> VerificationOutcome | None:
-    for item in reversed(await session.get_items()):
+def saved_verifications(items):
+    for item in items:
         content = item.get("content")
         if item.get("role") == "assistant" and isinstance(content, str) and content.startswith('{"analyst_verification":'):
-            return VerificationOutcome.model_validate(json.loads(content)["analyst_verification"])
-    return None
+            yield json.loads(content)["analyst_verification"]
+
+
+async def load_verification(session: Session) -> VerificationOutcome | None:
+    data = next(saved_verifications(reversed(await session.get_items())), None)
+    return VerificationOutcome.model_validate(data) if data is not None else None
+
+
+async def verification_context(session: Session, model: BehavioralModel, version_id: str | None):
+    """Последний запуск текущей версии и отдельные результаты более ранних проверок."""
+    from ..storage.session import StoredSession
+
+    digest = spec_hash(model)
+    records = None
+    if isinstance(session, StoredSession):
+        # История сообщений отражает время завершения и может не содержать уже записанный отчёт.
+        records = await asyncio.to_thread(session.store.analyst_checks, session.session_id, version_id)
+    if records is None:
+        records = saved_verifications(await session.get_items())
+    runs = {}
+    for index, data in enumerate(records):
+        if version_id is not None and data["request"].get("version_id") != version_id:
+            continue
+        if data["report"]["results"][0]["spec_hash"] != digest:
+            continue
+        # Позднее объяснение дополняет исходный запуск, сохраняя его место в истории.
+        runs[data.get("check_id") or index] = VerificationOutcome.model_validate(data)
+    if not runs:
+        return None
+    latest = next(reversed(runs.values()))
+    ids = [p.id for p in model.properties]
+    reports = [(run, run.report) for run in reversed(runs.values())
+               if run.report.version_id == latest.report.version_id]
+    selected = latest_property_results(reports, ids)
+    if not selected:
+        return None
+    previous = []
+    for prop_id, (run, result) in selected.items():
+        if run is latest:
+            continue
+        entry = {"check_id": run.check_id, "result": result.model_dump(mode="json")}
+        if run.explanation:
+            detail = next(p for p in run.explanation.properties if p.property_id == prop_id)
+            entry["explanation"] = detail.model_dump(mode="json")
+        previous.append(entry)
+    # При исключении неоднозначных свойств старого компилятора его общая сводка тоже ненадёжна.
+    current = [r for _, r in usable_property_results([(latest, latest.report)], ids)]
+    explanation = latest.explanation if len(current) == len(latest.report.results) else None
+    return {
+        "check_id": latest.check_id,
+        "completed_check_count": len(reports),
+        "report": VerificationReport(results=current).model_dump(mode="json") if current else None,
+        "question": explanation.question if explanation else None,
+        "explanation": explanation.model_dump(mode="json", exclude={"question"}) if explanation else None,
+        "previous_results": previous,
+    }
 
 
 async def resume_explanation(session: Session) -> VerificationOutcome:

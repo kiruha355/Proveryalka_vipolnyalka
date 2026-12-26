@@ -40,14 +40,20 @@ SCHEMAS = {
 }
 DESCRIPTIONS = {
     "create_model": "Store the finite behavior model you built from user requirements as an unapproved draft. "
-                    "Returns model_ref for check_behavior. Use parent for a new revision.",
-    "get_model": "Read an explicit immutable model version; approval is reported without changing it.",
-    "check_behavior": "Run the existing TLC service for an immutable model reference. Technical statuses stay inconclusive.",
+                    "Use variables[].id for variable expressions (name) and assignments (variable). "
+                    "Returns model_ref for check_behavior. Inspect model_warnings for constant conditions and "
+                    "equivalent rules on small domains. "
+                    "Use parent for a new revision.",
+    "get_model": "Read an immutable version and its approval. Pass only model_id and version_number in model.",
+    "check_behavior": "Run TLC for an immutable model. Technical statuses stay inconclusive. Report model_warnings "
+                      "alongside the verdicts. Check whether fixed flags or equivalent rules hide a difference in event order.",
     "get_tests": "Read actual tests of a stored generation pinned by model reference and code_hash; never generates tests implicitly.",
     "compare_with_code": "Run stored generation tests or compare a pinned repository snapshot through its evaluate adapter in Docker.",
     "list_models": "List accessible behavioral models with their latest and latest approved versions (MCP v2).",
     "get_spec_bundle": "Fetch the immutable language-agnostic Spec Bundle v1 (manifest, SPEC.md, model, TLA+, TLC report, conformance oracle, regression counterexamples).",
-    "verify_conformance": "Verify any-language implementation against the immutable model oracle via challenge-response (external agents) or host-driven sandbox execution.",
+    "verify_conformance": "Verify external challenge responses or a sandbox driver against all prepared rows and "
+                          "executable regressions by default. Check coverage and counts. A partial verdict means "
+                          "limited exploration or a subset of checks, even when all observed results agree.",
     "judge_diff": "Run the independent stateless CodeJudge over a diff, conformance report, and verification receipts against a pinned model version.",
 }
 
@@ -169,11 +175,12 @@ class LocalBoundary:
 
 class MCPIntegration:
     def __init__(self, backend, codegen=None, policy=None, path="/mcp", auth=None, *,
-                 bundles=None, conformance=None, judge=None, coding=None):
+                 bundles=None, conformance=None, judge=None, coding=None, http_api_available=True):
         self.policy = policy or LocalAccessPolicy()
         self.service = MCPService(
             backend, codegen, self.policy, auth=auth,
             bundles=bundles, conformance=conformance, judge=judge, coding=coding,
+            http_api_available=http_api_available,
         )
 
         async def list_tools(context, params):
@@ -182,7 +189,7 @@ class MCPIntegration:
                 outputSchema=ToolResult.model_json_schema(),
                 annotations=types.ToolAnnotations(readOnlyHint=name in READ_ONLY_TOOLS,
                                                   destructiveHint=False, openWorldHint=False),
-            ) for name in sorted(self.policy.tools)])
+            ) for name in sorted(self.service.available_tools())])
 
         async def call_tool(context, params):
             if params.name not in SCHEMAS:
@@ -193,7 +200,7 @@ class MCPIntegration:
                 except ValidationError as exc:
                     # Do not reflect untrusted inputs, source text or potential credentials in errors.
                     error = {"code": "INVALID_ARGUMENTS", "message": "Arguments do not match tool schema"}
-                    if params.name == "create_model":
+                    if params.name in ("create_model", "verify_conformance"):
                         error["fields"] = [{"path": e["loc"], "type": e["type"]} for e in exc.errors()[:5]]
                     result = self.service.result(None, "error", error=error)
                 else:

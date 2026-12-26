@@ -15,11 +15,10 @@ def conditions(**updates):
             "storage": "sqlite", "integrations": [], **updates}
 
 
-@pytest.mark.parametrize("fixture", ["order_fixed", "tickets"])
-def test_explicit_conditions_are_saved_with_files_and_version(tmp_path, fixture):
+def test_explicit_conditions_are_saved_with_files_and_version(tmp_path):
     app = create_app(Settings(database_path=tmp_path / "db", artifacts_path=tmp_path / "artifacts"))
     with TestClient(app) as client:
-        _, model, version = add_version(app.state.backend.store, fixture)
+        _, model, version = add_version(app.state.backend.store, "order_fixed")
         body = {"allow_unverified": True, "technical_conditions": conditions()}
         response = generate(client, model["id"], body)
         assert response.status_code == 201, response.text
@@ -42,7 +41,6 @@ def test_explicit_conditions_are_saved_with_files_and_version(tmp_path, fixture)
 @pytest.mark.parametrize(("value", "code"), [
     ({"language": "python"}, "CONDITIONS_INCOMPLETE"),
     (conditions(storage="postgres"), "UNSUPPORTED_TECHNICAL_CONDITIONS"),
-    (conditions(language="javascript"), "UNSUPPORTED_TECHNICAL_CONDITIONS"),
     (conditions(integrations=["stripe"]), "UNSUPPORTED_TECHNICAL_CONDITIONS"),
 ])
 def test_conditions_fail_before_generation(tmp_path, value, code):

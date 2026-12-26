@@ -19,6 +19,7 @@ class RepositoryContextSummary(Contract):
     source_id: str
     size_bytes: int
     ranges: list[RepositoryRange]
+    query: str | None = None
 
 
 def create_repository_browser_router(service, errors):
@@ -38,7 +39,7 @@ def create_repository_browser_router(service, errors):
         return {"commit_sha": snapshot["commit_sha"], "path": item["path"], "sha256": item["sha256"],
                 "start_line": start_line, "total_lines": len(lines), "lines": lines[start_line - 1:last]}
 
-    @router.get("/{snapshot_id}/context", response_model=RepositoryContextSummary | None, responses=errors)
+    @router.get("/{snapshot_id}/context", response_model=RepositoryContextSummary | None, response_model_exclude_none=True, responses=errors)
     def latest_context(session_id: str, snapshot_id: str):
         return service.repositories.latest_context(session_id, snapshot_id)
 

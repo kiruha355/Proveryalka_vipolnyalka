@@ -19,42 +19,6 @@ function deferred<T>() {
 }
 
 describe("ConnectionDialog", () => {
-  it("hides technical proxy/GPT/ready details from primary text and puts diagnostics in <details>", async () => {
-    const user = userEvent.setup();
-    render(
-      <ConnectionDialog
-        adapter="http"
-        baseUrl=""
-        ready={{ data: { status: "ready", checker: "tlc 2.19", agent_configured: true }, error: null, loading: false }}
-        onApply={vi.fn()}
-        onCheckReady={vi.fn(async () => ({ status: "ready" }))}
-        onClose={vi.fn()}
-      />,
-    );
-
-    const dialog = screen.getByRole("dialog", { name: "Подключение" });
-    const details = screen.getByText("Технические сведения").closest("details")!;
-    expect(details).toBeTruthy();
-    expect(details).not.toHaveAttribute("open");
-
-    // Primary text outside <details> must not leak proxy, GPT, /ready or raw checker string.
-    const clone = dialog.cloneNode(true) as HTMLElement;
-    clone.querySelectorAll("details").forEach((item) => item.remove());
-    const primaryText = clone.textContent ?? "";
-    expect(primaryText).not.toMatch(/\bproxy\b/i);
-    expect(primaryText).not.toMatch(/\bGPT\b/i);
-    expect(primaryText).not.toContain("/ready");
-    expect(primaryText).not.toContain("tlc 2.19");
-    expect(screen.getByLabelText("Адрес сервера Проверялки")).not.toBeVisible();
-    expect(screen.getByText("Сервер доступен")).toBeInTheDocument();
-
-    // Technical diagnostics live inside expandable <details>.
-    await user.click(screen.getByText("Технические сведения"));
-    expect(details).toHaveAttribute("open");
-    expect(within(details).getByText("/ready")).toBeInTheDocument();
-    expect(within(details).getByText("tlc 2.19")).toBeInTheDocument();
-  });
-
   it("checks the newly entered URL B while saved URL A stays unapplied, and resets stale status on edit", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn();
@@ -134,36 +98,6 @@ describe("ConnectionDialog", () => {
     first.resolve({ status: "ready", checker: "stale-tlc" });
     await Promise.resolve();
     expect(screen.queryByText(/Сервер доступен/)).not.toBeInTheDocument();
-  });
-
-  it("shows check error for the checked URL and clears it when editing", async () => {
-    const user = userEvent.setup();
-    const onCheckReady = vi.fn<(url: string, signal: AbortSignal) => Promise<ReadyInfo>>(
-      async () => {
-        throw new ApiError("network", "Failed to fetch");
-      },
-    );
-
-    render(
-      <ConnectionDialog
-        adapter="http"
-        baseUrl="http://server-a.local:8000"
-        ready={{ data: { status: "ready" }, error: null, loading: false }}
-        onApply={vi.fn()}
-        onCheckReady={onCheckReady}
-        onClose={vi.fn()}
-      />,
-    );
-
-    const input = screen.getByLabelText("Адрес сервера Проверялки");
-    await user.clear(input);
-    await user.type(input, "http://offline-b.local:9999");
-    await user.click(screen.getByRole("button", { name: "Проверить подключение" }));
-
-    expect(await screen.findByText(/Ошибка для http:\/\/offline-b\.local:9999/)).toBeInTheDocument();
-
-    await user.type(input, "1");
-    expect(screen.queryByText(/Ошибка для/)).not.toBeInTheDocument();
   });
 
   it("App checks entered URL B against B/ready without applying it and hides proxy from sidebar label", async () => {

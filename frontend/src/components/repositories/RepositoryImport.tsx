@@ -40,11 +40,12 @@ export function RepositoryImport({ branches, connections, refreshUrl, previousBr
   const source = { remote_url: remote.trim(), ...(chosen ? { credential_ref: chosen } : {}) };
   const pending = busy || (!!credential && !chosen);
   const changed = error instanceof ApiError && error.code === "REPOSITORY_BRANCH_CHANGED";
+  const invalidRef = manual && error instanceof ApiError && error.code === "REPOSITORY_REVISION_INVALID";
   const refreshList = changed || options?.branches.length === 0;
-  const invalid = (!!options && !selected && !refreshList) || (!!branches && manual && !ref.trim());
+  const invalid = invalidRef || (!!options && !selected && !refreshList) || (!!branches && manual && !ref.trim());
   const action = refreshList ? "Обновить ветки"
     : !manual && !options ? (loadError ? "Повторить" : "Показать ветки")
-    : error !== null ? "Повторить"
+    : error !== null && !invalidRef ? "Повторить"
     : refreshUrl ? "Создать новый снимок" : "Загрузить снимок";
 
   function resetBranches() {
@@ -140,7 +141,8 @@ export function RepositoryImport({ branches, connections, refreshUrl, previousBr
     </>}
     {manual && <label>Ветка или коммит
       <input className="input" value={ref} required={!!branches} disabled={busy}
-        maxLength={1024} placeholder={branches ? "Имя ветки или SHA коммита" : "HEAD"} onChange={event => setRef(event.target.value)} />
+        maxLength={1024} placeholder={branches ? "Имя ветки или SHA коммита" : "HEAD"}
+        onChange={event => { setRef(event.target.value); setError(null); }} />
     </label>}
     {options && (options.branches.length ? <>
       <label>Ветка<select className="input" value={selected?.name ?? ""} disabled={pending || loading}

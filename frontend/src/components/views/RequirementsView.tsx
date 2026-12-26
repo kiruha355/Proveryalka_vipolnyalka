@@ -2,7 +2,7 @@ import { SkippedFiles } from "../SkippedFiles";
 import { useCore } from "../../app/core";
 import type { WorkspaceViewProps } from "../../app/extensions";
 import type { DialogueState, ExtractedRequirement, Question, Source } from "../../api/types";
-import { highlightSpans, indexRequirements, refMatches } from "../../domain/requirements";
+import { highlightSpans, indexRequirements, refMatches, unlinkedRequirementIds } from "../../domain/requirements";
 import { describeError } from "../../api/errors";
 import { ImageQuote, ImageSourceLink } from "../images/ImageCitation";
 
@@ -62,6 +62,7 @@ export function RequirementsView({ context }: WorkspaceViewProps) {
   const documents = core.workspace.upload.documents;
   const fromVersion = version !== null;
   const requirements = version?.spec.requirements ?? dialogue?.analysis.requirements ?? [];
+  const unlinked = new Set(version ? unlinkedRequirementIds(version.spec) : []);
   const sources = version?.spec.sources ?? dialogue?.sources ?? core.workspace.detail.data?.sources ?? [];
   const index = context.requirements ?? indexRequirements(requirements, sources);
   const active = context.selection.element?.kind === "requirement" ? context.selection.element.id : null;
@@ -107,6 +108,7 @@ export function RequirementsView({ context }: WorkspaceViewProps) {
                 </button>
                 <div className="requirement__body">
                   <p>{r.text}</p>
+                  {unlinked.has(r.id) && <p className="small tone--incomplete">Нет связи с моделью. Проверка не охватывает это требование.</p>}
                   {corrected.has(r.id) && (
                     <p className="small warn-text">Изменено после ответа: «{corrected.get(r.id)!.quote}»</p>
                   )}

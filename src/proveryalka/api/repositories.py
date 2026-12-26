@@ -5,11 +5,11 @@ from ..contracts import ErrorResponse, Run
 from ..sources.repositories.dto import (
     RepositoryBranches, RepositoryBranchQuery,
     RepositoryContext, RepositoryImport, RepositoryPlan, RepositoryRefresh, RepositoryScope, RepositorySelection, RepositorySnapshot,
+    SessionRepositoryImport,
 )
 
 
 def create_repository_router(service, backend):
-    from ..services import ServiceError
     from ..sources.repositories.dto import RepositorySelectionRequest
     from .repository_browser import create_repository_browser_router
 
@@ -22,6 +22,11 @@ def create_repository_router(service, backend):
     @routes.post("/api/repositories/branches", tags=["repositories"], response_model=RepositoryBranches, responses=errors)
     def list_repository_branches(body: RepositoryBranchQuery):
         return service.branches(body)
+
+    @routes.post("/api/sessions/from-repository", tags=["repositories"], response_model=SessionRepositoryImport,
+                 status_code=201, responses=errors)
+    def create_session_from_repository(body: RepositoryImport, idempotency_key: str = Header(min_length=1, max_length=128)):
+        return service.import_snapshot(None, body, idempotency_key)
 
     @router.post("", response_model=RepositorySnapshot, status_code=201, responses=errors)
     def import_snapshot(session_id: str, body: RepositoryImport,
@@ -46,29 +51,15 @@ def create_repository_router(service, backend):
                 idempotency_key: str = Header(min_length=1, max_length=128)):
         return service.refresh(session_id, snapshot_id, body.model_dump(), idempotency_key)
 
-    def resolve_selection(session_id, snapshot_id, body):
-        plan = getattr(service, "plan", None)
-        if body.files and not getattr(body, "auto_select", False):
-            explicit = body.model_dump(exclude={"auto_select"}, exclude_none=True)
-            if "query" not in explicit or plan is not None:
-                return explicit
-        plan = getattr(service, "plan", None)
-        if plan is None:
-            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "Repository selection service is unavailable")
-        snapshot = service.repositories.get(session_id, snapshot_id)
-        if body.manifest_sha256 != snapshot["manifest_sha256"]:
-            raise ServiceError(409, "REPOSITORY_MANIFEST_MISMATCH", "Snapshot manifest hash differs; reload the index")
-        return plan(session_id, snapshot_id, body.query or "")["selection"]
-
     @router.post("/{snapshot_id}/context", response_model=RepositoryContext, status_code=201, responses=errors)
     def context(session_id: str, snapshot_id: str, body: RepositorySelection | RepositorySelectionRequest,
                 idempotency_key: str = Header(min_length=1, max_length=128)):
-        return service.materialize(session_id, snapshot_id, resolve_selection(session_id, snapshot_id, body), idempotency_key)
+        return service.materialize(session_id, snapshot_id, body, idempotency_key)
 
     @router.post("/{snapshot_id}/analysis", response_model=Run, status_code=202, responses=errors)
     def analyze(session_id: str, snapshot_id: str, body: RepositorySelection | RepositorySelectionRequest,
                 idempotency_key: str = Header(min_length=1, max_length=128)):
-        return service.analyze(session_id, snapshot_id, resolve_selection(session_id, snapshot_id, body), idempotency_key, backend)
+        return service.analyze(session_id, snapshot_id, body, idempotency_key, backend)
 
     router.include_router(create_repository_browser_router(service, errors))
     routes.include_router(router)

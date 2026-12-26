@@ -35,7 +35,7 @@ import type {
   TraceView,
   TransitionFlowEdge,
 } from "../flow-elements";
-import type { GraphLayout } from "../layout";
+import { wrapRow, type GraphLayout } from "../layout";
 import type { StateProjection } from "../projection";
 
 type CanvasActions = {
@@ -90,10 +90,10 @@ export const StageNode = memo(function StageNode({
       {data.initial && <span className="pv-stage__start">Начало</span>}
       {data.rows.length > 0 ? (
         <dl className="pv-stage__rows">
-          {data.rows.map((row) => (
-            <div key={row.name} className={cx(row.value === "нет" && "is-off")}>
+          {data.rows.map((row, index) => (
+            <div key={index} className={cx(row.value === "нет" && "is-off", wrapRow(row) && "is-wrapped")}>
               <dt title={row.name}>{row.name}</dt>
-              <dd>{row.value}</dd>
+              <dd title={row.value}>{row.value}</dd>
             </div>
           ))}
         </dl>
@@ -135,6 +135,20 @@ function edgePath(props: EdgeProps<TransitionFlowEdge>): {
     };
   }
   if ((route === "back" || route === "skip") && data?.arcY != null) {
+    if (data.arcSides) {
+      const { source: from, target: to } = data.arcSides;
+      const y = data.arcY;
+      const bend = route === "back" ? -8 : 8;
+      const exit = sourceY + 2 * bend;
+      const entry = targetY + 2 * bend;
+      return {
+        path: `M ${sourceX} ${sourceY} C ${sourceX} ${exit}, ${from} ${sourceY}, ${from} ${exit} ` +
+          `V ${y - bend} Q ${from} ${y} ${from + bend} ${y} H ${to - bend} Q ${to} ${y} ${to} ${y - bend} ` +
+          `V ${entry} C ${to} ${targetY}, ${targetX} ${entry}, ${targetX} ${targetY}`,
+        labelX: (from + to) / 2,
+        labelY: y,
+      };
+    }
     // У кубической кривой с контрольными точками на высоте c крайняя точка
     // проходит на 3/4 пути к c, поэтому c выносится дальше arcY.
     const toControl = (from: number) => from + (data.arcY! - from) / 0.75;
@@ -439,6 +453,16 @@ function FitOnChange({
     height: 0,
   });
 
+  const anchorVisible = useCallback((width: number, height: number) => {
+    const box = anchorRef.current;
+    if (!box) return true;
+    const { x, y, zoom } = flow.getViewport();
+    const left = box.x * zoom + x;
+    const top = box.y * zoom + y;
+    return left >= 0 && top >= 0 &&
+      left + box.width * zoom <= width && top + box.height * zoom <= height;
+  }, [flow]);
+
   const applyForSize = useCallback(
     (width: number, height: number) => {
       if (width <= 0 || height <= 0) return false;
@@ -487,7 +511,10 @@ function FitOnChange({
         const crossedBreakpoint =
           (prev.width < NARROW_CANVAS_BREAKPOINT) !==
           (width < NARROW_CANVAS_BREAKPOINT);
-        if (becameVisible || crossedBreakpoint) {
+        // При сужении окна оставляем видимый этап в кадре, не сбрасывая ручную панораму.
+        const clipped = anchorVisible(prev.width, prev.height) && !anchorVisible(width, height);
+        lastSizeRef.current = { width, height };
+        if (becameVisible || crossedBreakpoint || clipped) {
           applyForSize(width, height);
         }
       });
@@ -497,19 +524,17 @@ function FitOnChange({
       cancelAnimationFrame(frame);
       observer?.disconnect();
     };
-  }, [applyForSize, flowContainerRef, token]);
+  }, [applyForSize, anchorVisible, flowContainerRef, token]);
 
   // Шаг трассы за пределами окна: сдвинуть холст к текущему этапу без смены масштаба.
   useEffect(() => {
     const box = anchorRef.current;
     const { width, height } = lastSizeRef.current;
     if (!box || width <= 0 || height <= 0) return;
-    const { x, y, zoom } = flow.getViewport();
-    const left = box.x * zoom + x;
-    const top = box.y * zoom + y;
-    if (left >= 0 && top >= 0 && left + box.width * zoom <= width && top + box.height * zoom <= height) return;
+    if (anchorVisible(width, height)) return;
+    const { zoom } = flow.getViewport();
     void flow.setCenter(box.x + box.width / 2, box.y + box.height / 2, { zoom, duration: 0 });
-  }, [anchor?.id, flow]);
+  }, [anchor?.id, anchorVisible, flow]);
   return null;
 }
 

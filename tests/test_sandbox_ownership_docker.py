@@ -52,3 +52,40 @@ def test_startup_cleanup_and_cancel_preserve_other_active_instance(tmp_path):
             await service.close()
         assert not await running(first) and not await running(second)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_interrupted_coding_command_cannot_write_after_return(tmp_path, cancel):
+    from proveryalka.coding.sandbox import LocalDockerSandboxProvider
+
+    async def scenario():
+        provider = LocalDockerSandboxProvider()
+        workspace = await provider.open_workspace(
+            workspace_dir=tmp_path, spec_dir=None, stack="python", session_id="interrupted_" + uuid4().hex,
+        )
+        try:
+            assert (await workspace.exec_command("echo ready")).exit_code == 0
+            task = asyncio.create_task(workspace.exec_command(
+                "echo started > running; while [ ! -f resume ]; do sleep 0.1; done; echo obsolete > result",
+                timeout_seconds=30 if cancel else 2,
+            ))
+            for _ in range(100):
+                if (tmp_path / "running").exists() or task.done():
+                    break
+                await asyncio.sleep(.05)
+            assert (tmp_path / "running").exists()
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                result = await task
+                assert result.timed_out and result.exit_code == 124
+            code, out, _ = await run_tool(["docker", "ps", "-aq", "--filter", f"label={OWNER_LABEL}={provider.owner_id}"])
+            assert code == 0 and not out.strip()
+            next_result = await workspace.exec_command("echo current > result; touch resume; cat result")
+            assert next_result.exit_code == 0 and next_result.stdout.strip() == "current"
+        finally:
+            await workspace.close()
+
+    asyncio.run(scenario())

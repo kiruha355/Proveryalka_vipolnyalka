@@ -20,7 +20,7 @@ export class ApiError extends Error {
   get retryable(): boolean {
     if (this.kind === "network" || this.kind === "malformed") return true;
     if (this.kind !== "http" || this.status === null) return false;
-    return this.status === 429 || this.status === 502 || this.status === 503 || this.status === 504;
+    return this.status === 408 || this.status === 429 || this.status >= 500;
   }
 }
 
@@ -50,6 +50,7 @@ const CODE_TEXT: Record<string, string> = {
   INVALID_APPLICATION_PLAN: "Агент не смог связать код приложения с моделью. Повторите генерацию.",
   APPLICATION_PLANNER_FAILED: "Агент не подготовил код приложения. Повторите генерацию.",
   SESSION_BUSY: "В этой сессии агент ещё работает. Дождитесь завершения или остановите его.",
+  CODING_TURN_BUSY: "На момент запроса проект был занят другой операцией.",
   INPUT_LIMIT: "Текст пустой или длиннее допустимого лимита сервера.",
   QUEUE_FULL: "Очередь сервера заполнена. Повторите через несколько секунд.",
   INVALID_CURSOR: "Сервер не знает позицию потока событий; события загружаются заново.",
@@ -82,8 +83,14 @@ const CODE_TEXT: Record<string, string> = {
   CONTEXT_LIMIT: "Контекст диалога слишком велик для одного запуска агента.",
   REPOSITORY_ACCESS_REQUIRED: "Репозиторий не найден или закрыт. Проверьте адрес и ветку.",
   REPOSITORY_ACCESS_DENIED: "Хостинг отказал в чтении репозитория. Проверьте права подключения.",
+  REPOSITORY_EMPTY: "У репозитория нет ветки по умолчанию. Создайте или выберите её на хостинге.",
   REPOSITORY_URL_DENIED: "Укажите HTTPS-адрес проекта на GitHub или GitLab без ветки и пути к файлу.",
   REPOSITORY_BRANCH_CHANGED: "Ветка обновилась после выбора. Загрузите список веток заново и проверьте коммит.",
+  REPOSITORY_REVISION_INVALID: "Ревизия не найдена. Проверьте имя ветки или SHA коммита.",
+  REPOSITORY_FILE_AMBIGUOUS: "В снимке несколько файлов с таким именем. Укажите путь от корня репозитория.",
+  REPOSITORY_FILE_UNAVAILABLE: "В снимке нет запрошенного файла. Проверьте путь и список пропущенных файлов.",
+  REPOSITORY_REFERENCE_INVALID: "Цитата выходит за границы файла. Откройте снимок и проверьте выбранные строки.",
+  REPOSITORY_FILE_SIZE_LIMIT: "В репозитории есть слишком большой текстовый файл. Приложите нужные файлы к чату отдельно.",
   REPOSITORY_INVALID_BRANCHES: "Хостинг вернул неполные данные о ветках. Можно указать коммит вручную.",
   REPOSITORY_RATE_LIMIT: "Хостинг ограничил число запросов. Повторите позже.",
   REPOSITORY_BUSY: "Идёт загрузка других репозиториев. Повторите чуть позже.",
@@ -131,6 +138,7 @@ export function describeError(error: unknown): string {
     if (error.kind === "malformed") return `Сервер вернул ответ в неожиданном формате: ${error.message}`;
     if (error.kind === "unsupported") return error.message;
     if (requiresSignIn(error)) return CODE_TEXT[error.code ?? "AUTH_REQUIRED"] ?? CODE_TEXT.AUTH_REQUIRED!;
+    if (error.code === "REPOSITORY_REVIEW_QUOTE_INVALID") return error.message;
     const known = describeCode(error.code);
     if (error.status === 403) return known ?? "Доступ отклонён сервером.";
     const status = error.status ? `HTTP ${error.status}` : "HTTP";

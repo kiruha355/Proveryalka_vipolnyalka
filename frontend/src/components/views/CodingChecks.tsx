@@ -4,11 +4,12 @@ import { describeCode } from "../../api/errors";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import { projectTests, type CodingProgress } from "../../domain/codingProgress";
 import { formatValue } from "../../domain/expression";
+import { unlinkedRequirementIds } from "../../domain/requirements";
 import { statusInfo } from "../../domain/status";
 import { Alert, Check, Chevron, ChevronRight, Close } from "../icons";
 import { RequirementChips } from "../RequirementChips";
 import { CodingDiff } from "./CodingDiff";
-import { CodingAttempts, Comparison, Differences, stateText } from "./CodingAttempts";
+import { CodingAttempts, Comparison, Coverage, Differences, hasComparison, stateText } from "./CodingAttempts";
 
 const VERDICTS = {
   PASS: "Одобрено", PASS_WITH_LIMITATIONS: "С ограничениями",
@@ -50,7 +51,9 @@ function CaseBreakdown({ counts }: { counts: Record<string, number> }) {
 type Tone = "idle" | "busy" | "pass" | "fail" | "warn";
 const STATES = { idle: "Нет результата", busy: "В работе", pass: "Успешно", fail: "Ошибка", warn: "Есть ограничения" };
 
-function Step({ label, tone, score, children }: { label: string; tone: Tone; score: string; children?: ReactNode }) {
+function Step({ label, tone, score, state = STATES[tone], children }: {
+  label: string; tone: Tone; score: string; state?: string; children?: ReactNode;
+}) {
   const [opened, setOpened] = useState(false);
   const content = <>
     <span className="coding-step__icon" aria-hidden="true">
@@ -59,7 +62,7 @@ function Step({ label, tone, score, children }: { label: string; tone: Tone; sco
     </span>
     <span className="coding-step__label" aria-hidden="true">{label}</span>
     <span className="coding-step__score" aria-live="polite" aria-atomic="true">
-      <span className="visually-hidden">{label} · {STATES[tone]} </span>{score}
+      <span className="visually-hidden">{label} · {state !== score && `${state} `}</span>{score}
     </span>
     {children && <ChevronRight className="coding-step__arrow" size={16} />}
   </>;
@@ -124,7 +127,7 @@ function TestNames({ output }: { output: string }) {
 
 function Scenarios({ run, context }: { run: ConformanceRunView; context: WorkspaceContextValue }) {
   const spec = context.version?.spec;
-  if (!spec || run.verdict !== "matches" || !run.scenarios?.length) return null;
+  if (!spec || (run.verdict !== "matches" && run.verdict !== "partial") || !run.scenarios?.length) return null;
   return <div className="coding-scenarios">
     {run.scenarios.filter(item => item.featured).map(item => {
       const action = spec.transitions.find(t => t.id === item.transition)?.name ?? item.transition;
@@ -186,12 +189,13 @@ function Review({ report, run, context }: {
   const passed = checks.filter(([, check]) => check.status === "pass").length;
   const failed = checks.some(([, check]) => check.status === "fail");
   return <>
-    {run && !!run.counts.total_cases && <div className="coding-step__pair">
+    {run && <div className="coding-step__pair">
       <strong>Соответствие модели</strong>
       <strong className={run.verdict === "matches" ? "coding-match" : "warn-text"}>
-        {run.counts.passed_cases} / {run.counts.total_cases}
+        {hasComparison(run) ? `${run.counts.passed_cases} / ${run.counts.total_cases}` : "Ошибка"}
       </strong>
     </div>}
+    {run && <Coverage run={run} />}
     {run && <Scenarios run={run} context={context} />}
     {run && !!run.differences.length && <Differences run={run} />}
     {report.findings.map((item, index) => (
@@ -230,18 +234,24 @@ export function CodingChecks({ api, session, context, live }: Props) {
   const files = live?.files ?? diff.changed_files;
   const ruleState = tlc?.state ?? summary.tlc_state;
   const rules = tlc?.properties ?? [];
+  const unlinked = unlinkedRequirementIds(context.version!.spec);
   const held = rules.filter(p => p.status === "PROPERTY_HOLDS").length;
   const tests = projectTests(session, live);
   const total = tests.passed + tests.failed + tests.skipped;
   const checking = live?.checking.some(c => c.purpose !== "smoke");
   const starting = live?.checking.some(c => c.purpose === "smoke");
   const startFailed = tests.smoke.some(r => r.verification_status === "failed");
+  const checked = !live && (session.turns.length > 0 || session.receipts.length > 0);
+  const issues = checked ? summary.runtime_issues : undefined;
+  const testIssue = issues?.tests ?? issues?.environment;
+  const testsIncomplete = !live && total > 0 && summary.tests_passed === false;
+  const launchIssue = issues ? issues.launch ?? issues.environment : checked && summary.missing_runtime_checks?.join(", ");
   const started = tests.smoke.length > 0 && tests.smoke.every(r => r.verification_status === "verified_empirically");
   const unavailable = !live && session.sandbox_capabilities?.available === false;
   const saved = session.latest_conformance;
-  const stale = summary.conformance_verdict === "stale" || !!saved && saved.workspace_tree_hash !== session.workspace_tree_hash;
+  const stale = !live && (summary.conformance_verdict === "stale" || !!saved && saved.workspace_tree_hash !== session.workspace_tree_hash);
   const run = live ? live.conformance : stale ? null : saved;
-  const counts = run?.counts;
+  const counts = run && hasComparison(run) ? run.counts : null;
   const review = session.latest_judge;
   const report = !live && !stale && review?.verified_summary.workspace_tree_hash === session.workspace_tree_hash
     && review.conformance_run_id === (saved?.conformance_run_id ?? null) ? review : null;
@@ -267,15 +277,24 @@ export function CodingChecks({ api, session, context, live }: Props) {
           : ruleState === "holds" ? "Выполнены" : ruleState === "violated" ? "Нарушены" : "Нет вывода"}>
         {rules.length > 0 && <RuleDetails context={context} session={session} />}
       </Step>
+      {unlinked.length > 0 && <Step label="Требования без связи с моделью" tone="warn"
+        score={`${unlinked.length} из ${context.version!.spec.requirements.length}`}>
+        <p>Проверка модели не охватывает эти требования.</p>
+        <RequirementChips ids={unlinked} index={context.requirements}
+          onSelect={id => context.select({ kind: "requirement", id })} />
+      </Step>}
       <Step label="Тесты проекта"
-        tone={checking ? "busy" : tests.error ? "fail" : unavailable || tests.unknown || tests.skipped ? "warn" : total ? "pass" : "idle"}
+        tone={checking ? "busy" : tests.error ? "fail"
+          : unavailable || testIssue || testsIncomplete || tests.unknown || tests.skipped ? "warn" : total ? "pass" : "idle"}
         score={checking ? "Запуск…" : tests.error ? "Ошибка" : unavailable ? "Недоступны"
-          : tests.unknown ? "Не подтверждены" : tests.skipped ? `Пропущено · ${tests.skipped}`
+          : testIssue ? "Не все среды" : tests.unknown || testsIncomplete ? "Не подтверждены" : tests.skipped ? `Пропущено · ${tests.skipped}`
           : tests.runs.length > 1 ? `Запусков · ${tests.runs.length}` : total ? `${tests.passed} / ${total}` : waiting}>
-        {(tests.runs.length > 0 || unavailable) && <>
+        {(tests.runs.length > 0 || unavailable || testIssue) && <>
           {unavailable && <p>Запустить код для проверки не удалось.</p>}
-          {tests.runs.map(({ command, parsed_tests: parsed, exit_code, stderr_excerpt, stdout_excerpt }, index) => (
+          {testIssue && <p className="warn-text">Не подтверждено · {testIssue}</p>}
+          {tests.runs.map(({ command, sandbox_profile, parsed_tests: parsed, exit_code, stderr_excerpt, stdout_excerpt }, index) => (
             <div key={index}>
+              {sandbox_profile && <p className="muted">{sandbox_profile}</p>}
               <code>{command}</code>
               <p>{parsed ? `Прошли ${parsed.passed ?? "—"} · Ошибок ${parsed.failed ?? "—"} · Пропущено ${parsed.skipped ?? "—"}`
                 : "Число тестов не подтверждено"}{exit_code !== 0 && ` · Код выхода ${exit_code}`}</p>
@@ -288,34 +307,44 @@ export function CodingChecks({ api, session, context, live }: Props) {
           ))}
         </>}
       </Step>
-      {(session.snapshot_id || starting || tests.smoke.length > 0) && (
+      {(session.snapshot_id || starting || tests.smoke.length > 0 || launchIssue) && (
         <Step label="Запуск проекта"
-          tone={starting ? "busy" : startFailed ? "fail" : started ? "pass" : live || !session.turns.length ? "idle" : "warn"}
-          score={starting ? "Проверяю…" : startFailed ? "Ошибка" : started ? "Успешно" : unavailable ? "Недоступен" : waiting}>
-          {tests.smoke.length > 0 && tests.smoke.map((run, i) => <div key={i}>
-            <code>{run.command}</code>
-            <p>Код выхода · {run.exit_code}</p>
-            {(run.stdout_excerpt || run.stderr_excerpt) &&
-              <pre tabIndex={0}>{[run.stdout_excerpt, run.stderr_excerpt].filter(Boolean).join("\n")}</pre>}
-          </div>)}
+          tone={starting ? "busy" : startFailed ? "fail" : launchIssue ? "warn" : started ? "pass" : live || !session.turns.length ? "idle" : "warn"}
+          score={starting ? "Проверяю…" : startFailed ? "Ошибка" : launchIssue ? "Не все среды" : started ? "Успешно" : unavailable ? "Недоступен" : waiting}>
+          {(launchIssue || tests.smoke.length > 0) && <>
+            {launchIssue && <p className="warn-text">Не подтверждено · {launchIssue}</p>}
+            {tests.smoke.map((run, i) => <div key={i}>
+              {run.sandbox_profile && <p className="muted">{run.sandbox_profile}</p>}
+              <code>{run.command}</code>
+              <p>Код выхода · {run.exit_code}</p>
+              {(run.stdout_excerpt || run.stderr_excerpt) &&
+                <pre tabIndex={0}>{[run.stdout_excerpt, run.stderr_excerpt].filter(Boolean).join("\n")}</pre>}
+            </div>)}
+          </>}
         </Step>
       )}
       <Step label="Соответствие модели"
-        tone={live?.comparing ? "busy" : !run ? "idle" : run.verdict === "matches" ? "pass" : "fail"}
-        score={live?.comparing ? "Сверяю…" : counts?.total_cases ? `${counts.passed_cases} / ${counts.total_cases}`
-          : run ? "Ошибка" : !live && stale ? "Код изменён" : waiting}>
-        {counts && <>
+        tone={live?.comparing ? "busy" : stale ? "warn" : !run ? "idle" : run.verdict === "matches" ? "pass" : run.verdict === "partial" ? "warn" : "fail"}
+        state={!live?.comparing && run?.verdict === "mismatch" ? "Есть расхождения" : undefined}
+        score={live?.comparing ? "Сверяю…" : run?.verdict === "partial" ? "Частично"
+          : counts ? `${counts.passed_cases} / ${counts.total_cases}`
+          : run ? "Ошибка" : stale ? "Нужна новая сверка" : waiting}>
+        {stale ? <p className="warn-text">
+          {summary.conformance_stale_reason === "oracle_changed" ? "Обновилась спецификация или правила сверки."
+            : summary.conformance_stale_reason === "workspace_changed" ? "Код проекта изменился." : "Результат устарел."}
+          {" "}Повторите сверку проекта и ревью.
+        </p> : run && <>
+          <Coverage run={run} />
           {!live && saved && <p className="muted">Проект агента {saved.workspace_tree_hash.slice(0, 8)} · модель v{session.model_ref.version_number}</p>}
-          {!live && saved && <TransitionTable key={saved.conformance_run_id} run={saved} context={context} />}
-          {!live && saved?.scenarios?.length ? <details>
+          {counts && !live && saved && <TransitionTable key={saved.conformance_run_id} run={saved} context={context} />}
+          {counts && (!live && saved?.scenarios?.length ? <details>
             <summary>Результаты по типам проверок</summary>
             <CaseBreakdown counts={counts} />
-          </details> : <CaseBreakdown counts={counts} />}
+          </details> : <CaseBreakdown counts={counts} />)}
           {!live && saved && <>
             <Differences run={saved} />
             <CodingAttempts key={saved.conformance_run_id} api={api} session={session} />
           </>}
-          {!counts.total_cases && <p>Сверку не удалось завершить.</p>}
         </>}
       </Step>
       <Step label="Ревью кода · CodeJudge"

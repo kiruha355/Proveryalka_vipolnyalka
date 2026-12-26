@@ -77,5 +77,5 @@ async def run_agent(agent, input, **kwargs):
         raise AgentError("PROVIDER_ERROR", "Провайдер вернул ошибку ответа") from error
     except MaxTurnsExceeded as error:
         raise AgentError("TURN_LIMIT", "Агент превысил лимит шагов") from error
-    except TimeoutError as error:
+    except (asyncio.TimeoutError, TimeoutError) as error:
         raise AgentError("RUN_TIMEOUT", "Запуск агента превысил допустимое время") from error

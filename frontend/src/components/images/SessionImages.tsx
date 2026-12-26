@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { newKey, type ProveryalkaApi } from "../../api/api";
-import { ApiError, describeCode, requiresSignIn } from "../../api/errors";
+import { useEffect, useState } from "react";
+import type { ProveryalkaApi } from "../../api/api";
+import { ApiError, describeCode } from "../../api/errors";
 import type { ImageAnalysisRecord, ImageRegion, ImageSource } from "../../api/images";
 import { loadLocal, updateLocal } from "../../state/persist";
 import { ErrorNotice, QuietStatus } from "../Notice";
@@ -12,7 +12,6 @@ export function useSessionImages(api: ProveryalkaApi, sessionId: string, enabled
   const [error, setError] = useState<unknown>(null);
   const [reload, setReload] = useState(0);
   const [selectedId, setSelectedId] = useState(() => loadLocal(api, sessionId).openImageId ?? null);
-  const analysisKeys = useRef(new Map<string, string>());
 
   useEffect(() => {
     if (!enabled || !api.listImages) return;
@@ -39,7 +38,7 @@ export function useSessionImages(api: ProveryalkaApi, sessionId: string, enabled
     select(image.id);
   } : undefined;
 
-  return { images, selectedId, select, upload, error, analysisKeys: analysisKeys.current, retry: () => setReload(current => current + 1) };
+  return { images, selectedId, select, upload, error, retry: () => setReload(current => current + 1) };
 }
 
 interface LibraryProps {
@@ -69,7 +68,6 @@ export function SessionImages({ api, sessionId, library, blocked, onUse }: Libra
             {library.images.map(image => <option key={image.id} value={image.id}>{image.filename}</option>)}
           </select>}
           <ImageAnalyses key={selected.id} api={api} sessionId={sessionId} image={selected} blocked={blocked}
-            analysisKeys={library.analysisKeys}
             onUse={(id, region) => { library.select(null); onUse(selected, id, region); }} />
         </ImageDialog>
       )}
@@ -77,22 +75,30 @@ export function SessionImages({ api, sessionId, library, blocked, onUse }: Libra
   );
 }
 
-function sameRegion(a: ImageRegion | null, b: ImageRegion | null): boolean {
-  if (a === null || b === null) return a === b;
-  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+function matchesRegion(record: ImageAnalysisRecord, area: ImageRegion | null): boolean {
+  const saved = record.result?.source_refs[0]?.region ?? record.region ?? null;
+  if (saved === null || area === null) return saved === area;
+  return saved.x === area.x && saved.y === area.y && saved.width === area.width && saved.height === area.height;
 }
 
-function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: {
+function hasAnalysis(records: ImageAnalysisRecord[], area: ImageRegion | null): boolean {
+  return records.some(record => record.state !== "failed" && matchesRegion(record, area));
+}
+
+function attemptCount(records: ImageAnalysisRecord[], area: ImageRegion | null): number {
+  return records.filter(record => matchesRegion(record, area)).length;
+}
+
+function ImageAnalyses({ api, sessionId, image, blocked, onUse }: {
   api: ProveryalkaApi; sessionId: string; image: ImageSource; blocked: boolean; onUse(id: string, region: ImageRegion | null): void;
-  analysisKeys: Map<string, string>;
 }) {
   const [drawing, setDrawing] = useState(false);
   const [region, setRegion] = useState<ImageRegion | null>(null);
   const [marked, setMarked] = useState<ImageRegion | null>(null);
   const [records, setRecords] = useState<ImageAnalysisRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!!api.listImageAnalyses);
   const [readError, setReadError] = useState<unknown>(null);
-  const [analysisError, setAnalysisError] = useState<{ error: unknown; region: ImageRegion | null; retryKey?: string } | null>(null);
+  const [analysisError, setAnalysisError] = useState<{ error: unknown; region: ImageRegion | null; attempt: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
 
@@ -104,6 +110,12 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
     api.listImageAnalyses(sessionId, image.id, controller.signal).then(
       data => {
         if (controller.signal.aborted) return;
+        setAnalysisError(current => {
+          if (!current || hasAnalysis(data, current.region)) return null;
+          // The other tab's attempt may have failed before the first successful history read.
+          const wasRunning = current.error instanceof ApiError && current.error.code === "IMAGE_ANALYSIS_RUNNING";
+          return wasRunning && attemptCount(data, current.region) > current.attempt ? null : current;
+        });
         setRecords(current => {
           const completed = new Map(current.filter(item => item.state === "completed").map(item => [item.id, item]));
           return [...data.map(item => completed.get(item.id) ?? item),
@@ -116,17 +128,14 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
     return () => controller.abort();
   }, [api, image.id, reload, sessionId]);
 
-  const isAnalyzed = (area: ImageRegion | null) => records.some(
-    record => record.state === "completed" && record.result !== null && sameRegion(record.result.source_refs[0]?.region ?? null, area),
-  );
-  const wholeAnalyzed = isAnalyzed(null);
-  const regionAnalyzed = region !== null && isAnalyzed(region);
+  const canAnalyze = (area: ImageRegion | null) => !busy && !loading && readError === null && !hasAnalysis(records, area);
 
-  const analyze = async (area: ImageRegion | null, retryKey?: string) => {
-    if (!api.analyzeImage || busy || isAnalyzed(area)) return;
-    const scope = JSON.stringify([image.id, area && [area.x, area.y, area.width, area.height]]);
-    const key = retryKey ?? analysisKeys.get(scope) ?? newKey();
-    analysisKeys.set(scope, key);
+  const analyze = async (area: ImageRegion | null) => {
+    if (!api.analyzeImage || !canAnalyze(area)) return;
+    // Tabs share a key until the server records a failed attempt for this exact region.
+    const scope = area ? [area.x, area.y, area.width, area.height].join("-") : "whole";
+    const attempt = attemptCount(records, area);
+    const key = `image:${image.id}:${scope}:${attempt}`;
     setBusy(true);
     setAnalysisError(null);
     setMarked(area);
@@ -135,15 +144,15 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
       setRecords(current => [...current.filter(record => record.id !== result.id), {
         id: result.id, source_id: image.id, result, error_code: null, state: "completed",
       }]);
-      if (analysisKeys.get(scope) === key) analysisKeys.delete(scope);
     } catch (error) {
-      const unresolved = error instanceof ApiError && (requiresSignIn(error) || error.kind === "network" || error.kind === "malformed"
-        || error.code === "IMAGE_ANALYSIS_RUNNING" || error.code === "IMAGE_ANALYSIS_BUSY");
-      setAnalysisError({ error, region: area, retryKey: unresolved ? key : undefined });
-      if (!unresolved && analysisKeys.get(scope) === key) analysisKeys.delete(scope);
+      setAnalysisError({ error, region: area, attempt });
+      if (api.listImageAnalyses) {
+        setLoading(true);
+        // A lost response can mean a committed analysis or a page being unloaded.
+        requestAnimationFrame(() => setReload(current => current + 1));
+      }
     } finally {
       setBusy(false);
-      setReload(current => current + 1);
     }
   };
 
@@ -153,22 +162,22 @@ function ImageAnalyses({ api, sessionId, image, blocked, analysisKeys, onUse }: 
       {contentUrl && <ImageCanvas src={contentUrl} filename={image.filename} width={image.width} height={image.height}
         region={drawing ? region : marked} onSelect={drawing && !busy ? setRegion : undefined} />}
       <div className="image-actions">
-        <button type="button" className="button button--small" disabled={busy || wholeAnalyzed}
+        <button type="button" className="button button--small" disabled={!canAnalyze(null)}
           onClick={() => { setDrawing(false); void analyze(null); }}>Анализировать всё изображение</button>
         <button type="button" className="button button--small" disabled={busy} aria-pressed={drawing}
           onClick={() => setDrawing(value => !value)}>Выделить область</button>
-        {drawing && <button type="button" className="button button--small button--primary" disabled={busy || !region || regionAnalyzed}
+        {drawing && <button type="button" className="button button--small button--primary" disabled={!region || !canAnalyze(region)}
           onClick={() => { if (region) void analyze(region); }}>Анализировать область</button>}
       </div>
       {busy && <QuietStatus busy>Разбор изображения</QuietStatus>}
-      {analysisError !== null && <ErrorNotice error={analysisError.error} title="Не удалось разобрать изображение"
-        action={<button type="button" className="button button--small" disabled={busy} onClick={() => {
+      {analysisError !== null && canAnalyze(analysisError.region) && <ErrorNotice error={analysisError.error} title="Не удалось разобрать изображение"
+        action={<button type="button" className="button button--small" onClick={() => {
           setDrawing(false);
-          void analyze(analysisError.region, analysisError.retryKey);
+          void analyze(analysisError.region);
         }}>Повторить разбор</button>} />}
       {readError !== null && <ErrorNotice error={readError} title="Разборы не загружены"
         action={<button type="button" className="button button--small" onClick={() => setReload(value => value + 1)}>Повторить</button>} />}
-      {loading && records.length === 0 && !busy && <QuietStatus busy>Загрузка разборов</QuietStatus>}
+      {loading && !busy && <QuietStatus busy>Загрузка разборов</QuietStatus>}
       {!busy && records.some(record => record.state === "running") && (
         <div className="image-actions">
           <QuietStatus>Разбор ещё выполняется</QuietStatus>

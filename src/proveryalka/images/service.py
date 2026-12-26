@@ -40,8 +40,8 @@ class ImageService:
                                    requirements=requirements, uncertainties=draft.uncertainties, source_refs=[ref])
             self.store.finish(aid, result.model_dump(mode="json"))
             return result
-        except (AgentError, TimeoutError) as error:
-            code = "PROVIDER_TIMEOUT" if isinstance(error, TimeoutError) else error.code
+        except (AgentError, asyncio.TimeoutError, TimeoutError) as error:
+            code = error.code if isinstance(error, AgentError) else "PROVIDER_TIMEOUT"
             if aid is not None:
                 self.store.finish(aid, code=code)
             raise ServiceError(503, code, "Не удалось выполнить разбор изображения") from error

@@ -64,6 +64,10 @@ export function workspaceViews(): WorkspaceViewDefinition[] {
   return [...views.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 }
 
+export function hasWorkspaceView(id: string): boolean {
+  return views.has(id);
+}
+
 export function inspectorSections(): InspectorSectionDefinition[] {
   return [...sections.values()].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 }

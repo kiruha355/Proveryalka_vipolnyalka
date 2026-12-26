@@ -59,7 +59,8 @@ export function advanceCoding(state: CodingProgress, event: CodingTurnEvent): Co
       const purpose = data.purpose ?? state.checking[index]?.purpose;
       const command = data.command ?? state.checking[index]?.command;
       const tests = purpose && isRun(purpose) && command && data.verification_status && data.exit_code != null
-        ? [...next.tests, { purpose, command, verification_status: data.verification_status,
+        ? [...next.tests, { purpose, command, check_key: data.check_key, sandbox_profile: data.sandbox_profile,
+          verification_status: data.verification_status,
           exit_code: data.exit_code, parsed_tests: data.parsed_tests }]
         : next.tests;
       return { ...next, tests, checking: state.checking.filter((_, i) => i !== index), activity: "Анализирую результат" };
@@ -84,10 +85,11 @@ export function advanceCoding(state: CodingProgress, event: CodingTurnEvent): Co
   }
 }
 
-// Match VerificationLedger: the latest run of a command supersedes earlier runs on the same tree.
+// The ledger groups equivalent commands by test target and runtime. Old events have no key.
 export function projectTests(session: CodingSessionView, live?: CodingProgress) {
   const receipts = live?.tests ?? session.receipts.filter(r => !r.stale && r.workspace_tree_hash === session.workspace_tree_hash);
-  const checks = [...new Map(receipts.filter(r => isRun(r.purpose)).map(r => [r.purpose + ":" + r.command, r])).values()];
+  const checks = [...new Map(receipts.filter(r => isRun(r.purpose)).map(r =>
+    [r.check_key ?? JSON.stringify([r.purpose, r.sandbox_profile, r.command]), r])).values()];
   const runs = checks.filter(r => isTest(r.purpose));
   const smoke = checks.filter(r => r.purpose === "smoke");
   let passed = 0, failed = 0, skipped = 0;

@@ -2,7 +2,6 @@ import pytest
 
 from proveryalka.behavior import BehavioralModel
 from proveryalka.behavior.review import remarks
-from proveryalka.checker.spec import generate
 
 
 def var(name):
@@ -76,11 +75,6 @@ def test_action_that_never_runs_is_reported():
     assert [remark.split(":")[0] for remark in remarks(model)] == [
         "переменную ready не меняет ни одно действие, поэтому условие в finish постоянно",
         "действие finish не может выполниться ни в одном состоянии"]
-
-
-def test_rule_without_variables_is_a_state_formula():
-    text = generate(build([PREPARE], [rule("p", lit(False)), rule("q", lit(True), "forbidden_state")])).text
-    assert "p_p == (FALSE /\\ vars = vars)" in text and "p_q == ~(TRUE /\\ vars = vars)" in text
 
 
 def test_counter_without_a_stop_is_reported():

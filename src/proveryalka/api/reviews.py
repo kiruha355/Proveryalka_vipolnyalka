@@ -20,6 +20,13 @@ from ..storage.sqlite import encode, identifier, now
 MAX_ATTEMPTS = 3
 
 
+class RepositoryQuoteError(ValueError):
+    def __init__(self, source_id, quote):
+        self.snippet = " ".join(quote.split())[:120]
+        super().__init__(f"Цитата {self.snippet!r} из {source_id} не соответствует содержимому одного файла. "
+                         "Скопируй строки из тела файла без заголовков, пути и описания задачи.")
+
+
 class ReviewRequest(Contract):
     snapshot_id: str | None = Field(default=None, max_length=200)
     feature: str | None = Field(default=None, min_length=1, max_length=2000)
@@ -72,10 +79,14 @@ class VersionReviews:
                                             self.backend.settings.agent_timeout_seconds)
             record["elapsed_ms"] = round((monotonic() - started) * 1000)
             return await run_in_threadpool(self.save, scope, key, request, record)
-        except TimeoutError as error:
+        except (asyncio.TimeoutError, TimeoutError) as error:
             raise ServiceError(504, "RUN_TIMEOUT", "Ревью не завершилось за отведённое время") from error
         except AgentError as error:
             raise ServiceError(503, error.code, str(error)) from error
+        except RepositoryQuoteError as error:
+            raise ServiceError(422, "REPOSITORY_REVIEW_QUOTE_INVALID",
+                               f"Не удалось найти цитату «{error.snippet}» в одном файле. "
+                               "Укажите нужный файл в описании задачи и повторите сверку.") from error
         except (ModelBehaviorError, ValueError) as error:
             raise ServiceError(422, "MODEL_OUTPUT_INVALID", "Ревью вернуло недостоверную ссылку или неверный формат") from error
         finally:
@@ -86,8 +97,8 @@ class VersionReviews:
         sources = {source.id: source for source in model.sources}
         context = None
         if body.snapshot_id:
-            plan = await run_in_threadpool(self.repositories.plan, session_id, body.snapshot_id, (body.feature or model.name)[:500])
-            context = await run_in_threadpool(self.repositories.materialize, session_id, body.snapshot_id, plan["selection"], key)
+            context = await run_in_threadpool(self.repositories.review_context, session_id, body.snapshot_id,
+                                              version["id"], body.feature or model.name, key)
             source = Source.model_validate(context["source"])
             sources[source.id] = source
         mode = "impact" if body.feature else "review"
@@ -121,13 +132,26 @@ class VersionReviews:
         if item.element_id is not None and item.element_id not in ids:
             raise ValueError(f"В модели нет элемента {item.element_id!r}. Укажи существующий id или null")
         source = sources[item.source_id]
-        quote = await run_in_threadpool(exact_quote, item.quote, [source.text])
-        if quote is None:
+        by_source = await run_in_threadpool(self.repositories.repositories.excerpt_ranges, session_id, [source.id])
+        ranges = by_source.get(source.id)
+        texts = [source.text] if ranges is None else [source.text[left:right] for left, right in ranges]
+        stripped = item.quote.strip()
+        if ranges is not None and stripped in source.text and not any(stripped in text for text in texts):
+            raise RepositoryQuoteError(source.id, item.quote)
+        quote = await run_in_threadpool(exact_quote, item.quote, texts)
+        if not quote or not quote.strip():
+            if ranges is not None:
+                raise RepositoryQuoteError(source.id, item.quote)
             raise ValueError(f"В источнике {source.id} нет цитаты {item.quote[:200]!r}. Скопируй фрагмент дословно")
-        ref = reference(source, quote)
+        ref = reference(source, quote, ranges)
         location = None
-        if await run_in_threadpool(self.repositories.repositories.has_context, session_id, source.id):
-            location = await run_in_threadpool(self.repositories.locate_reference, session_id, ref.source_id, ref.start, ref.end)
+        if ranges is not None:
+            try:
+                location = await run_in_threadpool(self.repositories.locate_reference, session_id, ref.source_id, ref.start, ref.end)
+            except ServiceError as error:
+                if error.code == "REPOSITORY_REFERENCE_INVALID":
+                    raise RepositoryQuoteError(source.id, item.quote) from error
+                raise
         if mode == "impact" and item.kind == "impact" and location is None:
             raise ValueError(f"Изменение «{item.text[:120]}» должно цитировать код из repository_sources")
         return {**item.model_dump(), "quote": quote, "source_ref": ref.model_dump(), "location": location}

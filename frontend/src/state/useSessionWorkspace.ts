@@ -6,6 +6,7 @@ import type {
   AgentRunTrace, CheckLimits, FileContextRef, DialogueView, ExplanationView, DocumentSource, ModelVersion, Question, Run, RunEvent, SessionDetail, VerificationResult,
 } from "../api/types";
 import { DEFAULT_LIMITS, isTerminal } from "../api/types";
+import { useAccountResume } from "../app/AuthGate";
 import { parseHistory, publicHistory, type ParsedHistory } from "../domain/dialogue";
 import { loadLocal, updateLocal, type AgentRunRecord, type CheckRunRecord, type Outbox } from "./persist";
 import { mergeEvents, RunTracker, type StreamStatus } from "./runTracker";
@@ -28,12 +29,12 @@ type Action =
   | { type: "agent/run"; run: Run }
   | { type: "agent/cancel"; runId: string; requested: boolean; error?: unknown }
   | { type: "check/add"; view: CheckRunView }
-  | { type: "check/order"; runIds: string[] }
+  | { type: "check/order"; versionId: string; runIds: string[] }
   | { type: "check/events"; runId: string; events: RunEvent[] }
   | { type: "check/stream"; runId: string; stream: StreamStatus }
   | { type: "check/run"; run: Run }
   | { type: "check/loading"; runId: string }
-  | { type: "check/results"; runId: string; results: VerificationResult[] | null; error: unknown | null; run?: Run; afterEntryId?: string }
+  | { type: "check/results"; runId: string; results: VerificationResult[] | null; error: unknown | null; run?: Run; startedAt?: string | null; afterEntryId?: string }
   | { type: "check/explanation"; runId: string; explanation: ExplanationView }
   | { type: "check/artifacts"; runId: string; artifacts: CheckRunView["artifacts"] }
   | { type: "check/cancel"; runId: string; requested: boolean; error?: unknown };
@@ -122,19 +123,27 @@ function reducer(state: RunsState, action: Action): RunsState {
       if (state.checks[action.view.runId]) return state;
       return { ...state, checks: { ...state.checks, [action.view.runId]: action.view }, checkOrder: [...state.checkOrder, action.view.runId] };
     case "check/order": {
-      const listed = new Set(action.runIds);
-      const checkOrder = [...listed, ...state.checkOrder.filter((id) => !listed.has(id))];
+      // The server lists runs in creation order. Keep any local runs started
+      // after that snapshot at the end, preserving other versions' slots.
+      const versionRuns = new Set(action.runIds);
+      for (const id of state.checkOrder) {
+        if (state.checks[id]?.versionId === action.versionId) versionRuns.add(id);
+      }
+      const ordered = [...versionRuns];
+      let index = 0;
+      const checkOrder = state.checkOrder.map(id => versionRuns.has(id) ? ordered[index++]! : id);
       return checkOrder.every((id, index) => id === state.checkOrder[index]) ? state : { ...state, checkOrder };
     }
     case "check/events": {
       const view = state.checks[action.runId];
       if (!view) return state;
       const failure = failureOf(action.events);
+      const startedAt = action.events.find(event => event.type === "check_started")?.created_at ?? view.startedAt;
       const final = action.events.find((event) => event.type === "run_finished");
       const run = view.run && final && typeof final.data.state === "string"
         ? { ...view.run, state: final.data.state as Run["state"] }
         : view.run;
-      return { ...state, checks: { ...state.checks, [action.runId]: { ...view, run, failure: failure ?? view.failure } } };
+      return { ...state, checks: { ...state.checks, [action.runId]: { ...view, run, startedAt, failure: failure ?? view.failure } } };
     }
     case "check/stream": {
       const view = state.checks[action.runId];
@@ -158,6 +167,7 @@ function reducer(state: RunsState, action: Action): RunsState {
       const next: CheckRunView = {
         ...view,
         versionId: action.run?.version_id ?? view.versionId,
+        startedAt: action.startedAt ?? view.startedAt,
         results: action.results ?? view.results,
         resultsLoading: false,
         resultsError: action.error,
@@ -169,6 +179,10 @@ function reducer(state: RunsState, action: Action): RunsState {
     }
     case "check/explanation": {
       const view = state.checks[action.runId];
+      const current = view?.explanation;
+      // The report may already be ready when the last stream event is lost.
+      if (action.explanation.error_code === "CONNECTION_LOST"
+        && (current?.run_id !== action.explanation.run_id || !["queued", "running"].includes(current.state))) return state;
       return view ? {...state, checks: {...state.checks, [action.runId]: {...view, explanation: action.explanation}}} : state;
     }
     case "check/artifacts": {
@@ -211,9 +225,7 @@ export interface SendState {
 
 export interface CheckStartState {
   starting: boolean;
-  error: unknown | null;
-  /** Retry reuses the key of the failed request. */
-  retry: (() => void) | null;
+  failure?: { versionId: string; error: unknown; retryable: boolean };
 }
 
 export interface UploadState {
@@ -259,6 +271,8 @@ export interface SessionWorkspace {
   reconnect(runId: string): void;
   /** Отказ сервера приходит исключением. */
   approve(version: ModelVersion): Promise<void>;
+  recordApproval(version: ModelVersion): void;
+  watchApproval(version: ModelVersion | null): (() => void) | undefined;
   reloadDetail(): void;
   reloadModels(): Promise<void>;
   loadArtifacts(runId: string): void;
@@ -271,11 +285,10 @@ export interface SessionWorkspaceOptions {
   api: ProveryalkaApi;
   capabilities: ApiCapabilities;
   sessionId: string;
-  resume?: number;
   onModelProposed?: (proposal: { model_id: string; version_id: string; number: number }) => void;
 }
 
-export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, onModelProposed }: SessionWorkspaceOptions): SessionWorkspace {
+export function useSessionWorkspace({ api, capabilities, sessionId, onModelProposed }: SessionWorkspaceOptions): SessionWorkspace {
   const [runs, dispatch] = useReducer(reducer, INITIAL);
   const runsRef = useRef(runs);
   runsRef.current = runs;
@@ -284,7 +297,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const [agentTraceHistory, setAgentTraceHistory] = useState({loading: false, error: null as unknown | null, nextCursor: null as number | null});
   const [models, setModels] = useState<Loadable<ModelGroup[]>>({ data: null, error: null, loading: true });
   const [send, setSend] = useState<SendState>(() => ({ sending: false, outbox: loadLocal(api, sessionId).outbox, error: null }));
-  const [checkStart, setCheckStart] = useState<CheckStartState>({ starting: false, error: null, retry: null });
+  const [checkStart, setCheckStart] = useState<CheckStartState>({ starting: false });
   const [checkLists, setCheckLists] = useState<SessionWorkspace["checkLists"]>({});
   const [upload, setUpload] = useState<UploadState>(() => ({
     uploading: null, error: null, retry: null, documents: [], selectedId: loadLocal(api, sessionId).draftDocumentId,
@@ -300,6 +313,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const checkListSeq = useRef(new Map<string, number>());
   const sendingRef = useRef(false);
   const startingRef = useRef(false);
+  const checkRetryKeys = useRef(new Map<string, string>());
   const uploadingRef = useRef(false);
   const explainingRef = useRef(new Set<string>());
   const detailSeq = useRef(0);
@@ -358,7 +372,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       const ids = await api.listCheckRuns(version, signal);
       if (!current()) return;
       for (const runId of ids) addCheckRef.current({ runId, versionId: id, startedAt: null });
-      if (ids.length > 1) dispatch({ type: "check/order", runIds: ids });
+      if (ids.length) dispatch({ type: "check/order", versionId: id, runIds: ids });
       setCheckLists((lists) => ({ ...lists, [id]: { data: ids, error: null, loading: false } }));
     } catch (error) {
       if (!isAbort(error) && current()) {
@@ -367,7 +381,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     }
   }, [api, capabilities.checkDiscovery]);
 
-  const reloadModels = useCallback(() => {
+  const loadModels = useCallback((resuming?: SessionWorkspace["checkLists"]) => {
     const seq = ++modelsSeq.current;
     setModels((m) => ({ ...m, loading: true }));
     const signal = root.current.signal;
@@ -383,7 +397,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
           for (const { versions } of groups) {
             for (const version of versions) {
               if (signal.aborted || seq !== modelsSeq.current) return;
-              await discoverChecks(version);
+              if (!resuming?.[version.id]?.loading) await discoverChecks(version);
             }
           }
         })();
@@ -391,6 +405,8 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       (error: unknown) => { if (!isAbort(error) && seq === modelsSeq.current) setModels((m) => ({ data: m.data, error, loading: false })); },
     );
   }, [api, sessionId, discoverChecks]);
+  const reloadModels = useCallback(() => loadModels(), [loadModels]);
+  const versions = useMemo(() => (models.data ?? []).flatMap((g) => g.versions), [models.data]);
 
   // ---- run tracking
 
@@ -398,13 +414,18 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const fetchCheckRef = useRef<(id: string) => void>(() => undefined);
   const followExplanation = useCallback((checkId: string, explanation?: ExplanationView) => {
     if (!explanation) return;
-    dispatch({type: "check/explanation", runId: checkId, explanation});
-    if (!["queued", "running"].includes(explanation.state) || !explanation.run_id) return;
     const id = explanation.run_id;
-    if (trackers.current.has(id) || root.current.signal.aborted) return;
+    const active = ["queued", "running"].includes(explanation.state);
+    const existing = id ? trackers.current.get(id) : undefined;
+    const lost = () => dispatch({type: "check/explanation", runId: checkId,
+      explanation: {...explanation, error_code: "CONNECTION_LOST"}});
+    // A stale read after run_finished cannot restart the stream. Allow a manual refresh.
+    if (active && existing?.done) return lost();
+    dispatch({type: "check/explanation", runId: checkId, explanation});
+    if (!active || !id || root.current.signal.aborted) return;
+    if (existing) return existing.reconnect();
     const tracker = new RunTracker({api, runId: id,
-      onStatus: status => { if (status.kind === "lost") dispatch({type: "check/explanation", runId: checkId,
-        explanation: {...explanation, state: "failed", error_code: "CONNECTION_LOST"}}); },
+      onStatus: status => { if (status.kind === "lost") lost(); },
       onEvent: event => { if (event.type === "run_finished" || event.type === "explanation_ready") fetchCheckRef.current(checkId); },
     });
     trackers.current.set(id, tracker); tracker.start();
@@ -431,7 +452,8 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
           throw new Error("Отчёт относится к другой сессии или проверке.");
         }
         if (!check.run.version_id) throw new Error("Сервер вернул проверку без версии модели.");
-        dispatch({ type: "check/results", runId, results: check.results, error: null, run: check.run, afterEntryId: check.after_entry_id });
+        dispatch({ type: "check/results", runId, results: check.results, error: null, run: check.run,
+          startedAt: check.started_at, afterEntryId: check.after_entry_id });
         followExplanation(runId, check.explanation);
         if (!isTerminal(check.run.state)) trackRef.current("check", runId);
         else {
@@ -551,20 +573,12 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     // Mount-only: the owning component is keyed by session id.
   }, []);
 
-  useEffect(() => {
-    if (!resume) return;
-    reloadDetail();
-    reloadModels();
-    reloadAgentRuns();
-    for (const tracker of trackers.current.values()) tracker.reconnect();
-    for (const view of Object.values(runsRef.current.checks)) {
-      if (requiresSignIn(view.resultsError)) {
-        fetchCheck(view.runId);
-        if (!view.run || !isTerminal(view.run.state)) track("check", view.runId);
-      }
-      if (requiresSignIn(view.artifacts.error)) loadArtifacts(view.runId);
-    }
-  }, [resume, reloadDetail, reloadModels, reloadAgentRuns, fetchCheck, loadArtifacts, track]);
+  // Reads already in progress continue with the same account in HttpApi.
+  useAccountResume(() => {
+    if (!detail.loading) reloadDetail();
+    if (!models.loading) void loadModels(checkLists);
+    if (!agentTraceHistory.loading) reloadAgentRuns();
+  });
 
   useEffect(() => {
     for (const view of Object.values(runs.agent)) {
@@ -585,6 +599,16 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
 
   const registerAgentRun = useCallback((run: Run, text: string, questionId: string | null = null, clearOutbox = false) => {
     if (root.current.signal.aborted) return;
+    // Applying a review again can replay the original queued acknowledgement.
+    // Open its saved proposal without restarting the completed stream.
+    const known = runsRef.current.agent[run.run_id];
+    if (!clearOutbox && known?.run?.state === "completed") {
+      const proposal = known.proposed.at(-1);
+      if (proposal) {
+        if (!versions.some(v => v.id === proposal.version_id)) void reloadModels();
+        return proposedRef.current?.(proposal);
+      }
+    }
     const record: AgentRunRecord = { runId: run.run_id, text, questionId, startedAt: new Date().toISOString() };
     updateLocal(api, sessionId, (local) => ({
       ...local,
@@ -594,7 +618,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     dispatch({ type: "agent/add", view: { ...agentView(record, sessionId), run } });
     if (isTerminal(run.state)) void refreshRun(run.run_id, "agent");
     track("agent", run.run_id);
-  }, [api, refreshRun, sessionId, track]);
+  }, [api, refreshRun, reloadModels, sessionId, track, versions]);
 
   const dispatchSend = useCallback(async (outbox: Outbox): Promise<boolean> => {
     if (sendingRef.current) return false;
@@ -663,7 +687,11 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const discardOutbox = useCallback(() => {
     updateLocal(api, sessionId, (local) => ({ ...local, outbox: null }));
     setSend({ sending: false, outbox: null, error: null });
-  }, [api, sessionId]);
+    // The server may have accepted the command before its response was lost.
+    reloadDetail();
+    reloadAgentRuns();
+    void reloadModels();
+  }, [api, sessionId, reloadDetail, reloadAgentRuns, reloadModels]);
 
   // Message composed before the session existed (new chat): send it once.
   // Deferred so a StrictMode mount/unmount/mount cycle schedules one request.
@@ -679,10 +707,10 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
 
   const retryPending = useCallback(() => {
     const pending = history?.pending;
-    if (!pending) return Promise.resolve(false);
+    if (!pending || send.outbox) return Promise.resolve(false);
     // The server resumes an unfinished turn only for the same text and a new key.
     return dispatchSend({ text: pending.text, questionId: pending.questionId, key: newKey(), pendingRetry: capabilities.dialogue });
-  }, [dispatchSend, history?.pending, capabilities.dialogue]);
+  }, [dispatchSend, history?.pending, capabilities.dialogue, send.outbox]);
 
   const discardPending = useCallback(async () => {
     if (!api.discardPending) return;
@@ -709,16 +737,38 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       key: newKey(),
     });
   }, [api, dispatchSend, send.outbox]);
+  // Both POSTs can be committed before their response is lost. Only an
+  // unresolved request with the same target and body reuses its key.
+  const submitCheckCommand = useCallback(async (scope: string, send: (key: string) => Promise<Run>) => {
+    const keys = checkRetryKeys.current;
+    const key = keys.get(scope) ?? newKey();
+    keys.delete(scope);
+    try {
+      return await send(key);
+    } catch (error) {
+      if (error instanceof ApiError && (error.retryable || requiresSignIn(error))) keys.set(scope, key);
+      throw error;
+    }
+  }, []);
+
   const retryExplanation = useCallback(async (runId: string) => {
     if (!api.retryExplanation || explainingRef.current.has(runId)) return;
     explainingRef.current.add(runId);
     try {
-      const run = await api.retryExplanation(runId, newKey(), root.current.signal);
+      const run = await submitCheckCommand(`explain:${runId}`, key => api.retryExplanation!(runId, key, root.current.signal));
+      // Replaying the same POST returns the original queued acknowledgement.
+      if (trackers.current.get(run.run_id)?.done) return fetchCheck(runId);
       followExplanation(runId, {state: "queued", run_id: run.run_id, error_code: null, narrative: null});
-    } catch (error) { if (!isAbort(error)) dispatch({type: "check/explanation", runId,
-      explanation: {state: "failed", run_id: null, error_code: error instanceof ApiError ? error.code ?? error.message : String(error), narrative: null}}); }
-    finally { explainingRef.current.delete(runId); }
-  }, [api, followExplanation]);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409
+        && (error.code === "EXPLANATION_ACTIVE" || error.code === "EXPLANATION_READY")) {
+        fetchCheck(runId);
+      } else if (!isAbort(error)) {
+        dispatch({type: "check/explanation", runId, explanation: {state: "failed", run_id: null,
+          error_code: error instanceof ApiError ? error.code ?? error.message : String(error), narrative: null}});
+      }
+    } finally { explainingRef.current.delete(runId); }
+  }, [api, fetchCheck, followExplanation, submitCheckCommand]);
 
   const agentRuns = runs.agentOrder.map((id) => runs.agent[id]).filter((v): v is AgentRunView => Boolean(v)).sort((a, b) => {
     const left = a.trace?.created_at ?? a.startedAt;
@@ -747,43 +797,40 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const startCheck = useCallback(async (version: ModelVersion, propertyIds: string[] | null, limits: CheckLimits) => {
     if (startingRef.current) return null;
     startingRef.current = true;
-    const key = newKey();
     const custom = limits.timeout_seconds !== DEFAULT_LIMITS.timeout_seconds || limits.max_states !== DEFAULT_LIMITS.max_states || limits.max_depth !== DEFAULT_LIMITS.max_depth;
     const body = { property_ids: propertyIds, ...(custom ? { limits } : {}), ...(capabilities.explanations ? {explain: true} : {}) };
-    let inFlight = false;
-    const attempt = async (): Promise<string | null> => {
-      if (inFlight) return null;
-      inFlight = true;
-      startingRef.current = true;
-      setCheckStart({ starting: true, error: null, retry: null });
-      try {
-        const signal = root.current.signal;
-        const run = await api.createCheck(version.model_id, version.number, body, key, signal);
-        if (signal.aborted) return null;
-        const record: CheckRunRecord = {
-          runId: run.run_id, versionId: version.id, modelId: version.model_id, number: version.number,
-          propertyIds, startedAt: new Date().toISOString(),
-        };
-        updateLocal(api, sessionId, (local) => ({
-          ...local, checkRuns: local.checkRuns.some((r) => r.runId === run.run_id) ? local.checkRuns : [...local.checkRuns, record],
-        }));
-        knownChecksRef.current.add(run.run_id);
-        dispatch({ type: "check/add", view: { ...checkView(record), run, results: [] } });
+    const scope = JSON.stringify([version.id, body]);
+    setCheckStart({ starting: true });
+    try {
+      const signal = root.current.signal;
+      const run = await submitCheckCommand(scope, key => api.createCheck(version.model_id, version.number, body, key, signal));
+      if (signal.aborted) return null;
+      const record: CheckRunRecord = {
+        runId: run.run_id, versionId: version.id, modelId: version.model_id, number: version.number,
+        propertyIds, startedAt: new Date().toISOString(),
+      };
+      updateLocal(api, sessionId, (local) => ({
+        ...local, checkRuns: local.checkRuns.some((r) => r.runId === run.run_id) ? local.checkRuns : [...local.checkRuns, record],
+      }));
+      knownChecksRef.current.add(run.run_id);
+      dispatch({ type: "check/add", view: { ...checkView(record), run, results: [] } });
+      // History can finish loading before a POST replay. A completed check
+      // can still emit explanation_queued before its final stream event.
+      const known = runsRef.current.checks[run.run_id];
+      if (!known?.run || !isTerminal(known.run.state)
+        || (body.explain && known.run.state === "completed" && !known.explanation?.run_id)) {
         track("check", run.run_id);
-        setCheckStart({ starting: false, error: null, retry: null });
-        return run.run_id;
-      } catch (error) {
-        if (isAbort(error)) return null;
-        const retryable = error instanceof ApiError && (error.retryable || requiresSignIn(error));
-        setCheckStart({ starting: false, error, retry: retryable ? () => { void attempt(); } : null });
-        return null;
-      } finally {
-        startingRef.current = false;
-        inFlight = false;
       }
-    };
-    return attempt();
-  }, [api, sessionId, track, capabilities.explanations]);
+      setCheckStart({ starting: false });
+      return run.run_id;
+    } catch (error) {
+      if (isAbort(error)) return null;
+      setCheckStart({ starting: false, failure: { versionId: version.id, error, retryable: checkRetryKeys.current.has(scope) } });
+      return null;
+    } finally {
+      startingRef.current = false;
+    }
+  }, [api, sessionId, track, capabilities.explanations, submitCheckCommand]);
 
   const cancelCheck = useCallback(async (runId: string) => {
     dispatch({ type: "check/cancel", runId, requested: true });
@@ -803,13 +850,50 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     else track(runs.agent[runId] ? "agent" : "check", runId);
   }, [runs.agent, track]);
 
-  const approve = useCallback(async (version: ModelVersion) => {
-    const updated = await api.approveVersion(version.model_id, version.number, root.current.signal);
+  const recordApproval = useCallback((version: ModelVersion) => {
     setModels((m) => (m.data ? {
       ...m,
-      data: m.data.map((g) => ({ ...g, versions: g.versions.map((v) => (v.id === updated.id ? updated : v)) })),
+      data: m.data.map((g) => ({ ...g, versions: g.versions.map(v =>
+        v.id === version.id && v.spec_hash === version.spec_hash && !v.approved ? { ...v, approved: true } : v) })),
     } : m));
-  }, [api]);
+  }, []);
+
+  const approve = useCallback(async (version: ModelVersion) => {
+    const updated = await api.approveVersion(version.model_id, version.number, root.current.signal);
+    if (updated.approved) recordApproval(updated);
+  }, [api, recordApproval]);
+
+  const previousVersion = useRef<string | null>(null);
+  const watchApproval = useCallback((version: ModelVersion | null) => {
+    if (!version) return;
+    const switched = previousVersion.current !== null && previousVersion.current !== version.id;
+    if (!switched || version.approved || !api.getVersion) previousVersion.current = version.id;
+    if (version.approved || !api.getVersion) return;
+    const controller = new AbortController();
+    let pending = false;
+    const refresh = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const fresh = await api.getVersion!(version.model_id, version.number, controller.signal);
+        if (controller.signal.aborted || fresh.id !== version.id) return;
+        previousVersion.current = version.id;
+        if (fresh.approved) recordApproval(fresh);
+      } catch {
+        // Keep the draft and try again on the next focus.
+      } finally {
+        pending = false;
+      }
+    };
+    if (switched) void refresh();
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [api, recordApproval]);
 
   const uploadDocument = useCallback(async function attempt(file: File, key = newKey()) {
     if (!capabilities.documents || !api.uploadDocument || uploadingRef.current) return null;
@@ -834,13 +918,12 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     finally { uploadingRef.current = false; }
   }, [api, capabilities.documents, reloadDetail, sessionId, selectDocument]);
 
-  const versions = useMemo(() => (models.data ?? []).flatMap((g) => g.versions), [models.data]);
   const checks = runs.checkOrder.map((id) => runs.checks[id]).filter((v): v is CheckRunView => Boolean(v)).reverse();
 
   return {
     detail, dialogue, discardPending, analyzeDocument, useImageAnalysis, retryExplanation, history, models, versions, agentRuns, agentTraceHistory, loadOlderAgentRuns, reloadAgentRuns, activeAgentRun, lastAgentRun, checks, checkLists, discoverChecks,
     send, sendMessage, retryOutbox, discardOutbox, retryPending, cancelAgent, registerAgentRun,
-    checkStart, startCheck, cancelCheck, fetchCheck, ensureCheck, reconnect, approve,
+    checkStart, startCheck, cancelCheck, fetchCheck, ensureCheck, reconnect, approve, recordApproval, watchApproval,
     reloadDetail, reloadModels, loadArtifacts, upload, uploadDocument, selectDocument,
   };
 }

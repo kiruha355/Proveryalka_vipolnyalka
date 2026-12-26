@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, describeApiError } from "../../api/http";
+import { describeApiError, isApiError } from "../../api/http";
 import type {
   AgentFilesApi,
   CodegenStatus,
@@ -99,8 +99,10 @@ function VersionProjects({
   const activeFocus = focus !== dismissedFocus && (!focus?.versionId || focus.versionId === currentVersion.id)
     ? focus ?? null : null;
   const agent = coding && sessionId ? coding : undefined;
-  const agentProjects = useAgentProjects(agent, sessionId, currentVersion);
   const [choice, setChoice] = useState<Source | null>(activeFocus ? "template" : null);
+  const agentProjects = useAgentProjects(
+    choice && choice !== "agent" ? undefined : agent, sessionId, currentVersion, !choice && !codingSessionId,
+  );
   const source = choice ?? (agent && (codingSessionId || !agentProjects.list || agentProjects.list.length)
     ? "agent" : provider.getSpecification ? "tla" : "template");
   const [specification, setSpecification] = useState<Loaded<Specification>>({ phase: "loading" });
@@ -111,9 +113,12 @@ function VersionProjects({
   const [status, setStatus] = useState<CodegenStatus | null>(null);
   const [verificationState, setVerificationState] = useState<VerificationState | null>(null);
   const [unavailable, setUnavailable] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<"generation" | "publication" | null>(null);
+  const busy = operation !== null;
+  const publishing = operation === "publication";
+  const generating = operation === "generation";
   const [showForm, setShowForm] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState<{ generationId: string | null; source: Source; detached?: boolean } | null>(null);
 
   // Ссылка из чата или инспектора ведёт в код на Python.
   useEffect(() => {
@@ -127,7 +132,12 @@ function VersionProjects({
     setSpecification({ phase: "loading" });
     provider.getSpecification(currentVersion, signal).then(
       (value) => {
-        if (!signal.aborted) setSpecification({ phase: "ready", value });
+        if (signal.aborted) return;
+        if (value.version_id !== currentVersion.id || value.spec_hash !== currentVersion.spec_hash) {
+          setSpecification({ phase: "error", message: "Спецификация не соответствует выбранной версии модели." });
+          return;
+        }
+        setSpecification({ phase: "ready", value });
       },
       (cause) => {
         if (!signal.aborted) setSpecification({ phase: "error", message: codegenErrorMessage(cause) });
@@ -179,11 +189,24 @@ function VersionProjects({
   const selectSource = (next: Source) => {
     if (next === source) return;
     if (activeFocus) leaveLink();
-    setSaving(false);
+    setSaving(null);
     setChoice(next);
   };
   const specificationShown = source === "tla" && specification.phase === "ready";
   const generationShown = source === "template" && generation && !showForm;
+  // Переход по ссылке из чата не должен прервать запрос и оставить переключатели заблокированными.
+  const showGenerationForm = generating || (!busy && (!requestedId || generation) && (!latest || showForm));
+  const generationId = generation && compareWithVersion(generation, currentVersion).kind === "same"
+    && archiveBlockers(generation).length === 0 ? generation.generation_id : null;
+  const validLink = !activeFocus || (generationId && generation?.files.some((file) =>
+    file.path === activeFocus.path && (activeFocus.sha256 === undefined || file.sha256 === activeFocus.sha256)));
+  const canPublish = specificationShown || !!(generationShown && generationId && validLink);
+  // На вкладке TLA+ поздний ответ списка генераций не меняет состав открытой формы.
+  const sameSelection = canPublish && source === saving?.source && (specificationShown || generationId === saving.generationId);
+  useEffect(() => {
+    if (saving && !saving.detached && !sameSelection)
+      setSaving(publishing ? { ...saving, detached: true } : null);
+  }, [publishing, saving, sameSelection]);
   const retry = <button type="button" className="pv-button" onClick={() => setAttempt((value) => value + 1)}>Повторить</button>;
 
   return (
@@ -203,18 +226,20 @@ function VersionProjects({
           </button>
         )}
         {generationShown && (
-          <DownloadProject key={generation.generation_id} provider={provider} generation={generation} currentVersion={currentVersion} />
+          <DownloadProject key={generation.generation_id} provider={provider} generation={generation} allowed={!!generationId} />
         )}
-        {provider.publish && !saving && (specificationShown || generationShown) && (
-          <button type="button" className="pv-button" onClick={() => setSaving(true)}>Сохранить в репозиторий</button>
+        {provider.publish && !saving && canPublish && (
+          <button type="button" className="pv-button" onClick={() => setSaving({ generationId, source })}>Сохранить в репозиторий</button>
         )}
-        {generationShown && status && (
+        {generationShown && status && !saving && (
           <button type="button" className="pv-button pv-button--quiet" onClick={() => setShowForm(true)}>Создать заново</button>
         )}
       </div>
-      {saving && (specificationShown || generationShown) && (
+      {saving && (
         <RepositoryForm provider={provider} version={currentVersion} sessionId={sessionId}
-          generationId={generation?.generation_id ?? null} onClose={() => setSaving(false)} />
+          busy={publishing} onBusy={(active) => setOperation(active ? "publication" : null)}
+          detached={!!saving.detached || !sameSelection}
+          generationId={saving.generationId} onClose={() => setSaving(null)} />
       )}
       {provider.label && <p className="pv-note">{provider.label}</p>}
       {source === "agent" && agent ? (
@@ -234,16 +259,16 @@ function VersionProjects({
           {phase === "ready" && !unavailable && requestedId && !generation && (
             <p role="alert">
               Кода, на который ведёт ссылка, у версии {currentVersion.number} нет.{" "}
-              <button type="button" className="pv-button" onClick={leaveLink}>Закрыть ссылку</button>
+              <button type="button" className="pv-button" disabled={busy} onClick={leaveLink}>Закрыть ссылку</button>
             </p>
           )}
           {generation && latest && generation !== latest && (
             <p className="pv-note">
               Открыт код от {new Date(generation.created_at).toLocaleString("ru-RU")}, позже создан новый.{" "}
-              <button type="button" className="pv-link-button" onClick={leaveLink}>Показать последний</button>
+              <button type="button" className="pv-link-button" disabled={busy} onClick={leaveLink}>Показать последний</button>
             </p>
           )}
-          {phase === "ready" && !unavailable && status && (!requestedId || generation) && (!latest || showForm) && (
+          {phase === "ready" && !unavailable && status && showGenerationForm && (
             <GenerationForm
               provider={provider}
               onOpenCoding={agent ? onOpenCoding : undefined}
@@ -253,8 +278,8 @@ function VersionProjects({
               propertyName={propertyName}
               onApprove={onApprove}
               onCancel={latest ? () => setShowForm(false) : undefined}
-              busy={busy}
-              onBusy={setBusy}
+              busy={generating}
+              onBusy={(active) => setOperation(active ? "generation" : null)}
               onVerificationState={setVerificationState}
               onCreated={(created) => {
                 setProjects((old) => [...old.filter((project) => project.generation_id !== created.generation_id), created]);
@@ -284,10 +309,10 @@ function VersionProjects({
   );
 }
 
-function DownloadProject({ provider, generation, currentVersion }: {
+function DownloadProject({ provider, generation, allowed }: {
   provider: CodegenProvider;
   generation: Generation;
-  currentVersion: VersionRef;
+  allowed: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -298,8 +323,6 @@ function DownloadProject({ provider, generation, currentVersion }: {
       alive.current = false;
     };
   }, []);
-  const allowed = archiveBlockers(generation).length === 0
-    && compareWithVersion(generation, currentVersion).kind === "same";
   const download = async () => {
     setBusy(true);
     setError(null);
@@ -308,7 +331,7 @@ function DownloadProject({ provider, generation, currentVersion }: {
       if (alive.current) saveBytes(archive.bytes, archive.fileName);
     } catch (cause) {
       if (alive.current)
-        setError(cause instanceof ApiError && (cause.status === 401 || cause.status === 403)
+        setError(isApiError(cause) && (cause.status === 401 || cause.status === 403)
           ? describeApiError(cause).title
           : cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -427,9 +450,9 @@ function GenerationFiles({
             path: entry.path,
             text: null,
             error:
-              e instanceof ApiError && e.status === 404
+              isApiError(e) && e.status === 404
                 ? "Файл есть в списке, но на сервере его нет."
-                : e instanceof ApiError && (e.status === 401 || e.status === 403)
+                : isApiError(e) && (e.status === 401 || e.status === 403)
                   ? describeApiError(e).title
                   : e instanceof Error
                     ? e.message

@@ -3,12 +3,10 @@ import argparse
 import asyncio
 import json
 import os
-import re
-import shutil
 import sys
 from pathlib import Path
 
-from .checker.runner import EngineUnavailable, run_process
+from .checker.runner import EngineUnavailable
 from .runtime import diagnose
 from .config import Settings
 from .codegen.settings import CodegenSettings
@@ -19,17 +17,12 @@ from .deployment import check_frontend
 async def preflight(frontend):
     if sys.version_info < (3,10):
         raise RuntimeError('Python 3.10+ is required')
-    node=shutil.which('node')
-    if node is None:raise RuntimeError('Node.js 22.12+ is required; install it and reopen the terminal')
-    result=await run_process([node,'--version'],Path.cwd(),deadline=asyncio.get_running_loop().time()+10)
-    match=re.fullmatch(r'v(\d+)\.(\d+)\.\d+\s*',result.stdout)
-    if result.returncode or not match or (int(match[1]),int(match[2])) < (22,12):
-        raise RuntimeError('Node.js 22.12+ is required for this frontend build')
     check_frontend(Path(frontend))
     result=await diagnose(Settings.from_env())
     # Read-only engine/image probe; never start or remove unrelated containers.
     await DockerSandbox(CodegenSettings.from_env()).probe()
-    return {**result,'python':'.'.join(map(str,sys.version_info[:3])),'node':match[0].strip(),'docker':'ready'}
+    # Keep the diagnostic key for existing launchers. Only the build uses Node.
+    return {**result,'python':'.'.join(map(str,sys.version_info[:3])),'node':None,'docker':'ready'}
 
 
 def main(argv=None):

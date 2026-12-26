@@ -4,7 +4,7 @@
 
 ## Чистая машина
 
-Нужны Python 3.12 с venv и pip, Node.js 24 с npm, Java 21, curl и доступ к LLM: ключ Responses API или локальный Codex с подпиской ChatGPT.
+Нужны Python 3.12 с venv и pip, Java 21, curl и доступ к LLM через ключ Responses API или локальный Codex с подпиской ChatGPT. Для сборки интерфейса рекомендуем Node.js 24.15.0 или новее в ветке 24.x с npm. Проверьте `node --version`. Зависимости поддерживают `^22.22.2 || ^24.15.0 || >=26.0.0`.
 
 Из корня checkout:
 
@@ -13,8 +13,8 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements-runtime.lock
 .venv/bin/python -m pip install --no-deps -e .
 sh scripts/fetch_tla2tools.sh
-npm --prefix frontend ci
-npm --prefix frontend-extensions ci
+npm --engine-strict --prefix frontend ci
+npm --engine-strict --prefix frontend-extensions ci
 npm --prefix frontend run build
 cp .env.example .env
 ```

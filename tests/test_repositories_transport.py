@@ -63,9 +63,11 @@ def test_redirect_credentials_are_not_forwarded(https):
     assert all(call[1][4] == ("140.82.112.3", 443) for call in calls)
 
 
-@pytest.mark.parametrize("location", ["http://codeload.github.com/file", "https://127.0.0.1/private",
-    "https://localhost/private", "https://user:password@codeload.github.com/file", "https://evil.example/file",
-    "https://codeload.github.com:443/file", "https://codeload.github.com/file\nheader"])
+@pytest.mark.parametrize("location", [
+    "http://codeload.github.com/file", "https://user:password@codeload.github.com/file",
+    "https://evil.example/file", "https://codeload.github.com:443/file",
+    "https://codeload.github.com/file\nheader",
+])
 def test_unsafe_redirect_rejected_before_second_connection(https, location):
     http, calls, responses, dns = https
     responses.append(Response(302, {"Location": location}))

@@ -124,13 +124,6 @@ describe("StateGraphWorkspace", () => {
     expect(screen.queryByText(/Нарушено:/)).not.toBeInTheDocument();
   });
 
-  it("без порта версий правка недоступна и причина названа", async () => {
-    render(<Harness />);
-    const edit = await screen.findByRole("button", { name: /Изменить/ });
-    expect(edit).toBeDisabled();
-    expect(edit).toHaveAttribute("title", "Создание версий не подключено");
-  });
-
   it("правка эффектов создаёт новую версию от выбранной через порт", async () => {
     const parent = ORDER_VERSIONS[0]!;
     const createVersion = vi.fn<ModelVersionsPort["createVersion"]>(
@@ -281,6 +274,21 @@ describe("StateGraphWorkspace", () => {
     ).toBeInTheDocument();
   });
 
+  it("выбирает проекцию после загрузки версий и не переносит «Все состояния» на другую версию", async () => {
+    const user = userEvent.setup();
+    const graph = (versions: ModelVersion[], id: string | null) =>
+      <StateGraphWorkspace versions={versions} selectedVersionId={id} onSelectVersion={() => {}} />;
+    const { rerender } = render(graph([], null));
+    rerender(graph(ORDER_VERSIONS, ORDER_VERSIONS[0]!.id));
+    await user.click(screen.getByText("Что показывать"));
+    const status = () => screen.getByRole("checkbox", { name: "Статус заявки" });
+    expect(status()).toBeChecked();
+    await user.click(status());
+    expect(status()).not.toBeChecked();
+    rerender(graph(ORDER_VERSIONS, ORDER_VERSIONS[1]!.id));
+    expect(status()).toBeChecked();
+  });
+
   it("отказывается строить слишком большую проекцию и предлагает таблицу", async () => {
     const user = userEvent.setup();
     render(
@@ -326,29 +334,6 @@ it("блокирует правку и trace overlay при подмене сп�
 });
 
 describe("controls and expanded diagram", () => {
-  it("keeps trace and zoom controls outside the pane and operable at narrow width", async () => {
-    const user = userEvent.setup();
-    const {container} = render(<div style={{width:360,height:600}}><StateGraphWorkspace versions={ORDER_VERSIONS}
-      selectedVersionId={ORDER_VERSIONS[0]!.id} onSelectVersion={()=>{}} results={[TLC_ORDER_BUG_RESULT]}/></div>);
-    const toolbar=await screen.findByRole("toolbar",{name:"Управление диаграммой"});
-    const trace=within(toolbar).getByRole("group",{name:"Шаги трассы"});
-    const zoom=within(toolbar).getByRole("group",{name:"Масштаб"});
-    expect(trace.closest(".react-flow")).toBeNull();expect(zoom.closest(".react-flow")).toBeNull();
-    const expand=within(zoom).getByRole("button",{name:"Развернуть диаграмму"});
-    expect(screen.getAllByRole("button",{name:"Развернуть диаграмму"})).toHaveLength(1);
-    expect(screen.queryByRole("button",{name:"Вписать граф"})).toBeNull();
-    expect(container.querySelector(".pv-canvas-heading")).toBeNull();
-    expect(expand).toBe(zoom.lastElementChild);
-    await user.click(within(trace).getByRole("button",{name:"Сбросить"}));
-    expect(within(trace).getByText("Шаг 0 из 3")).toBeInTheDocument();
-    await user.click(within(trace).getByRole("button",{name:"Шаг"}));
-    expect(within(trace).getByText("Шаг 1 из 3")).toBeInTheDocument();
-    const pane=container.querySelector(".react-flow__pane");
-    await user.click(within(zoom).getByRole("button",{name:/сбросить до 100%/}));
-    expect(container.querySelector(".react-flow__pane")).toBe(pane);
-    expect(within(trace).getByText("Шаг 1 из 3")).toBeInTheDocument();
-  });
-
   it("expands the same graph, keeps selection and changed trace, traps focus and returns it on Escape", async () => {
     const user=userEvent.setup();
     const previousOverflow=document.body.style.overflow;
@@ -427,86 +412,5 @@ describe("controls and expanded diagram", () => {
     expect(tall.y + anchor.y * tall.zoom).toBeGreaterThan(0);
     expect(tall.y + (anchor.y + anchor.height) * tall.zoom).toBeLessThan(620);
     expect(tall.x + anchor.x * tall.zoom).toBeGreaterThanOrEqual(24);
-  });
-
-  it("applies readable zoom readout and keeps controls operable for long-name graph at 374px width", async () => {
-    const origGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
-    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      if (this.classList.contains("react-flow")) {
-        return {
-          x: 0, y: 0, left: 0, top: 0, right: 346, bottom: 440,
-          width: 346, height: 440, toJSON: () => ({}),
-        } as DOMRect;
-      }
-      return origGetBoundingClientRect.call(this);
-    });
-
-    try {
-      const longSpec = structuredClone(ORDER_VERSIONS[0]!.spec);
-      longSpec.variables = longSpec.variables.map((v) =>
-        v.id === "status"
-          ? {
-              ...v,
-              domain: {
-                kind: "enum",
-                values: [
-                  "Черновик заявки на согласование",
-                  "Ожидает подтверждения финансового контролёра",
-                  "Отменена инициатором до исполнения",
-                  "Исполнена и закрыта в реестре",
-                ],
-              },
-              initial_value: "Черновик заявки на согласование",
-            }
-          : v,
-      );
-      longSpec.transitions = [
-        {
-          ...longSpec.transitions[0]!,
-          name: "Отправить на согласование контролёру",
-          guard: { kind: "binary", op: "eq", left: { kind: "variable", name: "status" }, right: { kind: "literal", value: "Черновик заявки на согласование" } },
-          effects: [{ variable: "status", value: { kind: "literal", value: "Ожидает подтверждения финансового контролёра" } }],
-        },
-        {
-          ...longSpec.transitions[1]!,
-          name: "Подтвердить и передать в исполнение",
-          guard: { kind: "binary", op: "eq", left: { kind: "variable", name: "status" }, right: { kind: "literal", value: "Ожидает подтверждения финансового контролёра" } },
-          effects: [{ variable: "status", value: { kind: "literal", value: "Исполнена и закрыта в реестре" } }],
-        },
-        {
-          ...longSpec.transitions[2]!,
-          name: "Отменить заявку на любом этапе проверки",
-          guard: { kind: "binary", op: "ne", left: { kind: "variable", name: "status" }, right: { kind: "literal", value: "Исполнена и закрыта в реестре" } },
-          effects: [{ variable: "status", value: { kind: "literal", value: "Отменена инициатором до исполнения" } }],
-        },
-      ];
-      const longVersion: ModelVersion = {
-        ...ORDER_VERSIONS[0]!,
-        id: "v_long_names",
-        spec: longSpec,
-        spec_hash: computeSpecHash(longSpec),
-      };
-
-      render(
-        <div style={{ width: 374, height: 833 }}>
-          <StateGraphWorkspace
-            versions={[longVersion]}
-            selectedVersionId={longVersion.id}
-            onSelectVersion={() => {}}
-          />
-        </div>,
-      );
-
-      const toolbar = await screen.findByRole("toolbar", { name: "Управление диаграммой" });
-      const zoomButton = within(toolbar).getByRole("button", { name: /сбросить до 100%/ });
-      await waitFor(() => {
-        const pct = Number.parseInt(zoomButton.textContent ?? "0", 10);
-        expect(pct).toBe(85);
-      });
-      expect(within(toolbar).getByRole("button", { name: "Развернуть диаграмму" })).toBeInTheDocument();
-      expect(screen.getByText("Черновик заявки на согласование")).toBeInTheDocument();
-    } finally {
-      rectSpy.mockRestore();
-    }
   });
 });

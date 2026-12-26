@@ -65,7 +65,7 @@ const KIND_MEANING: Partial<Record<PropertyKind, Partial<Record<VerificationStat
     PROPERTY_HOLDS: "Запрещённое состояние в этой модели недостижимо.",
   },
   reachable: {
-    PROPERTY_HOLDS: "Найдена последовательность действий, которая приводит к цели.",
+    PROPERTY_HOLDS: "Найдена последовательность действий, которая приводит к цели. Это не гарантирует достижения цели во всех сценариях.",
     PROPERTY_VIOLATED: "Перебраны все состояния процесса, ни одно из них не соответствует цели.",
   },
   deadlock_free: {
@@ -123,7 +123,7 @@ export interface CheckSummary {
 }
 
 /** One label for the workspace header; incomplete results are never shown as success. */
-export function summarizeResults(results: VerificationResult[]): CheckSummary {
+export function summarizeResults(results: VerificationResult[], total = results.length): CheckSummary {
   if (results.length === 0) return { tone: "none", label: "Не проверялась" };
   const violated = results.filter((r) => r.status === "PROPERTY_VIOLATED").length;
   const holds = results.filter((r) => r.status === "PROPERTY_HOLDS").length;
@@ -133,5 +133,6 @@ export function summarizeResults(results: VerificationResult[]): CheckSummary {
     const invalid = results.some((r) => r.status === "MODEL_INVALID");
     return { tone: invalid ? "invalid" : "incomplete", label: invalid ? "Проверены не все правила" : "Проверка не завершена" };
   }
+  if (results.length < total) return { tone: "incomplete", label: `Частичная проверка · ${holds} из ${total}` };
   return { tone: "holds", label: holds === 1 ? "Правило подтверждено" : `Подтверждено ${holds} из ${results.length}` };
 }

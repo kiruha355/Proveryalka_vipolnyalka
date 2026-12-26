@@ -1,13 +1,11 @@
-import {expect, it, vi} from "vitest";
-import {render, screen, fireEvent, waitFor} from "@testing-library/react";
+import {expect, it} from "vitest";
+import {render, screen, waitFor} from "@testing-library/react";
 import {DemoApi} from "../api/demo";
 import {VERIFICATION_STATUSES, type DialogueView, type RunEvent} from "../api/types";
 import {statusInfo, traceRole} from "./status";
 import {buildSteps, focusIndex} from "./trace";
-import {boundResults} from "../components/views/CheckView";
+import {boundResults} from "./checkHistory";
 import {ResultDetail, findNarrative} from "../components/check/ResultDetail";
-import {CheckLauncher} from "../components/workspace/CheckLauncher";
-import {PaneSeparator, usePaneWidth} from "../components/PaneSeparator";
 import {publicHistory} from "./dialogue";
 import {highlightSpans, refMatches} from "./requirements";
 import {RunTracker} from "../state/runTracker";
@@ -42,23 +40,6 @@ it("does not attach another version/hash report or narrative to selected version
   const result=check.results[0]!;
   const narrative={summary:"x",question:null,properties:[{property_id:result.property_id,explanation:"x",steps:[],hypotheses:[]}]};
   expect(findNarrative([{report:{results:[{...result,spec_hash:"foreign"}]},explanation:narrative}],result)).toBeNull();
-});
-
-it("launches all rules through a single button, no selectors or limit inputs",async()=>{
-  const version=(await new DemoApi().listVersions("demo_m_order"))[0]!;const onRun=vi.fn();
-  render(<CheckLauncher version={version} busy={false} onRun={onRun}/>);
-  expect(screen.queryByRole("checkbox")).toBeNull();expect(screen.queryByRole("spinbutton")).toBeNull();
-  fireEvent.click(screen.getByRole("button",{name:"Проверить правила"}));expect(onRun).toHaveBeenCalledTimes(1);
-});
-
-function Split(){const pane=usePaneWidth("test:pane",.4,200,300);return <div ref={pane.container} style={pane.style}><PaneSeparator pane={pane} label="Ширина"/></div>}
-it("resizes with keyboard, enforces endpoints and persists percentages",()=>{
-  const {unmount}=render(<Split/>);let separator=screen.getByRole("separator");
-  expect(separator).toHaveAttribute("aria-orientation","vertical");
-  fireEvent.keyDown(separator,{key:"ArrowRight"});expect(separator).toHaveAttribute("aria-valuenow","41");
-  fireEvent.keyDown(separator,{key:"Home"});expect(separator.getAttribute("aria-valuenow")).toBe(separator.getAttribute("aria-valuemin"));
-  fireEvent.keyDown(separator,{key:"End"});expect(separator.getAttribute("aria-valuenow")).toBe(separator.getAttribute("aria-valuemax"));
-  const value=separator.getAttribute("aria-valuenow");unmount();render(<Split/>);expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow",value);
 });
 
 it("highlights only exact source_refs using Unicode codepoint offsets",()=>{

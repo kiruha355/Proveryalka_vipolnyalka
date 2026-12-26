@@ -2,9 +2,11 @@
 
 Клиентская библиотека задач #40 и #49. Владение: только `frontend-extensions/`. Backend и основной `frontend/` не изменяются.
 
+Для сборки и тестов рекомендуем Node.js 24.15.0 или новее в ветке 24.x с npm. Зависимости поддерживают `^22.22.2 || ^24.15.0 || >=26.0.0`. Проверьте версию командой `node --version`.
+
 ```sh
 cd frontend-extensions
-npm ci
+npm --engine-strict ci
 npm run check
 npm run demo:build
 ```

@@ -27,6 +27,28 @@ def world(tmp_path, monkeypatch):
 def send(client,sid,ref,key='question'):
     return client.post(f'/api/sessions/{sid}/messages',json={'text':'Объясни условие в этом файле. Ничего не меняй.','file_context':ref},headers={'Idempotency-Key':key})
 
+
+def test_cancelled_file_question_stays_discarded_while_next_message_is_pending(tmp_path):
+    from proveryalka.api.app import create_app
+    from proveryalka.config import Settings
+
+    app = create_app(Settings(database_path=tmp_path / "db", artifacts_path=tmp_path / "files", agent_parallel=1))
+    with TestClient(app) as client:
+        client.portal.call(app.state.backend.semaphores["agent"].acquire)
+        session, model, version = add_version(app.state.backend.store)
+        generation = app.state.codegen.generate(model["id"], 1, {"target": "python-fastapi", "allow_unverified": True}, "gen")
+        entry = next(f for f in generation["files"] if f["path"] == "app/rules.py")
+        ref = {"generation_id": generation["generation_id"], "version_id": version["id"],
+               "path": entry["path"], "sha256": entry["sha256"]}
+        run_id = send(client, session["id"], ref).json()["run_id"]
+        client.post(f"/api/runs/{run_id}/cancel")
+        assert wait_run(client, run_id)["state"] == "cancelled"
+        path = f'/api/sessions/{session["id"]}'
+        assert client.post(path + "/messages", json={"text": "Проверь правила"}, headers={"Idempotency-Key": "next"}).status_code == 202
+        entries = client.get(path + "/dialogue").json()["entries"]
+        assert [entry["status"] for entry in entries] == ["discarded", "pending"]
+
+
 def test_exact_old_file_context_is_saved_and_never_becomes_requirements(world):
     client,store,session,model,version,generation,ref,calls=world
     before=store.get_session(session['id'])

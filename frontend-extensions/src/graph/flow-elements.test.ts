@@ -12,7 +12,7 @@ const not = (name: string): Expression => ({ kind: "unary", op: "not", operand: 
 const and = (left: Expression, right: Expression): Expression => ({ kind: "binary", op: "and", left, right });
 
 /** Те же boolean guards/effects и длинные имена, что на аннотированной диаграмме заявки. */
-function booleanRequest(corrected = false): BehavioralModel {
+function booleanRequest(): BehavioralModel {
   return {
     schema_version: "1.0",
     name: "Согласование, исполнение и отмена заявки",
@@ -22,7 +22,7 @@ function booleanRequest(corrected = false): BehavioralModel {
     })),
     transitions: [
       { id: "execute", name: "Исполнить заявку", requirement_ids: [],
-        guard: corrected ? and(variable("approved"), not("cancelled")) : variable("approved"),
+        guard: variable("approved"),
         effects: [{ variable: "executed", value: { kind: "literal", value: true } }] },
       { id: "cancel", name: "Пользователь отменяет заявку", requirement_ids: [], guard: not("executed"),
         effects: [{ variable: "cancelled", value: { kind: "literal", value: true } },
@@ -46,8 +46,24 @@ function projectionFor(model: BehavioralModel) {
 const approved = (value: boolean) => nodeKey({ approved: value }, ["approved"]);
 
 describe("подписи boolean-проекции заявки", () => {
-  it.each([false, true])("разделяет две петли approved=true до и после исправления guard: %s", corrected => {
-    const model = booleanRequest(corrected);
+  it("рисует обратную стрелку между соседними этапами над обоими узлами", () => {
+    const model = booleanRequest();
+    model.transitions.push({
+      id: "reopen", name: "Вернуть на согласование", requirement_ids: [],
+      guard: variable("approved"),
+      effects: [{ variable: "approved", value: { kind: "literal", value: false } }],
+    });
+    const projection = projectionFor(model);
+    const layout = layoutProjection(projection);
+    const { edges } = buildFlowElements(projection, layout, model.transitions);
+    const back = edges.find((edge) => edge.source === approved(true) && edge.target === approved(false))!;
+    const y = back.data!.arcY!;
+    expect(Number.isFinite(y)).toBe(true);
+    expect(y).toBeLessThan(Math.min(layout.boxes[back.source]!.y, layout.boxes[back.target]!.y));
+  });
+
+  it("разделяет две петли approved=true", () => {
+    const model = booleanRequest();
     const projection = projectionFor(model);
     const layout = layoutProjection(projection);
     const { nodes, edges } = buildFlowElements(projection, layout, model.transitions);

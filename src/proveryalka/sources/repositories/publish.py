@@ -104,11 +104,32 @@ def render_verification_pr_body(
             f"- **Verdict:** `{conformance_run['verdict']}` | **Trust Level:** `{conformance_run['trust_level']}`",
             f"- **Transport:** `{conformance_run['transport']}` | **Driver:** `{conformance_run['driver_entry']}` (`{conformance_run['driver_language']}`)",
             f"- **Conformance SHA-256:** `{conformance_run['conformance_sha256']}`",
-            f"- **Coverage:** {counts.get('passed_cases', 0)}/{counts.get('total_cases', 0)} cases passed "
-            f"(static {counts.get('static_passed', 0)}/{counts.get('static_total', 0)}, "
-            f"dynamic {counts.get('dynamic_passed', 0)}/{counts.get('dynamic_total', 0)}, "
-            f"regressions {counts.get('regressions_passed', 0)}/{counts.get('regressions_total', 0)})",
         ])
+        if conformance_run["verdict"] in ("execution_error", "incompatible_driver"):
+            lines.append("- **Coverage:** unavailable because the driver did not complete verification.")
+        else:
+            lines.append(
+                f"- **Coverage:** {counts.get('passed_cases', 0)}/{counts.get('total_cases', 0)} cases passed "
+                f"(static {counts.get('static_passed', 0)}/{counts.get('static_total', 0)}, "
+                f"dynamic {counts.get('dynamic_passed', 0)}/{counts.get('dynamic_total', 0)}, "
+                f"regressions {counts.get('regressions_passed', 0)}/{counts.get('regressions_total', 0)})"
+            )
+            if counts.get("tlc_traces_available"):
+                lines.append(
+                    f"- **TLC traces in the suite:** {counts.get('tlc_traces_total', 0)} of {counts['tlc_traces_available']}."
+                )
+            if conformance_run["verdict"] == "partial":
+                exhaustive = counts.get("exploration_exhaustive")
+                reason = ""
+                if exhaustive == 0:
+                    reason = "The state exploration limit was reached. "
+                elif exhaustive is None:
+                    reason = "State exploration completeness is unknown. "
+                lines.append(
+                    f"- **Partial coverage:** checked {counts.get('static_total', 0)} of {counts.get('static_available', '?')} "
+                    f"static cases and {counts.get('regressions_total', 0)} of {counts.get('regressions_available', '?')} regressions. "
+                    f"{reason}Full conformance has not been established."
+                )
     else:
         lines.append("- **NOT EXECUTED** (`unverified_runtime`) — conformance oracle не запускался для текущего состояния.")
 
@@ -319,13 +340,18 @@ class Publisher:
         base = self.call("GET", api)[1].get("default_branch")
         if not base:
             refuse(422, "REPOSITORY_EMPTY", "В репозитории нет ни одного коммита. Создайте в нём файл README и повторите.")
-        if self.call("GET", f"{api}/repository/branches/{quote(branch, safe='')}", expected=(404,))[0] != 404:
+        target = f"{api}/repository/branches/{quote(branch, safe='')}"
+        if self.call("GET", target, expected=(404,))[0] != 404:
             self.taken(branch)
         existing = self._gitlab_existing_paths(api, base, [path for path, _ in files])
         actions = [{"action": "update" if path in existing else "create", "file_path": path, "content": content} for path, content in files]
-        commit = self.call("POST", f"{api}/repository/commits", {
-            "branch": branch, "start_branch": base, "commit_message": message, "actions": actions})[1]["id"]
-        return {"branch": branch, "commit_sha": commit, "branch_url": f"{self.remote}/-/tree/{quote(branch, safe='/')}",
+        status, commit = self.call("POST", f"{api}/repository/commits", {
+            "branch": branch, "start_branch": base, "commit_message": message, "actions": actions}, expected=(400,))
+        if status == 400:
+            if self.call("GET", target, expected=(404,))[0] != 404:
+                self.taken(branch)
+            refuse(502, "REPOSITORY_WRITE_FAILED", "Сервис репозиториев отклонил запись (HTTP 400).")
+        return {"branch": branch, "commit_sha": commit["id"], "branch_url": f"{self.remote}/-/tree/{quote(branch, safe='/')}",
                 "review_url": f"{self.remote}/-/merge_requests/new?merge_request%5Bsource_branch%5D={quote(branch, safe='')}"}
 
     def _gitlab_changeset(

@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from ...services import ServiceError
 from ...storage.sqlite import encode
-from .policy import POLICY_VERSION, SECRET, excluded_path, safe_path
+from .policy import DEPENDENCY_LOCKS, POLICY_VERSION, SECRET, excluded_path, safe_path
 
 
 def digest(data):
@@ -73,6 +73,11 @@ def index_archive(archive, remote_url, limits, deadline, *, gitlab=False):
                     excluded[reason] += 1
                     continue
                 if entry.size > limits.file_bytes:
+                    # Preserve ordinary lockfiles for the coding workspace, but a generated
+                    # dependency index over the limit must not block reading the whole project.
+                    if path.rsplit("/", 1)[-1].lower() in DEPENDENCY_LOCKS:
+                        excluded["oversized_dependency_lock"] += 1
+                        continue
                     # Не маскируем превышение лимита успешным, но неполным снимком.
                     raise ServiceError(413, "REPOSITORY_FILE_SIZE_LIMIT", "Repository text file exceeds byte limit")
                 raw = tar.extractfile(entry).read(limits.file_bytes + 1)

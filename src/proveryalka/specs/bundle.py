@@ -22,6 +22,7 @@ from ..services import ServiceError
 from ..storage.codegen import verification_snapshot
 from ..storage.sqlite import encode, now
 from ..verification import spec_hash
+from ..verification.checker import usable_property_results
 from ..verification.contracts import VerificationReport
 
 MAX_ANCESTOR_DEPTH = 20
@@ -38,6 +39,7 @@ class Provenance:
 class SpecBundle:
     bundle_id: str
     bundle_hash: str
+    review_hash: str
     conformance_sha256: str
     model_ref: dict[str, Any]
     approved: bool
@@ -50,6 +52,9 @@ class SpecBundle:
     regressions: list[dict[str, Any]]
     tla_files: list[dict[str, str]]
     files: dict[str, bytes]
+
+    def matches_review(self, report: dict[str, Any]) -> bool:
+        return report.get("review_hash") == self.review_hash
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -96,32 +101,32 @@ def replay_regression_traces(connection, current_version: dict[str, Any], curren
         seen_versions.add(parent_id)
         depth += 1
         row = connection.execute(
-            "SELECT id,number,parent_id,spec_hash FROM model_versions WHERE id=?", (parent_id,)
+            "SELECT id,number,parent_id,spec_hash,json_extract(spec,'$.properties') AS properties "
+            "FROM model_versions WHERE id=?", (parent_id,)
         ).fetchone()
         if row is None:
             break
         ancestor_id = row["id"]
         ancestor_number = row["number"]
         ancestor_hash = row["spec_hash"]
+        property_ids = [prop["id"] for prop in json.loads(row["properties"])]
         parent_id = row["parent_id"]
 
+        # Источник контрпримера — первый запуск, в котором он обнаружен.
+        # Последующие повторы (включая неполные) не отменяют уже известные трассы.
         run_rows = connection.execute(
             "SELECT run_id,result_json FROM runs WHERE kind='check' AND version_id=? "
-            "AND state='completed' AND result_json IS NOT NULL ORDER BY rowid DESC",
+            "AND state='completed' AND result_json IS NOT NULL ORDER BY rowid ASC",
             (ancestor_id,),
-        ).fetchall()
-        found_props: set[str] = set()
+        )
         for run_row in run_rows:
             try:
                 report = VerificationReport.model_validate_json(run_row["result_json"])
             except ValidationError:
                 continue
-            if report.spec_hash != ancestor_hash:
+            if report.version_id != ancestor_id or report.spec_hash != ancestor_hash:
                 continue
-            for res in report.results:
-                if res.property_id in found_props:
-                    continue
-                found_props.add(res.property_id)
+            for run_id, res in usable_property_results([(run_row["run_id"], report)], property_ids):
                 if res.status != "PROPERTY_VIOLATED" or not res.trace:
                     continue
                 steps = [s.transition_id for s in res.trace if s.transition_id]
@@ -135,7 +140,6 @@ def replay_regression_traces(connection, current_version: dict[str, Any], curren
                 # Проигрываем трассу предка в текущей модели.
                 state = dict(current_initial)
                 replay_steps: list[dict[str, Any]] = []
-                expectation = "diverged_trajectory"
                 rejected_at: int | None = None
                 rejected_code: str | None = None
                 schema_changed = False
@@ -183,12 +187,17 @@ def replay_regression_traces(connection, current_version: dict[str, Any], curren
                         "next": next_state,
                     })
                     state = next_state
+                else:
+                    # При тех же действиях могли измениться начальное или промежуточные
+                    # состояния. В JSON, в отличие от Python, False и 0 различны.
+                    replayed = [current_initial, *(item["next"] for item in replay_steps)]
+                    unchanged = encode(replayed) == encode([item.state for item in res.trace])
+                    expectation = "unchanged_trajectory" if unchanged else "diverged_trajectory"
 
                 regressions.append({
-                    "id": f"reg-v{ancestor_number}-{res.property_id}-{len(regressions) + 1}",
                     "source_version_number": ancestor_number,
                     "source_version_id": ancestor_id,
-                    "source_check_run_id": run_row["run_id"],
+                    "source_check_run_id": run_id,
                     "property_id": res.property_id,
                     "steps": steps,
                     "executable": not schema_changed,
@@ -201,6 +210,10 @@ def replay_regression_traces(connection, current_version: dict[str, Any], curren
                         {"transition_id": s.transition_id, "state": s.state} for s in res.trace
                     ],
                 })
+    # Номера сценариев не должны зависеть от порядка выбора свойств и завершения проверок.
+    regressions.sort(key=lambda r: (-r["source_version_number"], r["property_id"], r["steps"]))
+    for index, reg in enumerate(regressions, 1):
+        reg["id"] = f"reg-v{reg['source_version_number']}-{reg['property_id']}-{index}"
     return regressions
 
 
@@ -268,10 +281,18 @@ def _render_spec_md(
     if regressions:
         lines.append("## Регрессионные контрпримеры из предыдущих версий")
         lines.append("")
+        descriptions = {
+            "unchanged_trajectory": "последовательность состояний сохранилась",
+            "diverged_trajectory": "последовательность состояний изменилась",
+            "non_replayable_schema_changed": "переход отсутствует в текущей версии",
+            "rejected_at_step": "отказ",
+        }
         for reg in regressions:
             seq = " -> ".join(reg["steps"])
-            lines.append(f"- **`{reg['id']}`** (из v{reg['source_version_number']}, свойство `{reg['property_id']}`): `{seq}` → `{reg['expectation']}`"
-                         + (f" на шаге {reg['rejected_at_step']} (`{reg['expected_error_code']}`)" if reg["rejected_at_step"] is not None else ""))
+            result = descriptions[reg["expectation"]]
+            if reg["rejected_at_step"] is not None:
+                result += f" на шаге {reg['rejected_at_step'] + 1} (`{reg['expected_error_code']}`)"
+            lines.append(f"- **`{reg['id']}`** (из v{reg['source_version_number']}, свойство `{reg['property_id']}`): `{seq}` → {result}")
         lines.append("")
 
     lines.extend([
@@ -279,7 +300,8 @@ def _render_spec_md(
         "",
         "Для подтверждения соответствия реализации формальной модели добавьте тонкий драйвер (~30–60 строк),",
         "который вызывает **реальный доменный код** и общается по NDJSON (`stdin` -> `stdout`):",
-        "- `{\"protocol\":\"proveryalka-conformance/1.0\",\"op\":\"probe\"}` -> `{\"ok\":true,\"protocol\":\"proveryalka-conformance/1.0\",\"spec_hash\":\"...\",\"language\":\"...\",\"target_entry\":\"...\"}`",
+        "- `{\"protocol\":\"proveryalka-conformance/1.0\",\"op\":\"probe\"}` -> `{\"ok\":true,\"protocol\":\"proveryalka-conformance/1.0\",\"language\":\"...\",\"target_entry\":\"...\"}`",
+        "  Для согласования протокола нужны `ok` и `protocol`. Сервер связывает проверку с версией модели самостоятельно. Поле `spec_hash` в ответе драйвера необязательно и не проверяется.",
         "- `{\"op\":\"initial_state\"}` -> `{\"status\":\"ok\",\"state\":{...}}`",
         "- `{\"op\":\"evaluate\",\"case_id\":\"...\",\"state\":{...},\"transition\":\"...\"}` -> `{\"case_id\":\"...\",\"status\":\"applied\",\"next\":{...}}` или `{\"case_id\":\"...\",\"status\":\"rejected\",\"code\":\"UNKNOWN_TRANSITION|TRANSITION_NOT_ENABLED|EFFECT_OUT_OF_DOMAIN|INVALID_STATE\"}`",
         "- `{\"op\":\"replay_trace\",\"trace_id\":\"...\",\"steps\":[...]}` -> `{\"trace_id\":\"...\",\"initial_state\":{...},\"steps\":[...]}`",
@@ -317,13 +339,19 @@ class SpecBundleService:
         }
         exploration = explore(model)
         provenance = Provenance(version_id=version["id"], spec_hash=version["spec_hash"])
-        conformance = conformance_data(model, provenance, exploration, tlc_report["traces"])
+        # Идентификаторы запусков остаются в отчётах TLC и истории, вне эталона.
+        traces = [{k: v for k, v in trace.items() if k != "check_run_id"} for trace in tlc_report["traces"]]
+        conformance = conformance_data(model, provenance, exploration, traces)
         conformance["variables"] = _variable_schema(model)
         conformance["transitions"] = [
             {"id": t.id, "name": t.name, "requirement_ids": list(t.requirement_ids)}
             for t in model.transitions
         ]
-        conformance["regression_cases"] = [r for r in regressions if r["executable"]]
+        regression_inputs = [
+            {k: v for k, v in reg.items() if k != "source_check_run_id"}
+            for reg in regressions
+        ]
+        conformance["regression_cases"] = [r for r in regression_inputs if r["executable"]]
 
         try:
             tla_files = export_specification(model, version_number)
@@ -374,6 +402,14 @@ class SpecBundleService:
         bundle_hash = _sha256("\n".join(hash_parts).encode("utf-8"))
         bundle_id = "bnd_" + bundle_hash[:24]
         conformance_sha256 = _sha256(raw_files["oracle/conformance.json"])
+        # Эталон уже включает модель (spec_hash) и трассы. Для Judge дополнительно
+        # важны статусы свойств без трасс и контекстные регрессии. Согласование
+        # версии проверяется отдельно при публикации.
+        review_hash = _sha256(_canonical_bytes({
+            "conformance_sha256": conformance_sha256,
+            "tlc_statuses": {p["property_id"]: p["status"] for p in tlc_report["properties"]},
+            "regressions": regression_inputs,
+        }))
 
         kind_by_prop = {p.id: p.kind for p in model.properties}
         tlc_summary = {
@@ -405,6 +441,7 @@ class SpecBundleService:
         return SpecBundle(
             bundle_id=bundle_id,
             bundle_hash=bundle_hash,
+            review_hash=review_hash,
             conformance_sha256=conformance_sha256,
             model_ref=model_ref,
             approved=version["approved"],

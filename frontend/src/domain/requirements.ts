@@ -1,4 +1,10 @@
-import type { ExtractedRequirement, Source, SourceRef } from "../api/types";
+import type { BehavioralModel, ExtractedRequirement, Source, SourceRef } from "../api/types";
+
+/** A link describes what was modelled, not a verdict on a requirement. */
+export function unlinkedRequirementIds(spec: BehavioralModel): string[] {
+  const linked = new Set([...spec.variables, ...spec.transitions, ...spec.properties].flatMap(item => item.requirement_ids));
+  return spec.requirements.map(r => r.id).filter(id => !linked.has(id));
+}
 
 export interface RequirementIndex {
   byId: Map<string, ExtractedRequirement>;

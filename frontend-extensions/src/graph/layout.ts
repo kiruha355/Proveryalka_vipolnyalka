@@ -28,15 +28,28 @@ const ROW_GAP = 72;
 const MIN_WIDTH = 132;
 const MAX_WIDTH = 280;
 const ROW_HEIGHT = 22;
+const WRAPPED_ROW_HEIGHT = 38;
 
-/** Оценка размера без DOM: средний символ ≈ 7.4px при 14px, плюс поля. */
+/** Поля, промежуток между колонками и текст. Прописные буквы заметно шире. */
+function rowWidth(row: ProjectionNode["rows"][number]): number {
+  const text = row.name + row.value;
+  return text.length * 8.5 + (text.match(/\p{Lu}/gu)?.length ?? 0) * 1.5 + 42;
+}
+
+export function wrapRow(row: ProjectionNode["rows"][number]): boolean {
+  return rowWidth(row) > MAX_WIDTH;
+}
+
+/** Раскладка и перенос используют одну оценку ширины строки без DOM. */
 export function nodeSize(node: Pick<ProjectionNode, "label" | "rows">): { width: number; height: number } {
-  const longest = node.rows.length
-    ? Math.max(...node.rows.map((row) => row.name.length + row.value.length + 3))
-    : node.label.length;
+  const width = node.rows.length
+    ? Math.max(...node.rows.map(rowWidth))
+    : node.label.length * 7.4 + 32;
   return {
-    width: Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, longest * 7.4 + 32))),
-    height: Math.max(NODE_HEIGHT, node.rows.length * ROW_HEIGHT + 18),
+    width: Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, width))),
+    height: Math.max(NODE_HEIGHT, node.rows.reduce(
+      (height, row) => height + (wrapRow(row) ? WRAPPED_ROW_HEIGHT : ROW_HEIGHT), 18,
+    )),
   };
 }
 

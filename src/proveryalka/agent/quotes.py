@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 
 SKIPPED = set("\"'`«»“”„‘’\\")
 REPLACED = {"–": "-", "—": "-", "−": "-", "ё": "е", "Ё": "е"}
+PUNCTUATION = str.maketrans({"–": "-", "—": "-", "−": "-", **dict.fromkeys("«»“”„", '"'), "‘": "'", "’": "'"})
 ELLIPSIS = re.compile(r"\s*(?:\.{3}|…)\s*")
 MIN_LENGTH = 12
 MIN_SIMILARITY = 0.9
@@ -198,9 +199,27 @@ def align_quotes(analysis, sources, visible=None):
 
 
 def cite_answer(draft, answer):
-    """Решение пользователя подтверждает его сообщение: точный фрагмент, а если его не найти, сообщение целиком."""
+    """Вернуть границы дословных цитат, выравнивая только регистр и типографику."""
+    if not draft.resolutions and not draft.corrections:
+        return {}
+    text = answer.text.translate(PUNCTUATION)
+    ranges = {}
     for item in (*draft.resolutions, *draft.corrections):
-        item.quote = exact_quote(item.quote, [answer.text]) or answer.text
+        quote = item.quote.strip()
+        if not quote:
+            continue
+        spans = []
+        for match in re.finditer(re.escape(quote.translate(PUNCTUATION)), text, re.IGNORECASE):
+            if any(0 < i < len(text) and text[i - 1].isalnum() and text[i].isalnum() for i in match.span()):
+                continue
+            spans.append(match.span())
+        if spans:
+            # Первое дословное вхождение может быть частью ответа на другой вопрос.
+            spans.sort(key=lambda span: answer.text[span[0]:span[1]] != quote)
+            start, end = spans[0]
+            item.quote = answer.text[start:end]
+            ranges[item.quote] = spans
+    return ranges
 
 
 def missing_message(missing, visible=None):

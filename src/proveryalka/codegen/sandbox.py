@@ -121,9 +121,9 @@ def cases_of(summary):
 def classify(summary, stopped, container, timeout_seconds):
     """(status, error_code, message) по сводке runner, причине остановки и состоянию контейнера."""
     if stopped == "cancelled":
-        return "cancelled", "CANCELLED", "Запуск отменён; контейнер остановлен и удалён"
+        return "cancelled", "CANCELLED", "Запуск тестов отменён"
     if stopped == "timeout":
-        return "timeout", "TIMEOUT", f"Тесты не завершились за {timeout_seconds:g} с; контейнер остановлен и удалён"
+        return "timeout", "TIMEOUT", f"Запуск превысил лимит времени {timeout_seconds:g} с"
     if container.get("OOMKilled"):
         return "failed", "OOM_KILLED", "Процесс превысил лимит памяти песочницы и был остановлен"
     if summary is None:
@@ -165,7 +165,7 @@ class DockerSandbox:
         if not NAME.match(name) or not NAME.match(run_label) or any(char in source for char in ",\"'\n="):
             raise ValueError("Unsafe container name or job directory")
         return [
-            s.docker, "run", "--name", name, "--label", f"{LABEL}={run_label}",
+            s.docker, "create", "--pull=never", "--name", name, "--label", f"{LABEL}={run_label}",
             "--label", f"{OWNER_LABEL}={self.owner_id}",
             "--network", "none", "--read-only", "--user", USER,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
@@ -207,21 +207,44 @@ class DockerSandbox:
             pass
         return None
 
-    async def remove(self, name):
-        try:
-            container = await self.owned_container(name)
-            if container:
-                await run_tool([self.settings.docker, "rm", "-f", container["Id"]], timeout=30)
-        except (SandboxUnavailable, asyncio.TimeoutError):
-            pass
+    async def remove(self, name, *, creating=False):
+        # После прерывания CLI демон может ещё заканчивать уже принятый create.
+        retry_until = time.monotonic() + 0.5 if creating else 0
+        while True:
+            try:
+                container = await self.owned_container(name)
+                if container:
+                    code, _, _ = await run_tool([self.settings.docker, "rm", "-f", container["Id"]], timeout=30)
+                    if code == 0:
+                        return
+            except (SandboxUnavailable, asyncio.TimeoutError):
+                pass
+            if time.monotonic() >= retry_until:
+                return
+            await asyncio.sleep(0.05)
 
-    async def stop_container(self, name):
-        try:
-            container = await self.owned_container(name)
-            if container:
-                await run_tool([self.settings.docker, "kill", container["Id"]], timeout=20)
-        except (SandboxUnavailable, asyncio.TimeoutError):
-            pass
+    async def stop_container(self, name, waiter=None):
+        """При гонке с docker start повторяем остановку, пока работает клиент."""
+        while True:
+            try:
+                container = await self.owned_container(name)
+                if container:
+                    state = container.get("State") or {}
+                    if state.get("Status") == "exited":
+                        break
+                    # До старта контейнер ещё не принимает сигналы.
+                    action = ["rm", "-f"] if state.get("Status") == "created" else ["kill"]
+                    code, _, _ = await run_tool([self.settings.docker, *action, container["Id"]], timeout=20)
+                    if code == 0:
+                        break
+            except (SandboxUnavailable, asyncio.TimeoutError):
+                pass
+            if waiter is None or waiter.done():
+                return {}
+            await asyncio.wait({waiter}, timeout=0.1)
+        if waiter is not None:
+            await asyncio.shield(waiter)
+        return state if state.get("Status") == "exited" else {}
 
     async def cleanup_orphans(self):
         """Remove only stopped, inactive containers proven to belong to this instance.
@@ -256,25 +279,75 @@ class DockerSandbox:
     async def run(self, files, *, run_id, timeout_seconds, stop=None):
         """files: [(path, bytes)] уже сверенные с SHA-256 генерации. Возвращает (result, log)."""
         started = time.monotonic()
+        deadline = started + timeout_seconds
         sandbox = self.policy()
+
+        def interrupted():
+            if stop is not None and stop.is_set():
+                reason = "cancelled"
+            elif time.monotonic() >= deadline:
+                reason = "timeout"
+            else:
+                return None
+            status, code, message = classify(None, reason, {}, timeout_seconds)
+            return self.result(status, code, message, None, None, sandbox, started, None), None
+
+        async def prepare_step(operation):
+            # Не ждём тайм-аут CLI, если задание уже отменено или исчерпало свой лимит.
+            task = asyncio.create_task(operation)
+            waiting = {task}
+            if stop is not None:
+                waiting.add(asyncio.create_task(stop.wait()))
+            try:
+                done, _ = await asyncio.wait(waiting, timeout=max(0, deadline - time.monotonic()),
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if task not in done:
+                    raise asyncio.TimeoutError
+                return task.result()
+            finally:
+                for pending in waiting:
+                    pending.cancel()
+                await asyncio.gather(*waiting, return_exceptions=True)
+
+        if result := interrupted():
+            return result
         try:
-            sandbox.update(await self.probe())
+            sandbox.update(await prepare_step(self.probe()))
         except (SandboxUnavailable, asyncio.TimeoutError) as error:
+            if result := interrupted():
+                return result
             message = str(error) or "Docker did not answer"
             return self.result("engine_unavailable", "ENGINE_UNAVAILABLE", message, None, None, sandbox, started, None), None
+        if result := interrupted():
+            return result
         name = f"pv-codegen-{run_id}-{uuid4().hex[:12]}"
         job = tempfile.mkdtemp(prefix="pv-codegen-job-")
         stopped, stopper, container = None, None, {}
+        creating = False
         self._active_names.add(name)
         try:
             write_job(job, files)
             try:
+                # Создание не запускает код. После него отмена всегда видит
+                # контейнер, даже если пришла во время подготовки Docker.
+                creating = True
+                code, out, err = await prepare_step(run_tool(self.command(name, job, run_id), timeout=20))
+                creating = False
+                if result := interrupted():
+                    return result
+                identifier = out.strip()
+                if code or not re.fullmatch(r"[0-9a-f]{64}", identifier):
+                    return self.result("engine_unavailable", "SANDBOX_START_FAILED", "Docker не смог создать контейнер песочницы",
+                                       None, None, sandbox, started, None), err[:self.settings.log_limit_bytes]
                 process = await asyncio.create_subprocess_exec(
-                    *self.command(name, job, run_id), stdin=asyncio.subprocess.DEVNULL,
+                    self.settings.docker, "start", "--attach", identifier, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **process_options(),
                 )
-            except OSError as error:
-                return self.result("engine_unavailable", "ENGINE_UNAVAILABLE", f"Docker CLI unavailable: {error}", None, None, sandbox, started, None), None
+            except (OSError, SandboxUnavailable, asyncio.TimeoutError) as error:
+                if result := interrupted():
+                    return result
+                message = str(error) or "Docker did not answer"
+                return self.result("engine_unavailable", "ENGINE_UNAVAILABLE", message, None, None, sandbox, started, None), None
             output = asyncio.ensure_future(read_capped(process.stdout, self.settings.output_limit_bytes))
             errors = asyncio.ensure_future(read_capped(process.stderr, self.settings.log_limit_bytes))
             waiter = asyncio.ensure_future(process.wait())
@@ -283,28 +356,33 @@ class DockerSandbox:
                 stopper = asyncio.ensure_future(stop.wait())
                 waiters.add(stopper)
             try:
-                done, _ = await asyncio.wait(waiters, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(waiters, timeout=max(0, deadline - time.monotonic()),
+                                             return_when=asyncio.FIRST_COMPLETED)
                 if waiter not in done:
                     stopped = "cancelled" if stopper is not None and stopper in done else "timeout"
-                    await self.stop_container(name)
                     try:
-                        await asyncio.wait_for(asyncio.shield(waiter), 20)
+                        container = await asyncio.wait_for(self.stop_container(identifier, waiter), 20)
                     except asyncio.TimeoutError:
                         await terminate(process)
                         await waiter
                 (stdout, _), (stderr, truncated) = await asyncio.gather(output, errors)
             except asyncio.CancelledError:
-                await self.stop_container(name)
+                await self.stop_container(identifier)
                 await terminate(process)
                 raise
-            container = await self.inspect(name)
+            container = container or await self.inspect(identifier)
         finally:
             if stopper is not None:
                 stopper.cancel()
-            await self.remove(name)
+            await self.remove(name, creating=creating)
             self._active_names.discard(name)
             remove_job(job)
-        summary = None if stopped else parse_summary(stdout)
+        summary = parse_summary(stdout)
+        if stopped == "cancelled" and summary is not None and container.get("ExitCode") == 0:
+            # В момент отмены pytest уже завершил работу и вернул результат.
+            stopped = None
+        elif stopped:
+            summary = None
         status, code, message = classify(summary, stopped, container, timeout_seconds)
         sandbox.update(container_exit_code=container.get("ExitCode"), oom_killed=bool(container.get("OOMKilled")))
         log = stderr.decode("utf-8", "replace")

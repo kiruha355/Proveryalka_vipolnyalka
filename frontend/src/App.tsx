@@ -4,8 +4,8 @@ import { DemoApi } from "./api/demo";
 import { ApiError, isAbort } from "./api/errors";
 import { HttpApi } from "./api/http";
 import type { ReadyInfo, Session } from "./api/types";
-import { configureFilesForAdapter } from "./extensions/load";
-import { AuthGate, type WorkspaceAccount } from "./app/AuthGate";
+import { clearGraphDrafts, configureFilesForAdapter, setGraphDraftOwner } from "./extensions/load";
+import { AuthGate, useAccountResume, type WorkspaceAccount } from "./app/AuthGate";
 import { parseRoute, useRoute, type Route } from "./app/route";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
@@ -128,9 +128,9 @@ export function App({ initialApi }: { initialApi?: ProveryalkaApi } = {}) {
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     update({ adapter, baseUrl });
   };
-  const renderWorkspace = (workspace: ProveryalkaApi, account?: WorkspaceAccount, resume = 0) => (
+  const renderWorkspace = (workspace: ProveryalkaApi, account?: WorkspaceAccount) => (
     <Workspace key={JSON.stringify([workspace.ownerId, workspace.id])} api={workspace} prefs={prefs} baseUrl={activeBaseUrl}
-      account={account} resume={resume} ready={ready} onConnection={openConnection}
+      account={account} ready={ready} onConnection={openConnection}
       onToggleSidebar={() => update({ sidebarOpen: !prefs.sidebarOpen })}
       resolvedTheme={theme.resolved} onToggleTheme={theme.toggle} />
   );
@@ -155,7 +155,6 @@ interface WorkspaceProps {
   prefs: Prefs;
   baseUrl: string;
   account?: WorkspaceAccount;
-  resume: number;
   ready: Loadable<ReadyInfo>;
   onConnection(): void;
   onToggleSidebar(): void;
@@ -163,8 +162,12 @@ interface WorkspaceProps {
   onToggleTheme(): void;
 }
 
-function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, onToggleSidebar, resolvedTheme, onToggleTheme }: WorkspaceProps) {
+function Workspace({ api, prefs, baseUrl, account, ready, onConnection, onToggleSidebar, resolvedTheme, onToggleTheme }: WorkspaceProps) {
   const sidebarPane = usePaneWidth("proveryalka:sidebar-width", .20, 200, 660, .32);
+  useLayoutEffect(() => {
+    setGraphDraftOwner(api);
+    return () => setGraphDraftOwner(null);
+  }, [api]);
   useLayoutEffect(() => {
     configureFilesForAdapter(api.id === "demo" ? "demo" : "http", baseUrl, api instanceof HttpApi ? api.fetchWithSession : undefined);
     return () => configureFilesForAdapter("demo");
@@ -191,7 +194,8 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
   const [gitConnectionsOpen, setGitConnectionsOpen] = useState(false);
   const [gitConnectionsBusy, setGitConnectionsBusy] = useState(false);
   const [capabilities, retryCapabilities] = useLoad<ApiCapabilities>((signal) => api.capabilities(signal), [api]);
-  const [loadedSessions, reloadSessions] = useLoad<Session[]>((signal) => api.listSessions(signal), [api, resume]);
+  const [loadedSessions, reloadSessions] = useLoad<Session[]>((signal) => api.listSessions(signal), [api]);
+  useAccountResume(() => { if (!loadedSessions.loading) reloadSessions(); });
   const sessions = useMemo(() => ({ ...loadedSessions, data: loadedSessions.data?.filter((item) => !deleted.includes(item.id)) ?? null }), [loadedSessions, deleted]);
 
   // Reopen only this owner's last session when there is no explicit route.
@@ -216,6 +220,7 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
   const onSessionDeleted = (id: string) => {
     lastPlace.current.delete(id);
     clearLocal(api, id);
+    clearGraphDrafts(api, id);
     if (parseRoute(window.location.hash).sessionId === id) navigate({ sessionId: null }, { replace: true });
     setDeleted((current) => [...current, id]);
     reloadSessions();
@@ -274,7 +279,7 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
     );
   } else if (route.sessionId) {
     main = (
-      <SessionView key={`${api.id}:${route.sessionId}`} api={api} capabilities={{...caps, agent: caps.agent && ready.data?.agent_configured !== false}} sessionId={route.sessionId} resume={resume}
+      <SessionView key={`${api.id}:${route.sessionId}`} api={api} capabilities={{...caps, agent: caps.agent && ready.data?.agent_configured !== false}} sessionId={route.sessionId}
         listed={sessions.data?.find((s) => s.id === route.sessionId)} route={route} navigate={navigate} onReturnToChats={returnToChats} />
     );
   } else {

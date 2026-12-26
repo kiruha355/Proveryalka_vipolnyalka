@@ -147,6 +147,20 @@ def test_conformance_challenge_strict_types_and_single_use(tmp_path):
                 steps_out.append({"transition": tid, "status": "applied", "next": cur})
         traces.append({"trace_id": tr["trace_id"], "initial_state": initial_state(bm), "steps": steps_out})
 
+    # A duplicate must not overwrite a conflicting answer or consume the challenge.
+    for extra_outcomes, extra_traces in (
+        ([{**outcomes[0], "status": "error"}], []),
+        ([], [traces[0]]),
+        ([{**outcomes[0], "case_id": "unrequested"}], []),
+    ):
+        with pytest.raises(ServiceError) as err:
+            conformance.submit_challenge(
+                model["id"], 2, bundle.conformance_sha256,
+                challenge_id=ch["challenge_id"], driver_language="python", driver_entry="driver.py",
+                outcomes=extra_outcomes + outcomes, traces=extra_traces + traces, initial_state_observed=initial_state(bm),
+            )
+        assert err.value.code == "INVALID_OBSERVATIONS"
+
     run = conformance.submit_challenge(
         model["id"], 2, bundle.conformance_sha256,
         challenge_id=ch["challenge_id"],
@@ -275,7 +289,8 @@ for line in sys.stdin:
     if op == "probe":
         print(json.dumps({{"ok": True, "protocol": {CONFORMANCE_PROTOCOL!r}, "spec_hash": SPEC_HASH, "language": "python", "target_entry": "driver.py:apply"}}))
     elif op == "initial_state":
-        print(json.dumps({{"status": "ok", "state": INITIAL}}))
+        reply = json.dumps({{"status": "ok", "state": INITIAL}})
+        print(reply.replace("false", sys.argv[1], 1) if len(sys.argv) > 1 else reply)
     elif op == "evaluate":
         res = apply(req["state"], req["transition"])
         print(json.dumps({{"case_id": req["case_id"], **res}}))
@@ -306,10 +321,21 @@ for line in sys.stdin:
     limited = asyncio.run(conformance.run_host_driven_stdio(
         bundle, sb, [sys.executable, "driver.py"], max_static_cases=1, include_dynamic_cases=0,
     ))
+    assert limited["verdict"] == "partial"
+    assert limited["counts"]["static_total"] == 1
+    assert limited["counts"]["static_available"] == len(bundle.conformance["rows"])
     first, second = bundle.conformance["rows"][:2]
     titles = {second["id"]: "Этот переход не запускали", first["id"]: "Проверенный переход"}
     assert [s["title"] for s in scenario_examples(bundle, limited, titles)] == ["Проверенный переход"]
     assert not scenario_examples(bundle, {**limited, "conformance_sha256": "stale"}, titles)
+
+    for bad_number in ("NaN", "1e309"):
+        invalid = asyncio.run(conformance.run_host_driven_stdio(
+            bundle, sb, [sys.executable, "driver.py", bad_number], include_dynamic_cases=0,
+        ))
+        saved = conformance.get_run(invalid["conformance_run_id"])
+        assert saved["verdict"] == "incompatible_driver"
+        assert saved["counts"]["total_cases"] == 0
 
 
 def test_mcp_v2_tools_and_ergonomic_auth_scopes(tmp_path):

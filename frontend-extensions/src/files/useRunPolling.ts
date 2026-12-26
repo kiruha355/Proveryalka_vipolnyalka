@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ApiError } from "../api/http";
+import { isApiError } from "../api/http";
 import { isTerminalTestRun, type TestRun } from "./contract";
 import { codegenErrorMessage, type CodegenProvider } from "./provider";
 
@@ -33,7 +33,7 @@ export function useRunPolling(
         if (!isTerminalTestRun(next)) timer = setTimeout(poll, 1000);
       } catch (error) {
         if (signal.aborted) return;
-        if (error instanceof ApiError && error.status < 500 && ![408, 429].includes(error.status)) {
+        if (isApiError(error) && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) {
           setProblem({ id, message: codegenErrorMessage(error) });
           return;
         }

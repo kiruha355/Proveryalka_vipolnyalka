@@ -96,6 +96,7 @@ class CodingTurnRequest:
     attachments: tuple[CodingAttachment, ...] = ()
     repository_findings: list[dict[str, Any]] = field(default_factory=list)
     feedback: str = ""
+    python2_workspace: WorkspaceSandbox | None = None
 
 
 @dataclass

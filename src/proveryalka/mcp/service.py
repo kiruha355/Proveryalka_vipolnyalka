@@ -8,6 +8,7 @@ import anyio
 from pydantic import ValidationError
 
 from ..behavior import BehavioralModel
+from ..behavior.review import frozen, shared_conditions
 from ..behavior.validation import ModelPathError
 from ..services import ServiceError
 from ..specs import ConformanceService, SpecBundleService
@@ -25,8 +26,18 @@ COMPARISON_LIMITS = [
 ]
 
 
+def _json_size(value):
+    return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+def _model_warnings(model):
+    return frozen(model) + shared_conditions(model)
+
+
 class MCPService:
-    def __init__(self, backend, codegen, policy, auth=None, *, bundles=None, conformance=None, judge=None, coding=None):
+    def __init__(self, backend, codegen, policy, auth=None, *, bundles=None, conformance=None, judge=None, coding=None,
+                 http_api_available=True):
+        self.http_api_available = http_api_available
         self.auth = auth
         self.backend, self.codegen, self.policy = backend, codegen, policy
         store = getattr(backend, "store", None)
@@ -39,11 +50,41 @@ class MCPService:
     def result(self, ref, status="completed", data=None, error=None):
         result = ToolResult(model_ref=ref, status=status, data=data or {}, error=error,
                             limits=self.policy.public_limits()).model_dump(mode="json")
-        if len(json.dumps(result, ensure_ascii=False).encode()) > self.policy.max_result_bytes:
-            return ToolResult(model_ref=ref, status="error", error={"code": "RESULT_TOO_LARGE",
-                              "message": "Result exceeds configured limit; use the paginated HTTP/file API"},
-                              limits=self.policy.public_limits()).model_dump(mode="json")
-        return result
+        payload = result["data"]
+        run = payload.get("conformance_run")
+        if run:
+            run.pop("observations", None)  # Internal cache for scenario examples.
+        if not self.http_api_available:
+            # Standalone mounts /mcp only. Do not advertise main-app REST links.
+            payload.pop("http_download_path", None)
+            payload.pop("run_path", None)
+            if run:
+                run.pop("run_path", None)
+        if _json_size(result) <= self.policy.max_result_bytes:
+            return result
+        if run and run.get("differences"):
+            # Retain the verdict and a prefix of diagnostics, even if a single
+            # trace or the list of summaries exceeds the response budget.
+            differences = run["differences"]
+            run["differences_truncated"] = True
+            run["differences"] = []
+            remaining = self.policy.max_result_bytes - _json_size(result)
+            if remaining >= 0:
+                fields = ("kind", "case_id", "transition", "message", "requirement_ids")
+                for diff in differences:
+                    summary = {k: diff[k] for k in fields if k in diff}
+                    size = _json_size(summary) + (2 if run["differences"] else 0)  # ", " between items
+                    if size > remaining:
+                        break
+                    run["differences"].append(summary)
+                    remaining -= size
+                return result
+        message = "Result exceeds configured limit. Request fewer sections or a smaller page."
+        if "challenge_id" in payload:
+            message = ("Challenge exceeds the MCP result limit. Full verification was not performed. "
+                       "A smaller max_static_cases requests a partial check.")
+        return ToolResult(model_ref=ref, status="error", error={"code": "RESULT_TOO_LARGE", "message": message},
+                          limits=self.policy.public_limits()).model_dump(mode="json")
 
     def _auth_token_policy(self, user):
         """Читает скоуп токена из mcp_token_policies + legacy mcp_grants."""
@@ -57,7 +98,11 @@ class MCPService:
             if row is None:
                 raise ServiceError(403, "ACCESS_DENIED", "MCP token is invalid or expired")
             scope_kind = row["scope_kind"] or "models"
-            tools = set(json.loads(row["tools_json"])) if row["tools_json"] else None
+            # Legacy tokens inherit the server's tools except explicit draft creation.
+            if row["tools_json"] is None:
+                tools = self.policy.tools - {"create_model"}
+            else:
+                tools = self.policy.tools.intersection(json.loads(row["tools_json"]))
             if scope_kind == "models":
                 granted = {
                     r[0] for r in c.execute(
@@ -73,6 +118,13 @@ class MCPService:
                 "granted_model_ids": granted,
             }
 
+    def available_tools(self):
+        if self.auth is None:
+            return self.policy.tools
+        from ..auth.access import principal
+        user = principal.get()
+        return self._auth_token_policy(user)["tools"] if user is not None else frozenset()
+
     def _authorize_model(self, name: str, model_id: str | None) -> dict | None:
         if name not in self.policy.tools:
             raise ServiceError(403, "ACCESS_DENIED", "Tool or model is outside the local allowlist")
@@ -82,9 +134,7 @@ class MCPService:
             if user is None:
                 raise ServiceError(401, "AUTH_REQUIRED", "Authentication required")
             token_policy = self._auth_token_policy(user)
-            if name == "create_model" and not token_policy["tools"]:
-                raise ServiceError(403, "ACCESS_DENIED", "Creating drafts requires an explicit token grant")
-            if token_policy["tools"] is not None and name not in token_policy["tools"]:
+            if name not in token_policy["tools"]:
                 raise ServiceError(403, "ACCESS_DENIED", "Tool not granted for this token")
             if model_id is not None:
                 require_owner(self.auth.store, "model_id", model_id, user)
@@ -135,7 +185,8 @@ class MCPService:
                     model_id=version["model_id"], version_number=version["number"],
                     version_id=version["id"], spec_hash=version["spec_hash"],
                 )
-                if spec_hash(BehavioralModel.model_validate(version["spec"])) != ref.spec_hash:
+                model = BehavioralModel.model_validate(version["spec"])
+                if spec_hash(model) != ref.spec_hash:
                     raise ServiceError(409, "SPEC_HASH_MISMATCH", "Stored model hash is invalid")
                 if isinstance(request.model, ModelRef) and request.model != ref:
                     raise ServiceError(409, "MODEL_REF_MISMATCH", "Immutable model reference does not match")
@@ -145,7 +196,7 @@ class MCPService:
                 if name == "check_behavior":
                     if request.property_ids is None and len(version["spec"]["properties"]) > 32:
                         raise ServiceError(422, "PROPERTY_LIMIT", "Select at most 32 properties")
-                    return await self.check(request, ref, version=version)
+                    return await self.check(request, ref, version=version, model=model)
                 if name == "verify_conformance":
                     return await self.verify_conformance_v2(request, ref)
                 if name == "judge_diff":
@@ -183,6 +234,7 @@ class MCPService:
             "schema_version": "2.0", "session_id": session_id, "approved": False,
             "transitions": [t.id for t in request.transitions],
             "properties": [p.id for p in request.properties],
+            "model_warnings": await asyncio.to_thread(_model_warnings, request),
         })
 
     async def list_models_v2(self, request, auth_scope):
@@ -247,7 +299,14 @@ class MCPService:
             raise ServiceError(503, "COMPONENT_UNAVAILABLE", "ConformanceService is not connected")
         sub = request.request
         if sub.action == "challenge_create":
-            payload = await asyncio.to_thread(
+            def prepare_response(payload):
+                # Include the MCP envelope in the limit before saving the challenge.
+                response = self.result(ref, data={"schema_version": "2.0", **payload})
+                if response["error"]:
+                    raise ServiceError(413, **response["error"])
+                return response
+
+            return await asyncio.to_thread(
                 self.conformance.create_challenge,
                 ref.model_id,
                 ref.version_number,
@@ -255,8 +314,8 @@ class MCPService:
                 include_dynamic_cases=sub.include_dynamic_cases,
                 max_static_cases=sub.max_static_cases,
                 include_regressions=sub.include_regressions,
+                prepare_response=prepare_response,
             )
-            return self.result(ref, data={"schema_version": "2.0", **payload})
         if sub.action == "challenge_submit":
             run = await asyncio.to_thread(
                 self.conformance.submit_challenge,
@@ -266,8 +325,9 @@ class MCPService:
                 challenge_id=sub.challenge_id,
                 driver_language=sub.driver_language,
                 driver_entry=sub.driver_entry,
-                outcomes=[o.model_dump(mode="json") for o in sub.outcomes],
-                traces=[t.model_dump(mode="json") for t in sub.traces],
+                # JSON mode would turn non-finite numbers into null before validation.
+                outcomes=[o.model_dump() for o in sub.outcomes],
+                traces=[t.model_dump() for t in sub.traces],
                 initial_state_observed=sub.initial_state,
                 repo_commit_sha=sub.repo_commit_sha,
                 workspace_tree_hash=sub.workspace_tree_hash,
@@ -284,7 +344,16 @@ class MCPService:
                 expected_model_ref=ref.model_dump(mode="json"),
                 expected_conformance_sha256=request.conformance_sha256,
             )
-            return self.result(ref, data={"schema_version": "2.0", "conformance_run": run})
+            data = {"schema_version": "2.0", "conformance_run": run}
+            if run["verdict"] == "incompatible_driver":
+                return self.result(ref, "unsupported", data=data, error={
+                    "code": "INCOMPATIBLE_DRIVER", "message": "Driver response does not match the conformance protocol.",
+                })
+            if run["verdict"] == "execution_error":
+                return self.result(ref, "error", data=data, error={
+                    "code": "CONFORMANCE_EXECUTION_ERROR", "message": "Conformance driver execution failed.",
+                })
+            return self.result(ref, data=data)
         return self.result(ref, "unsupported", error={"code": "UNSUPPORTED_ACTION", "message": "Unsupported conformance action"})
 
     async def judge_diff_v2(self, request, ref):
@@ -304,7 +373,7 @@ class MCPService:
         )
         return self.result(ref, data={"schema_version": "2.0", "judge": report})
 
-    async def check(self, request, ref, version=None):
+    async def check(self, request, ref, *, version, model):
         run_id, terminal = None, False
         try:
             # Short synchronous enqueue has no cancellation point between persistence and acquiring run_id.
@@ -318,7 +387,7 @@ class MCPService:
                     terminal = True
                     technical = report["run"]["state"] != "completed" or not report["results"] or any(
                         r["status"] not in {"PROPERTY_HOLDS", "PROPERTY_VIOLATED"} for r in report["results"])
-                    data = {"check": report}
+                    data = {"check": report, "model_warnings": await asyncio.to_thread(_model_warnings, model)}
                     if getattr(request, "include_regression_diff", False) and version and version.get("parent_id"):
                         store = getattr(self.backend, "store", None)
                         if store is not None:
@@ -394,13 +463,15 @@ class MCPService:
                     candidate = run.get("comparison")
                     if candidate is not None:
                         status = candidate["status"]
-                        verdict = {"matches": "completed", "mismatch": "completed",
-                                   "incompatible_adapter": "unsupported", "execution_error": "error"}[status]
+                        verdict = {"matches": "completed", "mismatch": "completed", "incompatible_adapter": "unsupported",
+                                   "execution_error": "error", "cancelled": "error", "timeout": "error"}[status]
                         error = None
                         if verdict == "unsupported":
                             error = {"code": "INCOMPATIBLE_ADAPTER", "message": "Candidate does not implement the selected adapter"}
                         elif verdict == "error":
-                            error = {"code": run["error_code"] or "SANDBOX_ERROR", "message": "Comparison execution failed"}
+                            message = {"cancelled": "Comparison cancelled", "timeout": "Comparison timed out"}.get(
+                                status, "Comparison execution failed")
+                            error = {"code": run["error_code"] or "SANDBOX_ERROR", "message": message}
                         data = {**run, "cases": [], "comparison": {**candidate, "differences": [
                             {**difference, "message": (difference["message"] or "")[:300]}
                             for difference in candidate["differences"][:10]

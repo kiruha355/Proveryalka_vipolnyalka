@@ -173,6 +173,7 @@ export function TransitionEditor({
         <label className="pv-field">
           <span>Название</span>
           <input
+            autoFocus
             value={name}
             onChange={(event) => setName(event.target.value)}
             required

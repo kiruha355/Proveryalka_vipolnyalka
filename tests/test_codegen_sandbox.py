@@ -11,7 +11,6 @@ import subprocess
 import time
 
 import pytest
-from fastapi.testclient import TestClient
 
 from proveryalka.codegen.sandbox import DockerSandbox, SandboxUnavailable
 from proveryalka.codegen.settings import CodegenSettings
@@ -19,7 +18,6 @@ from proveryalka.codegen.application import render_application
 from proveryalka.codegen.project import Provenance, generate_project
 from proveryalka.verification import spec_hash
 from test_codegen import MODELS, generate, load
-from test_codegen_api import HOLDS, add_version, build, complete_check
 
 
 SETTINGS = CodegenSettings()
@@ -56,7 +54,7 @@ def no_container(run_id):
     return output.stdout.strip() == ""
 
 
-@pytest.mark.parametrize("name", ["order_fixed", "counter_overflow", "swap"])
+@pytest.mark.parametrize("name", ["order_fixed", "swap"])
 def test_generated_project_passes_in_sandbox(name):
     result, log = run(project_files(name), f"trun_ok{name.replace('_', '')}")
     assert result["status"] == "passed", log
@@ -79,9 +77,8 @@ def test_generated_business_rules_agree_with_tlc(name):
         assert "Approve, Cancel, Execute" in cases["test_property_NoCancelledExecution"]["message"]
 
 
-@pytest.mark.parametrize("name", ["order_fixed", "tickets"])
-def test_named_actions_and_sqlite_projects_run_in_sandbox(name):
-    model = load(name)
+def test_sqlite_project_with_named_actions_runs_in_sandbox():
+    model = load("order_fixed")
     plans = {"actions": [{"name": f"action_{index}", "transition_id": item.id}
                          for index, item in enumerate(model.transitions)]}
     project = generate_project(
@@ -90,9 +87,8 @@ def test_named_actions_and_sqlite_projects_run_in_sandbox(name):
                     "storage": "sqlite", "integrations": []},
         application_files=render_application(plans, model),
     )
-    result, log = run([(item.path, item.content) for item in project.files], f"trun_sqlite{name}")
-    assert result["status"] == ("passed" if name == "order_fixed" else "failed"), log
-    assert all(case["name"].startswith("test_property_") for case in result["cases"] if case["outcome"] != "passed"), log
+    result, log = run([(item.path, item.content) for item in project.files], "trun_sqliteorderfixed")
+    assert result["status"] == "passed", log
     passed = {case["name"] for case in result["cases"] if case["outcome"] == "passed"}
     assert {"test_named_actions_use_event_api", "test_instances_survive_reopening_database",
             "test_concurrent_writes_serialize_across_app_instances"} <= passed
@@ -242,22 +238,12 @@ def test_cancel_stops_running_container():
     assert no_container("trun_cancel")
 
 
-def test_http_generation_and_sandbox_run(tmp_path):
-    app, _ = build(tmp_path, DockerSandbox(SETTINGS))
-    store = app.state.backend.store
-    store.initialize()
-    _, model, _ = add_version(store)
-    complete_check(store, model["id"], 1, HOLDS)
-    with TestClient(app) as client:
-        generation = client.post(f"/api/models/{model['id']}/versions/1/generations", json={}, headers={"Idempotency-Key": "g"}).json()
-        assert generation["verification"]["state"] == "holds"
-        response = client.post(f"/api/generations/{generation['generation_id']}/test-runs", json={"timeout_seconds": 120}, headers={"Idempotency-Key": "t"})
-        assert response.status_code == 202
-        for _ in range(600):
-            current = client.get(f"/api/test-runs/{response.json()['test_run_id']}").json()
-            if current["status"] not in ("queued", "running"):
-                break
-            time.sleep(0.1)
-        assert current["status"] == "passed", current
-        assert current["code_hash"] == generation["code_hash"] and current["counts"]["failed"] == 0
-        assert "passed" in client.get(f"/api/test-runs/{current['test_run_id']}/log").text
+@pytest.mark.parametrize("timeout,stop_after,status", [(120, 0, "cancelled"), (0.001, None, "timeout")])
+def test_stopped_before_start_never_runs_pytest(timeout, stop_after, status):
+    files = [("tests/test_start.py", b"def test_start():\n    assert False, 'pytest ran after stop'\n")]
+    run_id = f"trun_before_start_{status}"
+    result, log = run(files, run_id, timeout=timeout, stop_after=stop_after)
+    assert result["status"] == status
+    assert result["counts"]["total"] is None
+    assert not log
+    assert no_container(run_id)

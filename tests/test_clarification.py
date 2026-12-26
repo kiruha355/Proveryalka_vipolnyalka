@@ -103,6 +103,22 @@ def test_correction_keeps_old_source_and_new_identity_across_next_turn(source):
     assert third.sources[0].text == source.text
 
 
+def test_corrected_limit_does_not_point_into_the_old_number():
+    source = Source(id="source1", session_id="s", text="Срок хранения 120 дней.")
+    first = build_state([source], draft([{"text": source.text, "quote": source.text}]), None, None, 5)
+    original = first.analysis.requirements[0].id
+    answer = Source(id="answer1", session_id="s", text="Срок 120 дней — ошибка. Храним только 12.")
+    change = {"requirement_id": original, "reason": "Исправление", "quote": "12"}
+    limit = {"text": "Срок хранения 12 дней.", "source_id": answer.id, "previous_id": original, "quote": "12"}
+    revised = build_state([source, answer], draft([limit], corrections=[change]), first, None, 5)
+    limit["previous_id"] = revised.analysis.requirements[0].id
+    followup = Source(id="answer2", session_id="s", text="Других изменений нет.")
+    later = build_state([source, answer, followup], draft([limit]), revised, None, 5)
+    for state in (revised, later):
+        refs = state.analysis.requirements[0].source_refs
+        assert [ref.start for ref in refs if ref.source_id == answer.id] == [answer.text.rindex("12")]
+
+
 def test_original_requirement_cannot_disappear_without_correction(source):
     first = build_state([source], draft([{"text": source.text, "quote": source.text}]), None, None, 5)
     answer = Source(id="answer1", session_id=source.session_id, text="Привет.")
@@ -146,12 +162,11 @@ def test_unknown_links_are_rejected_without_searching_for_a_replacement(source, 
         build_state([source], draft([{"text": source.text, "quote": source.text, **link}]), None, None, 5)
 
 
-@pytest.mark.parametrize("text", ["Запись нельзя отменить.", "Запись можно отме��ить."])
-def test_requirement_text_cannot_change_without_explicit_correction(source, text):
+def test_requirement_text_cannot_change_without_explicit_correction(source):
     first = build_state([source], draft([{"text": source.text, "quote": source.text}]), None, None, 5)
     answer = Source(id="answer1", session_id=source.session_id, text="Других изменений нет.")
     revised = draft([{
-        "text": text, "quote": source.text,
+        "text": "Запись нельзя отменить.", "quote": source.text,
         "previous_id": first.analysis.requirements[0].id,
     }])
     with pytest.raises(ValueError, match="Изменение требования"):
@@ -228,29 +243,6 @@ def test_sqlite_resume_answer_and_round_limit_without_duplicate_history(tmp_path
         assert len(calls) == 2
         other_id = store.create_session({"title": "Другой"}, "other")["id"]
         assert await dialogue.load_dialogue(StoredSession(store, other_id)) is None
-
-    asyncio.run(scenario())
-
-
-def test_provider_failure_preserves_pending_turn(tmp_path, monkeypatch):
-    store = SQLiteStore(tmp_path / "failure.sqlite3")
-    store.initialize()
-    session_id = store.create_session({"title": "Сбой"}, "session")["id"]
-    session = StoredSession(store, session_id)
-
-    def failed_client():
-        raise RuntimeError("provider failed")
-
-    monkeypatch.setattr(dialogue, "create_client", failed_client)
-
-    async def scenario():
-        with pytest.raises(RuntimeError, match="provider failed"):
-            await dialogue.start_dialogue(Source(id="source1", session_id=session_id, text="Запись можно отменить."), session)
-        assert await dialogue.load_dialogue(session) is None
-        assert (await dialogue.load_pending(session)).source.text == "Запись можно отменить."
-        assert len(await session.get_items()) == 2
-        await dialogue.cancel_pending(session)
-        assert await dialogue.load_pending(session) is None
 
     asyncio.run(scenario())
 

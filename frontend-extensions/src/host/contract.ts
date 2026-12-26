@@ -38,6 +38,7 @@ export interface HostTraceTarget {
 export interface HostCheckRunView {
   runId: string;
   versionId: string | null;
+  run?: { state: string } | null;
   results: VerificationResult[] | null;
 }
 
@@ -56,6 +57,7 @@ export interface HostCapabilities {
 
 export interface HostApi {
   readonly id: string;
+  readonly ownerId?: string;
   readonly coding?: AgentFilesApi;
   /** Нет в 42e9a8b; запрошено в extensions-module-contract.md. */
   createVersion?(
@@ -74,7 +76,8 @@ export interface HostWorkspaceContext {
   selectCodingSession?(id: string): void;
   versions: HostModelVersion[];
   version: HostModelVersion | null;
-  checks: HostCheckRunView[];
+  setGraphDraft?(spec: BehavioralModel | null, formOpen?: boolean): void;
+  propertyResults?: ReadonlyMap<string, { runId: string; result: VerificationResult }>;
   trace: HostTraceFocus | null;
   selection: {
     versionId: string | null;
@@ -86,7 +89,7 @@ export interface HostWorkspaceContext {
     target: { checkRunId: string; propertyId: string; step?: number } | null,
   ): void;
   setTraceStep(step: number): void;
-  selectVersion(versionId: string): void;
+  selectVersion(versionId: string, created?: Pick<ModelVersion, "id" | "number" | "model_id">): void;
   discussFile?(ref: {generation_id:string;version_id:string;path:string;sha256:string;version_number?:number}): void;
   openView(viewId: string): void;
   /**
@@ -97,6 +100,7 @@ export interface HostWorkspaceContext {
     modelId: string,
     body: { spec: BehavioralModel; parent_id: string },
     key: string,
+    select?: boolean,
   ): Promise<HostModelVersion>;
   /** Согласует выбранную версию; отказ сервера приходит исключением. */
   approveVersion?(): Promise<void>;

@@ -35,6 +35,9 @@ def test_http_acceptance_persistence_and_artifacts(tmp_path,name,status):
         run = client.post(f'/api/models/{mid}/versions/1/checks',json={"property_ids":["NoCancelledExecution"]},headers=headers).json()
         assert wait_run(client,run["run_id"])["state"] == "completed"
         result = client.get(f'/api/checks/{run["run_id"]}').json()
+        stream = client.get(f'/api/runs/{run["run_id"]}/events').text
+        events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
+        assert result["started_at"] == next(e["created_at"] for e in events if e["type"] == "check_started")
         assert result["results"][0]["status"] == status
         assert result["results"][0]["version_id"] == version["id"]
         assert result["results"][0]["engine"]["name"] == "TLC"

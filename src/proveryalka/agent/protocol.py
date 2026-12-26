@@ -46,6 +46,7 @@ class Labels:
         corrected = {self.identifier(item.requirement_id) for item in draft.corrections}
         for item in draft.corrections:
             item.requirement_id = self.identifier(item.requirement_id)
+        draft.uncheckable_requirement_ids = [self.identifier(key) for key in draft.uncheckable_requirement_ids]
         for item in draft.resolutions:
             item.question_id = self.identifier(item.question_id)
         for fact in draft.analysis.requirements:
@@ -125,9 +126,8 @@ def merge(draft, previous):
     replacement = [fact.id for fact in analysis.requirements if fact.previous_id is None and fact.id is not None] if dropped else []
     analysis.requirements = [*requirements, *returned.values(), *(fact for fact in analysis.requirements if fact.previous_id is None)]
 
-    asked = {question.id: question for question in previous.questions}
-    decided = {asked[item.question_id].assumption: item.decision for item in draft.resolutions
-               if item.question_id in asked and asked[item.question_id].assumption is not None}
+    # Открытое предложение можно снять только по принятому ответу на его вопрос.
+    pending = {item.id for item in old.properties if item.origin == "proposal" and item.id not in previous.property_approvals}
     removed = set(draft.removed)
     for section in SECTIONS:
         items = {item.id: without(item, dropped, replacement) for item in getattr(analysis, section)}
@@ -137,7 +137,11 @@ def merge(draft, previous):
         for item in getattr(old, section):
             if item.id in items:
                 merged.append(items.pop(item.id))
-            elif item.id not in removed and decided.get(getattr(item, "assumption", None)) != "rejected":
+            elif (section == "properties" and item.id in pending and item.id in removed
+                  and not replacement and set(item.requirement_ids) <= dropped):
+                # Сначала проверим отказ. Без него formalize отклонит потерянную ссылку.
+                merged.append(item.model_copy())
+            elif item.id not in removed or (section == "properties" and item.id in pending):
                 merged.append(without(item, dropped, replacement))
         if section == "properties":
             origins = {item.id: (item.origin, item.assumption) for item in old.properties}
@@ -148,6 +152,4 @@ def merge(draft, previous):
         facts = [*getattr(old, section), *getattr(analysis, section)]
         setattr(analysis, section, list({fact.text: fact for fact in facts}.values()))
     analysis.subject = analysis.subject or old.subject
-    # Решённое пользователем предположение больше не ждёт ответа.
-    analysis.assumptions = [item for item in analysis.assumptions if item.text not in decided]
     return draft

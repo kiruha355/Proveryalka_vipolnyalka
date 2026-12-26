@@ -42,6 +42,7 @@ export { normalizeSpec } from "./dsl/normalize";
 
 // #40 диаграмма этапов
 export { StateGraphWorkspace } from "./graph/components/StateGraphWorkspace";
+export { clearGraphDrafts, setGraphDraftOwner } from "./graph/draft-store";
 export type { StateGraphWorkspaceProps } from "./graph/components/StateGraphWorkspace";
 export { StateGraphCanvas } from "./graph/components/StateGraphCanvas";
 export type { StateGraphCanvasProps } from "./graph/components/StateGraphCanvas";

@@ -2,7 +2,7 @@ import type { Edge, Node, NodeHandle } from "@xyflow/react";
 import { Position } from "@xyflow/react";
 import type { Transition } from "../contracts/model";
 import { readableCondition, readableEffects } from "../dsl/readable";
-import type { GraphLayout } from "./layout";
+import type { GraphLayout, NodeBox } from "./layout";
 import type { EdgeKind, ProjectionEdge, ProjectionNode, StateProjection } from "./projection";
 import type { TraceAnalysis } from "./trace";
 
@@ -52,6 +52,8 @@ export type TransitionEdgeData = {
    * null для остальных маршрутов.
    */
   arcY: number | null;
+  /** Боковые проходы между столбцами, если на пути к дуге есть соседние узлы. */
+  arcSides?: { source: number; target: number };
   /** Петли одного этапа чередуют верхнюю и нижнюю стороны; остальные маршруты — null. */
   loopSide: "top" | "bottom" | null;
   labelMaxWidth: number;
@@ -136,11 +138,10 @@ export function routeFor(
   self: boolean,
 ): Route {
   if (self) return "loop";
-  const dx = target.x + target.width / 2 - (source.x + source.width / 2);
   // Переход через слой рисуется дугой снизу, чтобы не пересекать узлы и подписи между ними.
-  if (dx > 40 && target.layer - source.layer >= 2) return "skip";
-  if (dx > 40) return "forward";
-  if (dx < -40) return "back";
+  if (target.x >= source.x + source.width) return target.layer - source.layer >= 2 ? "skip" : "forward";
+  if (source.x >= target.x + target.width) return "back";
+  // Пока карточки перекрываются по горизонтали, соединяем их обращённые друг к другу края.
   return target.y > source.y ? "down" : "up";
 }
 
@@ -315,13 +316,13 @@ export function buildFlowElements(
   let backRank = 0;
   let skipRank = 0;
   const boxes = projection.nodes.map((node) => boxOf(node.id));
-  const between = (a: number, b: number, x1: number, x2: number) =>
+  const between = (a: NodeBox, b: NodeBox) =>
     boxes.filter(
       (box) =>
-        box.x + box.width > Math.min(x1, x2) &&
-        box.x < Math.max(x1, x2) &&
-        box.layer >= Math.min(a, b) &&
-        box.layer <= Math.max(a, b),
+        box.x + box.width > Math.min(a.x, b.x) &&
+        box.x < Math.max(a.x + a.width, b.x + b.width) &&
+        box.layer >= Math.min(a.layer, b.layer) &&
+        box.layer <= Math.max(a.layer, b.layer),
     );
   const model = { variables: [...projection.variables, ...projection.hiddenVariables] };
   const placed: Box[] = [];
@@ -332,31 +333,27 @@ export function buildFlowElements(
     const target = boxOf(first.target);
     const route = routeFor(source, target, first.selfLoop);
     let arcY: number | null = null;
+    let arcSides: TransitionEdgeData["arcSides"];
     const loop = route === "loop" ? loopRoutes.get(first.id)! : null;
     if (loop) {
       arcY = loop.side === "top" ? source.y - loop.clearance : source.y + source.height + loop.clearance;
-    } else if (route === "back") {
-      const span = between(
-        source.layer,
-        target.layer,
-        source.x,
-        target.x + target.width,
-      );
-      arcY =
-        Math.min(...span.map((box) => box.y)) -
-        ARC_CLEARANCE -
-        backRank++ * ARC_STEP;
-    } else if (route === "skip") {
-      const span = between(
-        source.layer,
-        target.layer,
-        source.x,
-        target.x + target.width,
-      );
-      arcY =
-        Math.max(...span.map((box) => box.y + box.height)) +
-        ARC_CLEARANCE +
-        skipRank++ * ARC_STEP;
+    } else if (route === "back" || route === "skip") {
+      const span = between(source, target);
+      const above = route === "back";
+      arcY = above
+        ? Math.min(...span.map((box) => box.y)) - ARC_CLEARANCE - backRank++ * ARC_STEP
+        : Math.max(...span.map((box) => box.y + box.height)) + ARC_CLEARANCE + skipRank++ * ARC_STEP;
+      // Дуга с высокой вершиной всё равно прошла бы через узел прямо над концом ребра.
+      const from = span.filter(box => box.layer === source.layer);
+      const to = span.filter(box => box.layer === target.layer);
+      if (from.some(box => above ? box.y < source.y : box.y > source.y) ||
+          to.some(box => above ? box.y < target.y : box.y > target.y)) {
+        const left = (column: NodeBox[]) => Math.min(...column.map(box => box.x)) - 18;
+        const right = (column: NodeBox[]) => Math.max(...column.map(box => box.x + box.width)) + 18;
+        const sides = above ? { source: left(from), target: right(to) } : { source: right(from), target: left(to) };
+        // После перетаскивания между обходами должно оставаться место для двух скруглений.
+        if ((above ? sides.source - sides.target : sides.target - sides.source) >= 16) arcSides = sides;
+      }
     }
     const [sourceHandle, targetHandle] = loop?.side === "bottom" ? ["bs", "bt"] : HANDLES_BY_ROUTE[route];
     const chips: EdgeChip[] = group.map((edge) => {
@@ -416,6 +413,7 @@ export function buildFlowElements(
         chips,
         route,
         arcY,
+        arcSides,
         loopSide: loop?.side ?? null,
         labelMaxWidth,
         labelAt,

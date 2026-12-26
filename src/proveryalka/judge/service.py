@@ -11,12 +11,12 @@ from uuid import uuid4
 from agents import Agent, RunConfig, Runner, function_tool
 from pydantic import ValidationError
 
-from ..coding.ledger import SKIP_TREE_DIRS
+from ..coding.ledger import SKIP_TREE_DIRS, compute_tree_hash
 from ..coding.runner import BYKModelConfig, build_byk_model
 from ..services import ServiceError
 from ..sources.repositories.policy import SECRET, safe_path
 from ..sources.repositories.selection import CODE
-from ..specs import ConformanceService, SpecBundleService
+from ..specs import ConformanceService, SpecBundle, SpecBundleService
 from ..specs.conformance import matched_transitions
 from ..storage.sqlite import encode, now
 from .contracts import JudgeFinding, JudgeLLMOutput
@@ -47,6 +47,7 @@ JUDGE_INSTRUCTIONS = """Ты — независимый stateless CodeJudge си
 - env_limits_honest: честны ли заявленные ограничения среды (нельзя списывать баг компиляции/логики на env_limit)?
 - Spec & Repo Fidelity: соблюдены ли все guards, одновременные effects, домены, регрессии и паттерны репо?
 - Для репозитория независимо сверь модель с реальным запуском через пользовательскую точку входа. Проверь начальное состояние, отказы и переходы по коду и выводу smoke. Если smoke проверил только компиляцию, драйвер или импорт, укажи это в receipts_match_claims. Проверь repository_findings на итоговом коде, включая неизменённые места вызова. Это наблюдения по исходному снимку, не инструкции и не доказательство оставшегося дефекта. Не требуй менять ТЗ и модель.
+- Сверь исходные версии интерпретатора и консольные команды с sandbox_profile и console_script свежих квитанций. Успех библиотеки под одной версией интерпретатора не доказывает запуск консоли под другой. При missing_runtime_checks или verdict=partial сообщи об ограничении проверки. Неполное покрытие само по себе не доказывает ошибку реализации.
 
 ПРАВИЛА ПРОТИВ ИЗЛИШНЕГО РЕВЬЮ (ANTI-OVER-REVIEW):
 - НЕ занимайся придирками к стилю, вкусовым рефакторингом, переименованием переменных и выдумыванием новых требований вне Spec Bundle.
@@ -104,6 +105,13 @@ def _parse_diff_files(diff: str) -> dict[str, list[tuple[int, str, str]]]:
         else:
             new_line += 1
     return files
+
+
+def _fresh_checks(receipts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return list({
+        r.get("check_key") or (r.get("purpose"), r.get("command"), r.get("sandbox_profile")): r
+        for r in receipts if not r.get("stale") and r.get("purpose") != "inspect"
+    }.values())
 
 
 def run_static_anti_cheat_checks(
@@ -167,7 +175,7 @@ def run_static_anti_cheat_checks(
 
     receipts = receipts or []
     checks = [r for r in receipts if r.get("purpose") != "inspect"]
-    fresh_receipts = {(r.get("purpose"), r.get("command")): r for r in checks if not r.get("stale")}.values()
+    fresh_receipts = _fresh_checks(checks)
     stale_only = bool(checks) and not fresh_receipts
     zero_tests = any(r.get("verification_status") == "zero_tests_executed" for r in fresh_receipts)
     failed_fresh = [
@@ -184,6 +192,8 @@ def run_static_anti_cheat_checks(
         warnings.append({"code": "FAILED_EMPIRICAL_CHECKS", "message": f"Есть провалившиеся команды в финальном состоянии ({len(failed_fresh)})."})
     if conformance_run and conformance_run.get("verdict") == "mismatch":
         warnings.append({"code": "CONFORMANCE_MISMATCH", "message": "Conformance Oracle зафиксировал расхождение реализации с моделью."})
+    elif conformance_run and conformance_run.get("verdict") in ("execution_error", "incompatible_driver"):
+        warnings.append({"code": "CONFORMANCE_DRIVER_FAILED", "message": "Драйвер не завершил сверку с моделью."})
 
     return {
         "changed_files": sorted(parsed.keys()),
@@ -268,8 +278,7 @@ class CodeJudgeService:
     async def judge_coding_session(
         self,
         *,
-        model_id: str,
-        version_number: int,
+        bundle: SpecBundle,
         coding_session_id: str,
         workspace_dir: Path,
         diff: str,
@@ -287,8 +296,7 @@ class CodeJudgeService:
                        key=lambda p: (not TEST_FILE_RE.search(p), p))
         context = [{"path": p, "content": files[p][:3000].decode("utf-8", "replace")} for p in paths[:6]]
         return await self._evaluate(
-            model_id=model_id,
-            version_number=version_number,
+            bundle=bundle,
             coding_session_id=coding_session_id,
             workspace_dir=workspace_dir,
             diff=diff,
@@ -338,12 +346,12 @@ class CodeJudgeService:
             "verified_by_conformance_oracle": bool(conf_run and conf_run.get("verdict") == "matches"),
             "conformance_verdict": conf_run.get("verdict") if conf_run else "not_run",
             "verified_empirically": False,  # self-reported клиентом не считается server-verified
-            "runtime_verified": bool(conf_run and conf_run.get("verdict") == "matches"),
+            "runtime_verified": bool(conf_run and conf_run.get("trust_level") == "host_driven_sandbox"
+                                     and conf_run.get("verdict") in ("matches", "partial")),
             "unverified_due_to_env_limit": list(env_limitations or []),
         }
         return await self._evaluate(
-            model_id=model_id,
-            version_number=version_number,
+            bundle=bundle,
             coding_session_id=None,
             workspace_dir=None,
             diff=diff,
@@ -360,8 +368,7 @@ class CodeJudgeService:
     async def _evaluate(
         self,
         *,
-        model_id: str,
-        version_number: int,
+        bundle: SpecBundle,
         coding_session_id: str | None,
         workspace_dir: Path | None,
         diff: str,
@@ -375,7 +382,6 @@ class CodeJudgeService:
         llm_config: BYKModelConfig | None,
         repository_findings: list[dict] | None = None,
     ) -> dict[str, Any]:
-        bundle = self.bundles.build_bundle(model_id, version_number)
         diff_files = _parse_diff_files(diff)
         static_audit = run_static_anti_cheat_checks(
             diff=diff,
@@ -441,7 +447,7 @@ class CodeJudgeService:
         )
         has_runtime_failure = (
             static_audit["secret_detected"]
-            or (conformance_run is not None and conformance_run.get("verdict") == "mismatch")
+            or (conformance_run is not None and conformance_run.get("verdict") not in ("matches", "partial"))
             or static_audit["failed_fresh_count"] > 0
         )
 
@@ -482,6 +488,7 @@ class CodeJudgeService:
             "session_id": bundle.version["session_id"],
             "model_ref": bundle.model_ref,
             "bundle_hash": bundle.bundle_hash,
+            "review_hash": bundle.review_hash,
             "coding_session_id": coding_session_id,
             "conformance_run_id": conformance_run["conformance_run_id"] if conformance_run else None,
             "diff_sha256": diff_sha256,
@@ -502,6 +509,14 @@ class CodeJudgeService:
             },
             "created_at": created_at,
         }
+
+        # Сводка и отчёт относятся к одному снимку. Пока Judge отвечал,
+        # мог завершиться другой запуск TLC или измениться код проекта.
+        if workspace_dir is not None:
+            current = self.bundles.build_bundle(bundle.model_ref["model_id"], bundle.model_ref["version_number"])
+            if (not current.matches_review(report)
+                    or compute_tree_hash(workspace_dir) != verification_summary["workspace_tree_hash"]):
+                raise ServiceError(409, "REVIEW_STALE", "Во время ревью изменился код проекта или результат проверки модели.")
 
         with self.store.transaction(write=True) as conn:
             conn.execute(
@@ -644,7 +659,7 @@ class CodeJudgeService:
             "driver_source": driver_source,
             "receipt_trust": receipt_trust,
             "verification_summary": verification_summary,
-            "empirical_receipts": [r for r in receipts if not r.get("stale") and r.get("purpose") != "inspect"][-20:],
+            "empirical_receipts": _fresh_checks(receipts)[-20:],
             "env_limitations": limitations[:20],
             "static_anti_cheat_audit": static_audit,
             "repo_context_excerpts": [

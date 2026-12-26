@@ -28,6 +28,10 @@ def save_snapshot(store, session_id, candidate):
 
 @pytest.mark.parametrize(("mutation", "expected"), [
     ("correct", "matches"),
+    ("evaluate_only", "matches"),
+    ("reset", "mismatch"),
+    ("event_write", "mismatch"),
+    ("evaluate_write", "mismatch"),
     ("guard", "mismatch"),
     ("effect", "mismatch"),
     ("unchanged", "mismatch"),
@@ -48,7 +52,36 @@ def test_snapshot_comparison_uses_model_cases_in_docker(tmp_path, mutation, expe
         candidate["pytest.ini"] = b"[pytest]\naddopts=--nonexistent-option\n"
         engine = candidate["app/engine.py"]
         rules = candidate["app/rules.py"]
-        if mutation == "guard":
+        api = candidate["app/api.py"]
+        if mutation == "evaluate_only":
+            for path in (b'@router.get("/state")', b'@router.post("/events")', b'@router.post("/reset")'):
+                assert path in api
+                api = api.replace(path, b"")
+            # A standalone ASGI adapter can serve a web page at /openapi.json.
+            candidate["app/api.py"] = api + b'''
+from starlette.applications import Starlette
+from starlette.responses import HTMLResponse
+from starlette.routing import Mount, Route
+
+async def page(request):
+    return HTMLResponse("<html>App</html>")
+
+app = Starlette(routes=[Route("/openapi.json", page), Mount("/", app=app)])
+'''
+        elif mutation == "reset":
+            candidate["app/api.py"] = api.replace(b"lambda _: engine.initial_state()", b"lambda state: state")
+        elif mutation == "event_write":
+            candidate["app/api.py"] = api.replace(
+                b"lambda state: engine.apply(state, body.transition)",
+                b'lambda state: engine.apply(state, "Cancel" if body.transition == "Approve" else body.transition)',
+            )
+        elif mutation == "evaluate_write":
+            candidate["app/api.py"] = api.replace(
+                b"following = engine.apply(body.state, body.transition)",
+                b"following = engine.apply(body.state, body.transition)\n"
+                b'            store.update("default", lambda _: following)',
+            )
+        elif mutation == "guard":
             assert b"if not rule.guard(current):" in engine
             candidate["app/engine.py"] = engine.replace(b"if not rule.guard(current):", b"if False:")
         elif mutation == "effect":
@@ -78,5 +111,15 @@ def test_snapshot_comparison_uses_model_cases_in_docker(tmp_path, mutation, expe
         assert result["reference_code_hash"] == generation["code_hash"]
         assert result["commit_sha"] == saved["commit_sha"]
         assert len(result["tests_hash"]) == 64
-        if expected == "mismatch":
+        if mutation == "reset":
+            difference, = result["differences"]
+            assert difference["scenario_id"] == "reset"
+            assert difference["transition_id"] is None and not difference["requirement_ids"]
+            assert any(case["outcome"] == "skipped" and "/reset" in case["message"] for case in run["cases"])
+        elif expected == "mismatch":
             assert any(case["transition_id"] and case["requirement_ids"] for case in result["differences"])
+        if mutation == "event_write":
+            assert {item["transition_id"] for item in result["differences"]} == {"Approve"}
+            assert "/events" in result["differences"][0]["message"]
+        if mutation == "evaluate_write":
+            assert "/evaluate" in result["differences"][0]["message"]

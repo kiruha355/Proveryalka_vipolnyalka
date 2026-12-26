@@ -113,6 +113,7 @@ def create_app(
     CheckRequest = create_model("CheckRequest", __base__=CheckCreate, limits=(CheckLimits, Field(default_factory=CheckLimits)))
     Check = create_model(
         "CheckRun", __base__=Contract, run=(Run, ...),
+        started_at=(str | None, None),
         results=(list[Result], ...),
         explanation=(ExplanationView, Field(default_factory=lambda: ExplanationView(state="not_requested"))),
     )
@@ -201,6 +202,8 @@ def create_app(
         }}}}}
 
     async def read_document(request: Request, *, require_title: bool = False):
+        from ..sources.documents import upload_charset
+
         # Размер проверяется до разбора multipart, чтобы большой файл не попадал во временное хранилище.
         length = request.headers.get("content-length", "")
         if not length.isdigit():
@@ -214,27 +217,28 @@ def create_app(
                 raise ServiceError(422, "INVALID_REQUEST", "Multipart field 'file' is required")
             data = await upload.read(settings.max_document_bytes + 1)
             filename = upload.filename
+            charset = upload_charset(upload.content_type)
             title = form.get("title")
             if require_title and (not isinstance(title, str) or not 1 <= len(title) <= 200):
                 raise ServiceError(422, "INVALID_REQUEST", "Multipart field 'title' must contain 1–200 characters")
         finally:
             await form.close()
-        return filename, data, title
+        return filename, data, title, charset
 
     @app.post("/api/sessions/from-document", response_model=SessionDocumentUpload, status_code=201,
               responses=document_errors, openapi_extra=document_body(title={"type": "string", "minLength": 1, "maxLength": 200}))
     async def create_session_from_document(request: Request, idempotency_key: str = Header(min_length=1, max_length=128)):
-        filename, data, title = await read_document(request, require_title=True)
+        filename, data, title, charset = await read_document(request, require_title=True)
         return await run_in_threadpool(adapter.call, "create_session_from_document", title=title,
-                                       filename=filename, data=data, key=idempotency_key)
+                                       filename=filename, data=data, charset=charset, key=idempotency_key)
 
     @app.post("/api/sessions/{session_id}/documents", response_model=DocumentUpload, status_code=201,
               responses=document_errors, openapi_extra=document_body())
     async def upload_document(session_id: str, request: Request,
                               idempotency_key: str = Header(min_length=1, max_length=128)):
-        filename, data, _ = await read_document(request)
+        filename, data, _, charset = await read_document(request)
         return await run_in_threadpool(adapter.call, "create_document", session_id=session_id,
-                                       filename=filename, data=data, key=idempotency_key)
+                                       filename=filename, data=data, charset=charset, key=idempotency_key)
 
     @app.post("/api/sessions/{session_id}/messages", response_model=Run, status_code=202, responses=errors)
     def send_message(session_id: str, body: MessageCreate,

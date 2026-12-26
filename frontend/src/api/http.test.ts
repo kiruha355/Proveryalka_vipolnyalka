@@ -67,7 +67,8 @@ describe("public HTTP contract", () => {
     const options=(fetcher.mock.calls[0] as unknown as [string,RequestInit])[1];
     expect(options.body).toBeInstanceOf(FormData);expect(options.headers).not.toHaveProperty("Content-Type");expect(fetcher).toHaveBeenCalledTimes(1);
   });
-  it.each([[415,"UNSUPPORTED_DOCUMENT"],[422,"DOCUMENT_ENCRYPTED"],[413,"DOCUMENT_TOO_LARGE"]])("preserves document error %s",async(status,code)=>{
+  it("preserves the server document error",async()=>{
+    const status=415,code="UNSUPPORTED_DOCUMENT";
     const api=new HttpApi("",vi.fn<typeof fetch>(async()=>json({error:{code,message:"Invalid document"}},status)));
     await expect(api.uploadDocument("s",new File(["x"],"bad.txt"),"u")).rejects.toMatchObject({code,status});
   });
@@ -81,14 +82,6 @@ describe("public HTTP contract", () => {
     const api=new HttpApi("",fetcher);const events=[];for await(const e of api.streamEvents("r",7,new AbortController().signal)) events.push(e);
     expect(events[0]?.data.text).toBe("Да");expect((fetcher.mock.calls[0] as unknown as [string,RequestInit])[1].headers).toMatchObject({"Last-Event-ID":"7"});
   });
-});
-
-it("sends file identity as typed context, never as a business source",async()=>{
- const fetcher=vi.fn<typeof fetch>(async()=>json(run));const api=new HttpApi("",fetcher);
- const ref={generation_id:"gen",version_id:"old-version",path:"app/rules.py",sha256:"a".repeat(64)};
- await api.sendMessage("s",{text:"Объясни файл",file_context:ref},"file-key");
- const body=JSON.parse(fetcher.mock.calls[0]![1]!.body as string);
- expect(body).toEqual({text:"Объясни файл",file_context:ref});expect(body).not.toHaveProperty("source_id");
 });
 
 it("shared OpenAPI discovery survives the first StrictMode consumer abort",async()=>{

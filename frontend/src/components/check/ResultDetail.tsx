@@ -1,6 +1,7 @@
 import type { ElementRef, TraceFocus } from "../../app/workspace";
 import type { ModelVersion, PropertyExplanation, VerificationNarrative, VerificationOutcome, VerificationResult } from "../../api/types";
 import type { RequirementIndex } from "../../domain/requirements";
+import { legacyConfigCollision } from "../../domain/checkHistory";
 import { NEXT_STEP, PROPERTY_KIND, statusInfo, statusMeaning } from "../../domain/status";
 import { sameJson } from "../../domain/versionDiff";
 import { Expr } from "../Expr";
@@ -39,13 +40,15 @@ function invalidReason(message: string): string {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
 }
 
-function howChecked(result: VerificationResult): string[] {
+function howChecked(result: VerificationResult, unreliable: boolean): string[] {
   const { distinct_states: states, depth, elapsed_seconds: elapsed } = result.statistics;
   const { timeout_seconds: timeout, max_states: max } = result.limits;
   if (!result.executed) return ["Проверка не запускалась.", result.message];
-  const lines = ["Программа TLC начинает с начального состояния, выполняет все разрешённые действия и в каждом новом состоянии проверяет правило."];
+  const lines = [unreliable
+    ? "Показатели архивного запуска могут относиться к другому правилу."
+    : "Программа TLC начинает с начального состояния, выполняет все разрешённые действия и в каждом новом состоянии проверяет правило."];
   if (states !== null && states !== undefined) {
-    lines.push(`${statusInfo(result.status).conclusive && result.trace.length === 0 ? "Просмотрены все состояния процесса" : "Просмотрено состояний"}: ${states.toLocaleString("ru-RU")}.${
+    lines.push(`${!unreliable && statusInfo(result.status).conclusive && result.trace.length === 0 ? "Просмотрены все состояния процесса" : "Просмотрено состояний"}: ${states.toLocaleString("ru-RU")}.${
       depth ? ` Самое дальнее наступает через ${count(depth, "действие", "действия", "действий")}.` : ""}`);
   }
   if (!statusInfo(result.status).conclusive) {
@@ -68,6 +71,7 @@ interface Props {
 export function ResultDetail({ version, result, focus, requirements, narrative, onStep, onSelect }: Props) {
   const property = version.spec.properties.find((p) => p.id === result.property_id);
   const info = statusInfo(result.status);
+  const unreliable = legacyConfigCollision(result, version);
   // A successful run can have no trace-derived references. The property still has its own source links.
   const related = result.related_requirements.length ? result.related_requirements
     : result.version_id === version.id && result.spec_hash === version.spec_hash ? property?.requirement_ids ?? [] : [];
@@ -83,7 +87,7 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
           </h3>
           {!property && <p className="result__kind">Такого правила в этой версии нет</p>}
         </div>
-        <StatusBadge status={result.status} />
+        <StatusBadge status={result.status} unreliable={unreliable} />
       </header>
 
       {property && (
@@ -92,11 +96,13 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
         </p>
       )}
 
-      <div className={`verdict verdict--${info.tone}`}>
+      {unreliable ? <div className="verdict verdict--incomplete">
+        <p>В архивном отчёте — «{info.label}». TLC мог проверить другое правило. Откройте более новый отчёт или запустите проверку снова.</p>
+      </div> : <div className={`verdict verdict--${info.tone}`}>
         <p>{statusMeaning(result.status, property?.kind)}</p>
         {result.status === "MODEL_INVALID" && <p>{invalidReason(result.message)}</p>}
         {!info.conclusive && NEXT_STEP[result.status] && <p className="verdict__next">{NEXT_STEP[result.status]}</p>}
-      </div>
+      </div>}
 
       {result.mode === "test" && <p className="warn-text">Результат получен тестовой заглушкой без запуска TLC.</p>}
 
@@ -104,14 +110,14 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
         <TraceView focus={focus} model={version.spec} requirements={requirements} onStep={onStep} onSelect={onSelect} />
       )}
 
-      {focus && focus.role !== "none" && (
+      {!unreliable && focus && focus.role !== "none" && (
         <section className="result__section" aria-label="Как получен результат">
           <h4>{focus.role === "witness" ? "Путь к цели" : focus.role === "unreachable" ? "Почему цель недостижима" : "Как возникло нарушение"}</h4>
           <FactualExplanation focus={focus} requirements={requirements} />
         </section>
       )}
 
-      {narrative && (
+      {!unreliable && narrative && (
         <section className="result__section narrative" aria-label="Объяснение агента">
           <h4>Объяснение агента</h4>
           <p>{narrative.property.explanation}</p>
@@ -155,7 +161,7 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
 
       <details className="result__section result__meta">
         <summary>Как проверялось</summary>
-        {howChecked(result).map((line) => <p key={line}>{line}</p>)}
+        {howChecked(result, unreliable).map((line) => <p key={line}>{line}</p>)}
       </details>
     </article>
   );

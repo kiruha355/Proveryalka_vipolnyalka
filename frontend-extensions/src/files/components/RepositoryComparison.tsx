@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "../../api/http";
 import type { CandidateComparison, ComparisonRequest, Generation, RepositorySnapshot, TestRun } from "../contract";
 import { isTerminalTestRun } from "../contract";
-import { codegenErrorMessage, newActionKey, type CodegenProvider, type ComparisonProvider } from "../provider";
+import { codegenErrorMessage, newActionKey, shouldResetActionKey, type CodegenProvider, type ComparisonProvider } from "../provider";
 import { useRunPolling } from "../useRunPolling";
 
 export function RepositoryComparison(props: {
@@ -28,7 +27,15 @@ const verdicts: Record<CandidateComparison["status"], string> = {
   mismatch: "Есть расхождения с моделью",
   incompatible_adapter: "Несовместимый адаптер",
   execution_error: "Ошибка выполнения сравнения",
+  cancelled: "Сравнение отменено",
+  timeout: "Время сравнения истекло",
 };
+
+function pickRun(known: TestRun | undefined, next: TestRun): TestRun {
+  if (!known || isTerminalTestRun(next)) return next;
+  // Ответ отмены или опроса может прийти уже после обновления истории.
+  return isTerminalTestRun(known) || known.cancel_requested || next.status === "queued" ? known : next;
+}
 
 function ComparisonWorkspace({ provider, comparisons, generation, disabledReason }: {
   provider: CodegenProvider;
@@ -49,6 +56,7 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
   const [snapshotsError, setSnapshotsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const retry = useRef<{ body: string; key: string } | null>(null);
   const lifetime = useRef<AbortController | null>(null);
@@ -70,7 +78,7 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
     comparisons.list(generation.generation_id, signal).then((list) => {
       if (signal.aborted) return;
       setRuns((old) => [
-        ...list.map((item) => old.find((known) => known.test_run_id === item.test_run_id) ?? item),
+        ...list.map((item) => pickRun(old.find((run) => run.test_run_id === item.test_run_id), item)),
         ...old.filter((known) => !list.some((item) => item.test_run_id === known.test_run_id)),
       ]);
     }).catch((cause) => {
@@ -82,10 +90,24 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
   const run = runs.find((item) => item.test_run_id === runId) ?? runs.at(-1) ?? null;
   const mergeRun = useCallback((next: TestRun) => {
     setRuns((old) => old.some((item) => item.test_run_id === next.test_run_id)
-      ? old.map((item) => item.test_run_id === next.test_run_id ? next : item)
+      ? old.map((item) => item.test_run_id === next.test_run_id ? pickRun(item, next) : item)
       : [...old, next]);
   }, []);
-  const pollError = useRunPolling(provider, run, mergeRun, busy);
+  const pollError = useRunPolling(provider, run, mergeRun, busy || cancelling);
+  const cancel = async () => {
+    if (!run || isTerminalTestRun(run) || run.cancel_requested || cancelling) return;
+    const signal = lifetime.current?.signal;
+    setCancelling(true);
+    setError(null);
+    try {
+      const next = await provider.cancelTestRun(run.test_run_id, signal);
+      if (!signal?.aborted) mergeRun(next);
+    } catch (cause) {
+      if (!signal?.aborted) setError(codegenErrorMessage(cause));
+    } finally {
+      if (!signal?.aborted) setCancelling(false);
+    }
+  };
   const invalidAdapter = !/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(module.trim())
     || !/^(?:\/[A-Za-z0-9_-]+)*$/.test(prefix);
   const start = async () => {
@@ -109,7 +131,7 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
       retry.current = null;
     } catch (cause) {
       if (signal?.aborted) return;
-      if (cause instanceof ApiError) retry.current = null;
+      if (shouldResetActionKey(cause)) retry.current = null;
       setError(codegenErrorMessage(cause));
     } finally {
       if (!signal?.aborted) setBusy(false);
@@ -128,7 +150,7 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
           : (
             <label>
               Снимок репозитория
-              <select value={snapshot?.id} disabled={busy} onChange={(event) => setSnapshotId(event.target.value)}>
+              <select value={snapshot?.id} disabled={busy || cancelling} onChange={(event) => setSnapshotId(event.target.value)}>
                 {snapshots.map((item) => (
                   <option key={item.id} value={item.id}>
                     {item.remote_url} · {item.commit_sha.slice(0, 12)} · {item.id}
@@ -138,8 +160,13 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
             </label>
           )}
         {snapshots && snapshots.length > 0 && !snapshotsError && (
-          <fieldset disabled={busy}>
+          <fieldset disabled={busy || cancelling}>
             <legend>Адаптер fastapi-evaluate-v1</legend>
+            <p className="pv-note">
+              Сравниваем ответы <code>/evaluate</code>. Если в схеме API есть <code>/state</code>, проверяем,
+              что расчёт не изменил состояние и ревизию. При наличии также <code>/events</code> и <code>/reset</code>
+              {" "}воспроизводим до 256 шагов с записью и чтением состояния.
+            </p>
             <label>
               Модуль Python
               <input required maxLength={128} placeholder="app.api" value={module}
@@ -161,14 +188,14 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
       </form>
       {loadError && <p role="alert">История сравнений. {loadError}</p>}
       {(snapshots !== null || loadError || snapshotsError) && (
-        <button type="button" className="pv-button" disabled={busy}
+        <button type="button" className="pv-button" disabled={busy || cancelling}
           onClick={() => setAttempt((value) => value + 1)}>Обновить данные сравнения</button>
       )}
       {error && <p role="alert" className="pv-codegen-error">{error}</p>}
       {runs.length > 1 && (
         <label>
           Сохранённое сравнение{" "}
-          <select value={run?.test_run_id} onChange={(event) => setRunId(event.target.value)}>
+          <select value={run?.test_run_id} disabled={busy || cancelling} onChange={(event) => setRunId(event.target.value)}>
             {runs.map((item) => (
               <option key={item.test_run_id} value={item.test_run_id}>
                 {item.comparison?.commit_sha.slice(0, 12)} · {new Date(item.created_at).toLocaleString("ru-RU")} · {item.test_run_id}
@@ -178,6 +205,12 @@ function ComparisonWorkspace({ provider, comparisons, generation, disabledReason
         </label>
       )}
       {pollError && <p role="status">{pollError}</p>}
+      {run && !isTerminalTestRun(run) && (
+        <button type="button" className="pv-button" disabled={busy || cancelling || run.cancel_requested}
+          onClick={() => void cancel()}>
+          {cancelling || run.cancel_requested ? "Отмена запрошена" : "Отменить сравнение"}
+        </button>
+      )}
       {run && <ComparisonResult key={run.test_run_id} run={run} generation={generation} provider={provider} />}
     </div>
   );
@@ -205,6 +238,7 @@ function ComparisonResult({ run, generation, provider }: {
     return () => controller.abort();
   }, [id, provider, showLog]);
   const result = run.comparison;
+  const skipped = run.cases.filter((item) => item.outcome === "skipped");
   if (!result || run.generation_id !== generation.generation_id
       || run.session_id !== generation.session_id || run.version_id !== generation.version_id
       || run.spec_hash !== generation.spec_hash || result.reference_code_hash !== generation.code_hash
@@ -219,7 +253,12 @@ function ComparisonResult({ run, generation, provider }: {
         {" · Снимок "}<code>{result.snapshot_id}</code>
         {" · Коммит "}<code title={result.commit_sha}>{result.commit_sha.slice(0, 12)}</code>
       </p>
-      {run.error_code && <p>{run.message ?? run.error_code}</p>}
+      {run.cancel_requested && (result.status === "matches" || result.status === "mismatch") && (
+        <p className="pv-note">Сравнение завершилось до обработки отмены.</p>
+      )}
+      {result.status === "mismatch" && run.counts.total != null && run.counts.passed != null && run.counts.skipped != null
+        ? <p>Пройдено {run.counts.passed} из {run.counts.total} · расхождений {result.differences.length} · пропущено {run.counts.skipped}</p>
+        : run.error_code && run.error_code !== "CANCELLED" && <p>{run.message ?? run.error_code}</p>}
       {run.log_available && !showLog && (
         <button type="button" className="pv-button" onClick={() => {
           setLogError(null);
@@ -239,6 +278,14 @@ function ComparisonResult({ run, generation, provider }: {
             {difference.message && <pre className="pv-test-log">{difference.message}</pre>}
           </li>
         ))}</ul>
+      )}
+      {skipped.length > 0 && (
+        <details>
+          <summary>Пропущенные сценарии ({skipped.length})</summary>
+          <ul>{skipped.map((item) => (
+            <li key={item.name}><code>{item.name}</code>{item.message && <> · {item.message}</>}</li>
+          ))}</ul>
+        </details>
       )}
       <details>
         <summary>Хеши сравнения</summary>

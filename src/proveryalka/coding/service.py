@@ -7,7 +7,7 @@ import io
 import json
 import tempfile
 import zipfile
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -25,6 +25,7 @@ from .ledger import (
     CommandReceipt, EnvLimitation, VerificationLedger, compute_tree_hash,
     diff_files, file_hashes, publication_changes, tree_hash, workspace_files,
 )
+from .python_project import PythonProject
 from .runner import BYKModelConfig, CodingAttachment, CodingEvent, CodingTurnRequest, run_until_stopped
 from .sandbox import SandboxProvider, create_sandbox_provider, detect_stack
 
@@ -38,20 +39,27 @@ def _check_feedback(ledger, summary, conformance, *, require_smoke):
     limits = summary["unverified_due_to_env_limit"]
     blocked = {item["attempted_receipt_id"] for item in limits}
     failures = [
-        {"command": r.command, "purpose": r.purpose, "status": r.verification_status,
+        {"command": r.replay_command, "purpose": r.purpose, "profile": r.sandbox_profile, "status": r.verification_status,
          "exit": r.exit_code, "output": (r.stderr_excerpt or r.stdout_excerpt)[-1000:]}
         for r in checks if r.verification_status in ("failed", "unconfirmed", "zero_tests_executed")
         and r.receipt_id not in blocked
     ]
     missing = []
-    if not limits:
+    # An unavailable secondary interpreter does not prevent checks in the primary sandbox.
+    legacy_unavailable = len(limits) == 1 and any(lim.missing_python2 for lim in ledger.limitations)
+    if not limits or legacy_unavailable:
+        if legacy_unavailable:
+            checks = [r for r in checks if not r.python2]
+        else:
+            missing.extend(summary["missing_runtime_checks"])
         if not any(r.purpose in ("unit_test", "integration_test") for r in checks):
             missing.append("unit_test")
-        if require_smoke and not any(r.purpose == "smoke" for r in checks):
+        if require_smoke and (legacy_unavailable or not ledger.python_project.scripts) and not any(r.purpose == "smoke" for r in checks):
             missing.append("smoke")
         if not conformance:
             missing.append("verify_conformance")
-    mismatch = conformance and not summary["verified_by_conformance_oracle"]
+    # A bounded exploration with no differences cannot be repaired by rewriting the project.
+    mismatch = conformance and summary["conformance_verdict"] not in ("matches", "partial")
     if failures or missing or mismatch:
         return encode({"missing": missing, "failures": failures[:4],
                        "conformance": summary["conformance_verdict"],
@@ -178,12 +186,18 @@ class CodingService:
         target_stack: str | None = None,
         runner_name: str = BuiltinAgentRunner.name,
         remote_url: str | None = None,
+        key: str | None = None,
     ) -> dict[str, Any]:
         if runner_name not in self.runners:
             raise ServiceError(422, "UNKNOWN_RUNNER", f"Неизвестный кодинг-раннер: {runner_name}")
         bundle = self.bundles.build_bundle(model_id, version_number)
         if bundle.version["session_id"] != session_id:
             raise ServiceError(404, "NOT_FOUND", "Model version does not belong to this session")
+
+        scope = f"coding-session:{session_id}"
+        request = [model_id, version_number, snapshot_id, target_stack, runner_name, remote_url]
+        if key is not None and (saved := self.store.idempotent_response(scope, key, request)):
+            return self._view(self._row_raw(saved), bundle)
 
         snapshot_meta, base_files = {}, {}
         if snapshot_id:
@@ -199,15 +213,6 @@ class CodingService:
         resolved_stack = detect_stack(base_files.keys(), hint=target_stack)
         coding_session_id = "cs_" + uuid4().hex
         root = self.workspaces_root / coding_session_id
-        ws_dir = root / "workspace"
-        ws_dir.mkdir(parents=True)
-        for rel, data in base_files.items():
-            dest = ws_dir / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-
-        tree_hash = compute_tree_hash(ws_dir)
-        timestamp = now()
         metadata = {
             "remote_url": remote_url or snapshot_meta.get("remote_url"),
             "base_commit_sha": snapshot_meta.get("commit_sha"),
@@ -217,7 +222,7 @@ class CodingService:
             "limitations": [],
         }
 
-        with self.store.transaction(write=True) as conn:
+        def insert():
             conn.execute(
                 """INSERT INTO coding_sessions(
                     coding_session_id, session_id, model_id, version_id, version_number,
@@ -232,6 +237,28 @@ class CodingService:
                     encode(metadata), timestamp, timestamp,
                 ),
             )
+            return coding_session_id
+
+        # Two requests can prepare a workspace concurrently. Keep only the committed one.
+        with ExitStack() as cleanup:
+            try:
+                root.mkdir(parents=True)
+                cleanup.callback(remove_job, root)
+                ws_dir = root / "workspace"
+                ws_dir.mkdir()
+                for rel, data in base_files.items():
+                    dest = ws_dir / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+                tree_hash = compute_tree_hash(ws_dir)
+            except OSError as error:
+                raise ServiceError(409, "WORKSPACE_UNREADABLE", "Не удалось подготовить рабочий каталог проекта.") from error
+            timestamp = now()
+            with self.store.transaction(write=True) as conn:
+                saved = self.store._idempotent(conn, scope, key, request, insert) if key is not None else insert()
+            if saved != coding_session_id:
+                return self._view(self._row_raw(saved), bundle)
+            cleanup.pop_all()
         return self._view(self._row_raw(coding_session_id), bundle, base_files, base_files)
 
     def _row_raw(self, coding_session_id: str) -> dict[str, Any]:
@@ -282,11 +309,12 @@ class CodingService:
 
         receipts = [CommandReceipt.model_validate(r) for r in metadata.get("receipts", [])]
         limitations = [EnvLimitation.model_validate(item) for item in metadata.get("limitations", [])]
-        ledger = VerificationLedger(current_tree, receipts=receipts, limitations=limitations)
+        ledger = VerificationLedger(current_tree, receipts=receipts, limitations=limitations,
+                                    python_project=PythonProject.from_snapshot(row["target_stack"], base))
         ledger.mark_tree_changed(current_tree)
 
         conformance_run = (
-            self.conformance.get_run(row["latest_conformance_run_id"])
+            self.conformance.get_run(row["latest_conformance_run_id"], bundle=bundle)
             if row["latest_conformance_run_id"]
             else None
         )
@@ -295,15 +323,17 @@ class CodingService:
             if (self.judge is not None and row["latest_judge_run_id"])
             else None
         )
-        stale_run = bool(conformance_run and (
-            conformance_run["workspace_tree_hash"] != current_tree
-            or conformance_run["conformance_sha256"] != bundle.conformance_sha256
-            or conformance_run["model_ref"] != bundle.model_ref
-        ))
-        if stale_run:
+        stale_reason = None
+        if conformance_run and conformance_run["workspace_tree_hash"] != current_tree:
+            stale_reason = "workspace_changed"
+        elif conformance_run and (conformance_run["conformance_sha256"] != bundle.conformance_sha256
+                                  or conformance_run["model_ref"] != bundle.model_ref):
+            stale_reason = "oracle_changed"
+        if stale_reason:
             conformance_run = None
         if judge_report and (
-            judge_report.get("bundle_hash") != bundle.bundle_hash
+            not bundle.matches_review(judge_report)
+            or (judge_report["verdict"] == "PASS" and (conformance_run or {}).get("verdict") == "partial")
             or judge_report["verified_summary"].get("workspace_tree_hash") != current_tree
             or judge_report["diff_sha256"] != diff_stat["diff_sha256"]
             or judge_report["conformance_run_id"] != (conformance_run or {}).get("conformance_run_id")
@@ -346,15 +376,29 @@ class CodingService:
             sandbox_available=caps.get("available"), sandbox_tier=caps.get("tier"),
             require_smoke=bool(row["snapshot_id"]),
         )
-        if stale_run:
+        if stale_reason:
             verification_summary["conformance_verdict"] = "stale"
+            verification_summary["conformance_stale_reason"] = stale_reason
+        if judge_report and judge_report["verdict"] == "PASS" and verification_summary["missing_runtime_checks"]:
+            judge_report = None
         judge_error = metadata.get("judge_error") if not judge_report and current_tree == row["workspace_tree_hash"] else None
         if (not bundle.approved or judge_error or (judge_report and judge_report["verdict"] != "PASS")
                 or (self.auto_judge and not judge_report)):
             verification_summary["recommended_pr_draft"] = True
 
+        # Compare the inputs to the publication, independently of polling and turn timestamps.
+        publication_revision = hashlib.sha256(encode([
+            coding_session_id, current_tree, bundle.bundle_hash,
+            verification_summary["recommended_pr_draft"], verification_summary["unverified_due_to_env_limit"],
+            [(r.receipt_id, r.stale) for r in ledger.receipts], (conformance_run or {}).get("conformance_run_id"),
+            (judge_report or {}).get("judge_run_id"), row["branch"], row["pr_url"],
+            metadata.get("remote_url"), metadata.get("base_commit_sha"),
+            metadata.get("published_commit"), metadata.get("published_base"),
+        ]).encode()).hexdigest()
+
         return {
             "coding_session_id": row["coding_session_id"],
+            "publication_revision": publication_revision,
             "session_id": row["session_id"],
             "model_ref": bundle.model_ref,
             "bundle_hash": bundle.bundle_hash,
@@ -379,7 +423,7 @@ class CodingService:
             "has_unpublished_changes": hashes != metadata["published_files"] if "published_files" in metadata else bool(diff_stat["total_changed"]),
             "diff_stat": diff_stat,
             **({"diff": diff} if include_diff else {}),
-            "receipts": [r.model_dump(mode="json") for r in ledger.receipts],
+            "receipts": [r.model_dump(mode="json") for r in ledger.report_receipts()],
             "limitations": verification_summary["unverified_due_to_env_limit"],
             "verification_summary": verification_summary,
             "sandbox_capabilities": metadata.get("last_sandbox_capabilities"),
@@ -457,19 +501,33 @@ class CodingService:
         llm_config: BYKModelConfig | None = None,
         max_steps: int = 30,
         timeout_seconds: float = 480.0,
+        key: str | None = None,
+        uploads: tuple[tuple[str, str | None], ...] = (),
     ) -> dict[str, Any]:
         row = self._row_raw(coding_session_id)
         if not (self._session_root(row) / "workspace").is_dir():
             raise ServiceError(409, "WORKSPACE_UNREADABLE", "Рабочий каталог проекта не найден.")
+        labels = [item.summary() for item in attachments]
+        if key is not None:
+            # Keep attachment contents and model credentials out of the replay table.
+            config = llm_config.model_dump(exclude={"api_key"}, exclude_unset=True) if llm_config else None
+            request = [user_message, labels, uploads, config, max_steps, timeout_seconds]
+            fingerprint = hashlib.sha256(encode(request).encode()).hexdigest()
         with self.store.transaction(write=True) as conn:
+            turn_id = "cturn_" + uuid4().hex
+            ts = now()
+            response = {"turn_id": turn_id, "coding_session_id": coding_session_id, "status": "queued",
+                        "created_at": ts, **({"attachments": labels} if labels else {})}
+            if key is not None:
+                scope = f"coding-turn:{row['session_id']}:{coding_session_id}"
+                saved = self.store._idempotent(conn, scope, key, fingerprint, lambda: response)
+                if saved["turn_id"] != turn_id:
+                    return saved
             if not conn.execute(
                 "UPDATE coding_sessions SET status='running', updated_at=? WHERE coding_session_id=? AND status='ready'",
                 (now(), coding_session_id),
             ).rowcount:
                 raise ServiceError(409, "CODING_TURN_BUSY", "В этой сессии уже выполняется операция.")
-            turn_id = "cturn_" + uuid4().hex
-            ts = now()
-            labels = [item.summary() for item in attachments]
             if labels:
                 conn.execute(
                     "UPDATE coding_sessions SET metadata_json=json_set(metadata_json, ?, json(?)) "
@@ -499,8 +557,7 @@ class CodingService:
         )
         self._tasks[turn_id] = task
         task.add_done_callback(lambda _t, tid=turn_id: (self._tasks.pop(tid, None), self._stops.pop(tid, None)))
-        return {"turn_id": turn_id, "coding_session_id": coding_session_id, "status": "queued", "created_at": ts,
-                **({"attachments": labels} if labels else {})}
+        return response
 
     def _repository_findings(self, row):
         return self.repositories.code_findings(row["session_id"], row["version_id"], row["snapshot_id"])
@@ -524,13 +581,10 @@ class CodingService:
 
         await emit(CodingEvent("judge_started", {"attempt": attempt}))
         report = await run_until_stopped(
-            self._judge_files(row, files, base, diff, conformance,
-                              [r.model_dump(mode="json") for r in ledger.receipts], summary, llm_config),
+            self._judge_files(row, bundle, files, base, diff, conformance,
+                              [r.model_dump(mode="json") for r in ledger.report_receipts()], summary, llm_config),
             stop, timeout,
         )
-        if (report["bundle_hash"] != bundle.bundle_hash
-                or compute_tree_hash(workspace.workspace_dir) != ledger.current_tree_hash):
-            raise ServiceError(409, "REVIEW_STALE", "Во время ревью изменилась версия проекта.")
         await emit(CodingEvent("judge_finished", {
             "attempt": attempt, "verdict": report["verdict"], "judge_run_id": report["judge_run_id"],
         }))
@@ -587,9 +641,24 @@ class CodingService:
                 max_steps=max_steps, timeout_seconds=timeout_seconds,
             )
             base = self._load_base_files(row)
-            async with self._workspace(row, bundle) as workspace:
+            ledger.python_project = PythonProject.from_snapshot(row["target_stack"], base)
+            async with self._workspace(row, bundle) as workspace, AsyncExitStack() as extra:
                 metadata["last_sandbox_capabilities"] = workspace.capabilities.to_dict()
                 await emit(CodingEvent("sandbox_ready", workspace.capabilities.to_dict()))
+                if ledger.python_project.python2:
+                    legacy = await self.sandbox_provider.open_workspace(
+                        workspace_dir=ws_dir, spec_dir=workspace.spec_dir, stack="python2", session_id=coding_session_id,
+                    )
+                    extra.push_async_callback(legacy.close)
+                    version = await legacy.exec_command(["python", "--version"], timeout_seconds=10)
+                    available = (not version.exit_code and legacy.capabilities.stack == "python2"
+                                 and (version.stdout + version.stderr).strip().startswith("Python 2.7."))
+                    limitation = ledger.set_python2_available(available)
+                    if limitation:
+                        await extra.aclose()
+                        await emit(CodingEvent("env_limitation", limitation.model_dump(mode="json")))
+                    else:
+                        request.python2_workspace = legacy
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + timeout_seconds
                 seen_failures = set()
@@ -654,7 +723,7 @@ class CodingService:
                     seen_failures.add(feedback)
                     await emit(CodingEvent("repair_started", {"attempt": attempt + 1, "reason": "judge" if report else "checks"}))
                     test_commands = list(dict.fromkeys(
-                        r.command for r in ledger.fresh_receipts()
+                        f"[{r.sandbox_profile}] {r.replay_command}" for r in ledger.latest_checks()
                         if r.purpose in ("unit_test", "integration_test", "smoke", "build") and r.verification_status == "verified_empirically"
                     ))
                     request.feedback = (
@@ -779,10 +848,9 @@ class CodingService:
                     )
                 return run
 
-    async def _judge_files(self, row, files, base, diff, conformance, receipts, summary, llm_config):
+    async def _judge_files(self, row, bundle, files, base, diff, conformance, receipts, summary, llm_config):
         return await self.judge.judge_coding_session(
-            model_id=row["model_id"],
-            version_number=row["version_number"],
+            bundle=bundle,
             coding_session_id=row["coding_session_id"],
             workspace_dir=self._session_root(row) / "workspace",
             diff=diff,
@@ -813,7 +881,7 @@ class CodingService:
                 raise ServiceError(422, "EMPTY_DIFF", "В рабочем каталоге пока нет изменений для проверки Judge.")
 
             report = await self._judge_files(
-                row, files, base, diff_text, session_view["latest_conformance"],
+                row, bundle, files, base, diff_text, session_view["latest_conformance"],
                 session_view["receipts"], session_view["verification_summary"], llm_config,
             )
             with self.store.transaction(write=True) as conn:
@@ -831,6 +899,7 @@ class CodingService:
         remote_url: str,
         token: str,
         branch: str,
+        expected_publication_revision: str | None = None,
         base_branch: str | None = None,
         commit_message: str | None = None,
         pr_title: str | None = None,
@@ -844,6 +913,8 @@ class CodingService:
             base = self._load_base_files(row)
             bundle = self.bundles.build_bundle(row["model_id"], row["version_number"])
             session_view = self._view(row, bundle, files, base)
+            if expected_publication_revision is not None and session_view["publication_revision"] != expected_publication_revision:
+                raise ServiceError(409, "PUBLICATION_CHANGED", "Данные публикации изменились. Проверьте проект и результаты проверок.")
             judge_report = session_view["latest_judge"]
             effective_draft = bool(draft or session_view["verification_summary"]["recommended_pr_draft"])
             pub = self.publisher_factory(remote_url, token)

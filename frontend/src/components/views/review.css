@@ -26,4 +26,4 @@
 .review-view summary { cursor: pointer; }
 .review-view summary + * { margin-top: 8px; }
 .review-view summary::marker, .review__summary summary, .review__impact summary { color: var(--accent-ink); }
-.review-view .review .button { white-space: normal; }
+.review-view .review .button { white-space: normal; scroll-margin-block: 8px; }

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 
+from anyio import fail_after
 import httpx
 import httpx2
 from mcp import Client, ClientSession
@@ -88,6 +89,42 @@ async def test_policy_auth_origin_host_body_unknown_version_and_sessions(tmp_pat
                     "io.modelcontextprotocol/protocolVersion": "1900-01-01", "io.modelcontextprotocol/clientCapabilities": {}}}})
             assert r.status_code == 400
             assert decode(r)["error"]["code"] == -32022, r.text
+
+
+@pytest.mark.anyio
+async def test_nonfinite_observations_can_be_corrected_before_challenge_is_consumed(tmp_path):
+    async with (
+        running(tmp_path, real_tlc=True) as (url, _, _, _, ref),
+        httpx.AsyncClient(base_url=url, headers=HEADERS) as client,
+    ):
+        await initialize(client)
+
+        async def call(number, name, **arguments):
+            body = json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call",
+                               "params": {"name": name, "arguments": arguments}})
+            # Preserve the literal exponent on the wire. SDK JSON encoding can convert infinity to null.
+            response = await client.post(url, content=body.replace('"overflow"', "1e309"),
+                                         headers={"Content-Type": "application/json"})
+            return decode(response)["result"]["structuredContent"]
+
+        bundle = await call(2, "get_spec_bundle", model={"model_id": ref["model_id"], "version_number": 1},
+                            sections=["manifest"])
+        args = {"model": ref, "conformance_sha256": bundle["data"]["conformance_sha256"]}
+        result = await call(3, "verify_conformance", **args, request={"action": "challenge_create"})
+        challenge = result["data"]
+        case = {"case_id": challenge["cases"][0]["case_id"], "status": "applied"}
+        submit = {"action": "challenge_submit", "challenge_id": challenge["challenge_id"],
+                  "driver_language": "python", "driver_entry": "apply", "outcomes": [case]}
+        for number, (owner, key) in enumerate(((submit, "initial_state"), (case, "next")), start=4):
+            owner[key] = {"approved": "overflow"}
+            result = await call(number, "verify_conformance", **args, request=submit)
+            assert result["error"]["code"] == "INVALID_OBSERVATIONS"
+            owner[key] = {"approved": None}
+
+        result = await call(6, "verify_conformance", **args, request=submit)
+        run = result["data"]["conformance_run"]
+        assert run["verdict"] == "mismatch"
+        assert "observations" not in run
 
 
 @pytest.mark.anyio
@@ -188,7 +225,7 @@ async def test_body_time_http_parallel_origin_allowlist_and_legacy_session_cap(t
                 await asyncio.sleep(0.4)
                 yield b"}"
             pending = asyncio.create_task(client.post(url, content=slow()))
-            async with asyncio.timeout(3):
+            with fail_after(3):
                 while integration.app.active == 0:
                     await asyncio.sleep(0.01)
             response = await client.post(url, json={})

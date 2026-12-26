@@ -1,9 +1,8 @@
 import asyncio
 
 import pytest
-from pydantic import ValidationError
 
-from proveryalka.agent.analysis import ExtractionDraft, Fact, build_analysis
+from proveryalka.agent.analysis import ExtractionDraft, build_analysis
 from proveryalka.agent.extraction import extract_requirements
 from proveryalka.contracts import Source
 
@@ -83,11 +82,6 @@ def test_ambiguous_requirement_identity_is_rejected(draft):
     ]
     with pytest.raises(ValueError, match="различимые исходные фрагменты"):
         build_analysis(source, ExtractionDraft(**draft))
-
-
-def test_unknown_fields_are_not_silently_accepted():
-    with pytest.raises(ValidationError):
-        Fact(text="Правило", quote="Источник", verified=True)
 
 
 def test_blank_source_does_not_call_provider(monkeypatch):

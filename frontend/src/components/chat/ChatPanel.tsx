@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useCore } from "../../app/core";
+import { hasWorkspaceView } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import { describeCode } from "../../api/errors";
 import { isTerminal, type FileContextRef, type Question } from "../../api/types";
 import { RUN_STATE } from "../../domain/status";
+import { boundResults } from "../../domain/checkHistory";
 import { loadLocal, updateLocal, type DraftImageAttachment } from "../../state/persist";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { Composer, type ComposerHandle } from "./Composer";
@@ -14,6 +16,7 @@ import { AgentTrace } from "./AgentTrace";
 import type { AgentRunView } from "../../state/types";
 import { DemoAnswers } from "./DemoAnswers";
 import { ImageSourceLink } from "../images/ImageCitation";
+import { repositoryCommit } from "../repositories/RepositoryCitation";
 import { SourceMessage } from "./SourceMessage";
 import { SkippedFiles } from "../SkippedFiles";
 import { SessionImages, useSessionImages } from "../images/SessionImages";
@@ -199,14 +202,22 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   else if (pending) blocked = "Повторите или отмените незавершённый разбор.";
   else if (history?.dialogue?.status === "limit_reached" && !fileContext) blocked = "Лимит уточняющих раундов исчерпан. Начните новый чат с уточнённым описанием.";
 
-  const fileLink = (ref?: FileContextRef | null) => ref ? <button type="button" className="text-link small" onClick={()=>context.openGeneratedFile?.(ref)}>Файл {ref.path} · версия {ref.version_number ?? ref.version_id}</button> : null;
+  const fileLink = (ref?: FileContextRef | null) => {
+    if (!ref) return null;
+    const label = `Файл ${ref.path} · версия ${ref.version_number ?? ref.version_id}`;
+    const open = context.openGeneratedFile;
+    return open && hasWorkspaceView("files")
+      ? <button type="button" className="text-link small" onClick={() => open(ref)}>{label}</button>
+      : <span className="small">{label}</span>;
+  };
   const trace = (view: AgentRunView, action?: ReactNode) => <AgentTrace key={view.runId} trace={{
     runId: view.runId, run: view.run, events: view.events,
     createdAt: view.trace?.created_at, finishedAt: view.trace?.finished_at,
     eventsTruncated: view.trace?.events_truncated, stream: view.stream, cancelRequested: view.cancelRequested,
   }} action={action}/>;
   // Chronological timeline of dialogue entries and checks.
-  const items: { at: string; node: ReactNode; key: string; after?: string; completedVersionId?: string }[] = [];
+  const items: { at: string; node: ReactNode; key: string; after?: string;
+    report?: { versionId: string; statuses: Map<string, string> } }[] = [];
   for (const entry of history?.entries ?? []) {
     if (entry.kind === "user") {
       const isPending = entry.status === "pending" && !active;
@@ -219,6 +230,9 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
       const attachedDoc = entry.attachmentSourceId
         ? workspace.upload.documents.find((item) => item.id === entry.attachmentSourceId)
         : undefined;
+      const commit = entry.attachmentSourceId && !attachedDoc
+        ? repositoryCommit(workspace.detail.data?.sources.find(s => s.id === entry.attachmentSourceId)?.text ?? "")
+        : undefined;
       items.push({
         at: entry.createdAt, key: entry.key,
         node: (
@@ -226,8 +240,9 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
             {attachedDoc && (
               <p className="msg__note">Файл {attachedDoc.filename}</p>
             )}
-            {!attachedDoc && entry.attachmentSourceId && capabilities.images && (
-              <p className="msg__note"><ImageSourceLink sourceId={entry.attachmentSourceId} fallback="Прикреплённое изображение" /></p>
+            {commit && <p className="msg__note">Репозиторий · {commit.slice(0, 12)}</p>}
+            {!attachedDoc && !commit && entry.attachmentSourceId && capabilities.images && (
+              <p className="msg__note"><ImageSourceLink sourceId={entry.attachmentSourceId} fallback="Прикреплённый материал" /></p>
             )}
             {fileLink(entry.fileContext)}
             {capabilities.adapter === "demo" && !session.recording_label && <p className="msg__note">Исходный текст записанного примера</p>}
@@ -296,17 +311,18 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   for (const check of [...workspace.checks].reverse()) {
     const version = context.versions.find((v) => v.id === check.versionId);
     if (!version) continue;
+    const results = check.run?.state === "completed" ? boundResults(check, version.id, version.spec_hash).own : [];
     items.push({
       at: check.startedAt ?? "", key: check.runId, after: check.afterEntryId,
-      completedVersionId: check.run?.state === "completed" && check.results?.length ? version.id : undefined,
+      report: results.length ? { versionId: version.id, statuses: new Map(results.map(r => [r.property_id, r.status])) } : undefined,
       node: <CheckCard key={check.runId} check={check} version={version} context={context}
         modelName={(workspace.models.data?.length ?? 0) > 1 ? workspace.models.data?.find((g) => g.model.id === version.model_id)?.model.name : undefined}
         onCancel={() => void workspace.cancelCheck(check.runId)} />,
     });
   }
-  // Recorded checks without a client timestamp follow the dated timeline in their own order.
+  // Keep the sub-millisecond order of server events when Date.parse rounds them to the same millisecond.
   const timeline = [
-    ...items.filter((i) => i.at && !i.after).sort((a, b) => a.at.localeCompare(b.at)),
+    ...items.filter((i) => i.at && !i.after).sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.at.localeCompare(b.at)),
     ...items.filter((i) => !i.at && !i.after),
   ];
 
@@ -315,8 +331,14 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   for (let i = 0; i < anchoredTimeline.length; i++) {
     const first = anchoredTimeline[i]!;
     let end = i;
-    if (first.completedVersionId) {
-      while (anchoredTimeline[end + 1]?.completedVersionId === first.completedVersionId) end++;
+    // A rerun may hide a card only when it repeats every verdict on it.
+    let current = first.report;
+    while (current) {
+      const next = anchoredTimeline[end + 1]?.report;
+      if (next?.versionId !== current.versionId ||
+          ![...current.statuses].every(([id, status]) => next.statuses.get(id) === status)) break;
+      current = next;
+      end++;
     }
     if (end > i) {
       visibleTimeline.push(<li key={`earlier-${first.key}`} className="conversation-history">
@@ -403,17 +425,17 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
 
       <div className="chat__footer">
         {(workspace.send.error !== null || needsManualSend) && (
-          <ErrorNotice error={workspace.send.error} title={workspace.send.outbox ? "Сообщение не отправлено" : "Сервер не принял сообщение"}
+          <ErrorNotice error={workspace.send.error} title={workspace.send.outbox ? "Не удалось подтвердить отправку" : "Сервер не принял сообщение"}
             action={workspace.send.outbox ? (
               <>
                 <button type="button" className="button button--small" onClick={retryOutbox} disabled={workspace.send.sending}>Повторить отправку</button>
-                <button type="button" className="button button--small button--ghost" onClick={workspace.discardOutbox}>Не отправлять</button>
+                <button type="button" className="button button--small button--ghost" onClick={workspace.discardOutbox}>Не повторять</button>
               </>
             ) : undefined} />
         )}
         {workspace.upload.error !== null && <ErrorNotice error={workspace.upload.error} title="Файл не загружен"
           action={workspace.upload.retry ? <button type="button" className="button button--small" onClick={workspace.upload.retry}>Повторить загрузку</button> : undefined} />}
-        {pending && !active && <div className="quiet">
+        {pending && !active && !workspace.send.outbox && <div className="quiet">
           <button type="button" className="button button--small" disabled={workspace.send.sending} onClick={() => void workspace.retryPending()}>Повторить разбор</button>
           <button type="button" className="button button--small button--ghost" disabled={workspace.send.sending} onClick={() => void workspace.discardPending()}>Отменить разбор</button>
         </div>}

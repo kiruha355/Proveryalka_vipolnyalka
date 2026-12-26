@@ -5,6 +5,8 @@ import type { FileContextRef } from "../api/types";
 // The glob resolves to nothing when the directory is absent, so the core app
 // builds and runs without them.
 interface ConfigurableModule extends ExtensionModule {
+  setGraphDraftOwner?: (api: {id: string; ownerId?: string} | null) => void;
+  clearGraphDrafts?: (api: {id: string; ownerId?: string}, sessionId?: string) => void;
   setProjectFocus?: (focus: {path: string; generationId: string; versionId: string; sha256: string} | null) => void;
   configureProjectFiles?: (options: {provider: unknown} | null) => void;
   createCodegenProvider?: (options?: {baseUrl?: string; fetch?: typeof fetch}) => unknown;
@@ -36,4 +38,12 @@ export function focusGeneratedFile(ref: Pick<FileContextRef, "path" | "generatio
 
 export function clearGeneratedFileFocus(): void {
   for (const module of Object.values(modules)) module.setProjectFocus?.(null);
+}
+
+export function clearGraphDrafts(api: {id: string; ownerId?: string}, sessionId?: string): void {
+  for (const module of Object.values(modules)) module.clearGraphDrafts?.(api, sessionId);
+}
+
+export function setGraphDraftOwner(api: {id: string; ownerId?: string} | null): void {
+  for (const module of Object.values(modules)) module.setGraphDraftOwner?.(api);
 }

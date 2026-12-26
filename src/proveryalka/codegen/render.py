@@ -1,5 +1,6 @@
 """Файлы проекта, зависящие от модели: данные, правила переходов, тесты и README."""
 import json
+import re
 from contextlib import contextmanager
 
 from ..behavior.contracts import BooleanDomain, IntegerDomain
@@ -38,15 +39,9 @@ class Source:
         return "\n".join(self.lines).rstrip("\n") + "\n"
 
 
-def requirement_codes(model, requirement_ids):
-    """Коды требований R1, R2… по порядку в модели; такие же показывает интерфейс."""
-    codes = {item.id: f"R{index}" for index, item in enumerate(model.requirements, 1)}
-    return ", ".join(codes.get(identifier, identifier) for identifier in requirement_ids)
-
-
 def requirement_line(model, requirement_ids):
     texts = {item.id: item.text for item in model.requirements}
-    return "; ".join(f"{requirement_codes(model, [identifier])}. {texts.get(identifier, '')}" for identifier in requirement_ids)
+    return "; ".join(f"{identifier}. {texts.get(identifier, '')}" for identifier in requirement_ids)
 
 
 def variable_args(variable):
@@ -75,7 +70,7 @@ def render_spec(model, provenance):
     source.add("}", "", "VARIABLES = (")
     for variable in model.variables:
         with source.element("variable", variable.id, variable.name, variable.requirement_ids):
-            source.add("    " + comment(f"{variable.name}: {requirement_codes(model, variable.requirement_ids)}"),
+            source.add("    " + comment(f"{variable.name}: {', '.join(variable.requirement_ids)}"),
                        f"    Variable({variable_args(variable)}),")
     source.add(")", "", "INITIAL_STATE = {variable.id: variable.initial for variable in VARIABLES}")
     return source
@@ -149,7 +144,7 @@ def render_property_tests(model):
     source.add(templates.PROPERTY_TESTS.rstrip("\n"))
     for prop in model.properties:
         predicate = compile_expression(prop.predicate, path=f"properties.{prop.id}.predicate")
-        requirements = f" ({requirement_codes(model, prop.requirement_ids)})" if prop.requirement_ids else ""
+        requirements = f" ({', '.join(prop.requirement_ids)})" if prop.requirement_ids else ""
         rule = literal(one_line(f"{prop.name}{requirements}"))
         source.add("", "")
         with source.element("property", prop.id, prop.name, prop.requirement_ids):
@@ -183,7 +178,7 @@ def render_transition_tests(model, exploration):
         assigned = [effect.variable for effect in transition.effects]
         kept = tuple(variable.id for variable in model.variables if variable.id not in assigned)
         with source.element("transition", tid, transition.name, transition.requirement_ids):
-            source.add(comment(f"Действие «{transition.name}»: {requirement_codes(model, transition.requirement_ids)}"))
+            source.add(comment(f"Действие «{transition.name}»: {', '.join(transition.requirement_ids)}"))
             applied = most_changing(rows, transition)
             if applied is None:
                 source.add(comment(f"Среди перечисленных состояний нет такого, где условие {tid} выполнено и область не нарушена."))
@@ -276,6 +271,10 @@ def render_api_tests(model, exploration):
     if steps:
         source.add("def test_event_sequence_over_http(api):",
                    "    for revision, (transition_id, expected) in enumerate(PATH, start=1):",
+                   '        before = api.get(API_PREFIX + "/state").json()',
+                   '        preview = api.post(API_PREFIX + "/evaluate", json={"state": before["state"], "transition": transition_id})',
+                   '        assert preview.status_code == 200 and preview.json()["state"] == expected',
+                   '        assert api.get(API_PREFIX + "/state").json() == before',
                    '        response = api.post(API_PREFIX + "/events", json={"transition": transition_id, "expected_revision": revision - 1})',
                    "        assert response.status_code == 200, response.text",
                    '        assert response.json()["state"] == expected',
@@ -283,8 +282,13 @@ def render_api_tests(model, exploration):
                    '    assert api.get(API_PREFIX + "/state").json()["state"] == PATH[-1][1]', "", "",
                    "def test_reset_returns_initial_state(api):",
                    '    api.post(API_PREFIX + "/events", json={"transition": PATH[0][0]})',
-                   '    body = api.post(API_PREFIX + "/reset").json()',
-                   '    assert body["state"] == INITIAL', "", "")
+                   '    before = api.get(API_PREFIX + "/state").json()',
+                   '    conflict = api.post(API_PREFIX + "/reset", json={"expected_revision": 0})',
+                   '    assert conflict.status_code == 409 and conflict.json()["error"]["code"] == "REVISION_CONFLICT"',
+                   '    assert api.get(API_PREFIX + "/state").json() == before',
+                   '    body = api.post(API_PREFIX + "/reset", json={"expected_revision": 1}).json()',
+                   '    assert body["state"] == INITIAL and body["revision"] == 2',
+                   '    assert api.post(API_PREFIX + "/reset").json()["revision"] == 3', "", "")
     if blocked is not None:
         source.add("def test_disabled_event_is_rejected_and_state_kept(api):",
                    f'    response = api.post(API_PREFIX + "/events", json={{"transition": {literal(blocked)}}})',
@@ -307,11 +311,17 @@ def render_api_tests(model, exploration):
                '    assert response.json()["error"]["code"] == "REVISION_CONFLICT"', "", "",
                "def test_request_body_is_validated(api):",
                '    assert api.post(API_PREFIX + "/events", json={"transition": 1}).status_code == 422',
+               '    response = api.post(API_PREFIX + "/events", json={"transition": "x", "state": {}})',
+               '    assert response.status_code == 422 and response.json()["error"]["code"] == "INVALID_REQUEST"',
                '    assert api.post(API_PREFIX + "/events", json={"transition": "x", "extra": True}).status_code == 422', "", "",
                "def test_evaluate_rejects_invalid_state(api):",
                '    response = api.post(API_PREFIX + "/evaluate", json={"state": {}, "transition": "__unknown__"})',
                "    assert response.status_code == 422",
-               '    assert response.json()["error"]["code"] == "INVALID_STATE"')
+               '    assert response.json()["error"]["code"] == "INVALID_STATE"',
+               '    invalid = {**INITIAL, next(iter(INITIAL)): None}',
+               '    response = api.post(API_PREFIX + "/evaluate", json={"state": invalid, "transition": "__unknown__"})',
+               '    assert response.status_code == 422 and response.json()["error"]["code"] == "INVALID_STATE"',
+               '    assert response.json()["detail"]')
     return source
 
 
@@ -338,6 +348,12 @@ VERIFICATION_TEXT = {
 def render_readme(model, provenance, verification, coverage, rules_elements, files, api_prefix="", storage="memory",
                   application_mode="template"):
     lines = {element["id"]: element["start_line"] for element in rules_elements}
+    # Keep readable IDs. Use the UI's short labels for generated UUIDs only
+    # when the label cannot be confused with an actual requirement ID.
+    labels = {item.id: item.id for item in model.requirements}
+    for index, item in enumerate(model.requirements, 1):
+        if re.fullmatch(r"(?:img)?req_[0-9a-f]{32}", item.id) and f"R{index}" not in labels:
+            labels[item.id] = f"R{index}"
     out = [f"# {markdown(model.name)}", "",
            f"Сервис сгенерирован `{GENERATOR}` из согласованной версии модели. Изменения правил вносятся новой версией модели и повторной генерацией.", "",
            "| Поле | Значение |", "|---|---|",
@@ -360,7 +376,12 @@ def render_readme(model, provenance, verification, coverage, rules_elements, fil
            f"| GET | `{api_prefix}/state` | Текущее состояние, номер ревизии, доступные переходы |",
            f"| POST | `{api_prefix}/events` | `{{\"transition\": id, \"expected_revision\"?: n}}`: применить событие; 404 неизвестный переход, 409 условие ложно, выход за область или конфликт ревизии |",
            f"| POST | `{api_prefix}/evaluate` | `{{\"state\": {{...}}, \"transition\": id}}`: вычислить переход без изменения состояния сервиса; 422 при недопустимом состоянии |",
-           f"| POST | `{api_prefix}/reset` | Вернуть начальное состояние |", "",
+           f"| POST | `{api_prefix}/reset` | Вернуть начальное состояние. Можно передать `{{\"expected_revision\": n}}` |", "",
+           ("Чтобы избежать потери изменений, передайте в `expected_revision` номер из последнего ответа `GET "
+            f"{api_prefix}/state`. При несовпадении сервис вернёт 409 `REVISION_CONFLICT` и сохранит текущее состояние. "
+            "Без номера ревизии сброс выполняется безусловно."), "",
+           ("При ответе 422 смотрите `error.code`. Ошибки состояния дают `INVALID_STATE`. "
+            "При нарушении схемы запроса поле `detail` содержит список ошибок."), "",
            "## Переходы и требования", "",
            "| Переход | Название | Требования | Присваивает | Код |", "|---|---|---|---|---|"]
     if storage == "sqlite":
@@ -384,9 +405,13 @@ def render_readme(model, provenance, verification, coverage, rules_elements, fil
         ]
     for transition in model.transitions:
         assigns = ", ".join(effect.variable for effect in transition.effects) or "—"
-        out.append(f"| `{transition.id}` | {markdown(transition.name)} | {markdown(requirement_codes(model, transition.requirement_ids))} | {assigns} | `app/rules.py:{lines.get(transition.id, 1)}` |")
+        references = ", ".join(labels[key] for key in transition.requirement_ids)
+        out.append(f"| `{transition.id}` | {markdown(transition.name)} | {markdown(references)} | {assigns} | `app/rules.py:{lines.get(transition.id, 1)}` |")
     out += ["", "## Требования", ""]
-    out += [f"- {markdown(requirement_codes(model, [item.id]))}. {markdown(item.text)}" for item in model.requirements]
+    for item in model.requirements:
+        label = labels[item.id]
+        original = f" (`{item.id}`)" if label != item.id else ""
+        out.append(f"- {markdown(label)}. {markdown(item.text)}{original}")
     out += ["", "## Проверка модели (TLC)", "", VERIFICATION_TEXT[verification["state"]], ""]
     if verification["properties"]:
         out += ["| Свойство | Вид | Статус | Проверка |", "|---|---|---|---|"]

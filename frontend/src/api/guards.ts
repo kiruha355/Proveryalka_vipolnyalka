@@ -33,6 +33,7 @@ export const isModelVersion: Guard<ModelVersion> = (v): v is ModelVersion =>
 
 export const isCheckRun: Guard<CheckRun> = (v): v is CheckRun =>
   isObject(v) && isRun(v.run) && Array.isArray(v.results)
+  && (v.started_at == null || isString(v.started_at))
   && v.results.every((r) => isObject(r) && isString(r.property_id) && isString(r.status) && Array.isArray(r.trace) && isObject(r.statistics));
 
 export const isArtifactEntry: Guard<ArtifactEntry> = (v): v is ArtifactEntry =>

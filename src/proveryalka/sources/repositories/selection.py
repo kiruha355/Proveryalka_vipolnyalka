@@ -11,6 +11,7 @@ from pydantic import Field
 from ...contracts import Contract
 from ...services import ServiceError
 from .index import file_lines
+from .policy import excluded_path
 
 
 CODE = {".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".rb", ".php", ".swift", ".c", ".cpp", ".sql", ".tla"}
@@ -106,18 +107,117 @@ def plan_with_agent(query, file_paths):
         return None
 
 
+FILE_TOKEN = re.compile(
+    r"""(?:(файл(?:ы|а)?|files?)\s+)?((?P<quote>[`'"]).+?(?P=quote)|«[^»]+»|[\w./-]+)""", re.IGNORECASE,
+)
+LIST_SEPARATOR = re.compile(r"\s*(?:,\s*(?:(?:и|and)\s+)?|(?:и|and)\s+)", re.IGNORECASE)
+
+
+def _is_filename(value):
+    """A slash alone is not evidence of a path (CI/CD, HTTP/1.1)."""
+    path = PurePosixPath(value)
+    extension = path.suffix[1:]
+    return path.name.startswith(".") or (extension[:1].isalpha() and extension.isalnum())
+
+
+def _unavailable_file():
+    return ServiceError(422, "REPOSITORY_FILE_UNAVAILABLE", "The requested file is not in this snapshot")
+
+
+def _resolve_file(aliases, token, label=None):
+    token = token.rstrip(".")
+    raw = token.strip("`'\"«»")
+    path = raw.removeprefix("./")
+    matches = aliases.get(path.casefold(), set())
+    if path in matches:
+        return path
+    explicit = label or "/" in raw or raw != token
+    if not explicit and "." not in path:
+        matches = {item for item in matches if PurePosixPath(item).name == path}
+    if len(matches) > 1:
+        raise ServiceError(422, "REPOSITORY_FILE_AMBIGUOUS", "Specify the file path from the repository root")
+    if matches:
+        return next(iter(matches))
+
+    if raw.startswith("./") or (label and "/" in raw):
+        raise _unavailable_file()
+    # Quoted phrases and URLs can end in ".js" or ".com" too.
+    if not label and (raw.startswith("/") or len(raw.split()) > 1):
+        return None
+    if explicit and (_is_filename(path) or excluded_path(path) is None):
+        raise _unavailable_file()
+    return None
+
+
+def _file_list(aliases, clause):
+    """Read consecutive file names after 'only', stopping at ordinary prose."""
+    selected = set()
+    missing = []
+    tail = clause
+    while token := FILE_TOKEN.match(tail):
+        name = token[2].rstrip(".")
+        if path := _resolve_file(aliases, name, token[1]):
+            selected.add(path)
+        elif _is_filename(name):
+            missing.append(name)
+        else:
+            break
+        if not (separator := LIST_SEPARATOR.match(tail, token.end())):
+            break
+        tail = tail[separator.end():]
+    # Unknown JS names may be topics ("Next.js and Vue.js"). An indexed
+    # member makes this a file list, so no missing entry may be dropped.
+    if missing:
+        js_topics = all(name.lower().endswith(".js") for name in missing)
+        if selected or not js_topics or (clause == missing[0] and clause[0].islower()):
+            raise _unavailable_file()
+    return selected
+
+
+def named_paths(files, query):
+    """Prefer a complete path over a matching basename in another directory."""
+    requested = query.strip().rstrip(".")
+    if not requested:
+        return set(), False
+    complete = {}
+    aliases = {}
+    for item in files:
+        path = item["path"]
+        complete.setdefault(path.casefold(), set()).add(path)
+        aliases.setdefault(PurePosixPath(path).name.casefold(), set()).add(path)
+    aliases.update(complete)
+
+    if requested.casefold() in aliases and (path := _resolve_file(aliases, requested)):
+        return {path}, True
+    tokens = list(FILE_TOKEN.finditer(requested))
+    for marker in tokens:
+        if marker[2].casefold() not in {"только", "исключительно", "only"}:
+            continue
+        if selected := _file_list(aliases, requested[marker.end():].lstrip()):
+            return selected, True
+
+    named = {path for token in tokens if (path := _resolve_file(aliases, token[2], token[1]))}
+    return named, bool(named and len(tokens) == 1)
+
+
 def select_files(snapshot, contents, query, limits, header_size, reserved_bytes, excluded=(), planner=None):
+    named, only_named = named_paths(snapshot["files"], query)
     eligible = []
     for item in snapshot["files"]:
         path = item["path"]
-        suffix = PurePosixPath(path).suffix.lower()
-        if path in excluded or suffix not in CODE | DOCS or not item["lines"]:
+        file = PurePosixPath(path)
+        if path in excluded or not item["lines"]:
+            continue
+        default = file.suffix.lower() in CODE | DOCS or file.name.lower() in {"readme", "dockerfile", "makefile"}
+        if path not in named and (only_named or not default):
             continue
         eligible.append(item)
 
     eligible_paths = [item["path"] for item in eligible]
+    if not eligible or named.difference(excluded, eligible_paths):
+        raise ServiceError(422, "REPOSITORY_NO_CONTEXT", "No matching non-empty files available for selection")
     agent_plan = None
-    if query and query.strip() and eligible_paths:
+    if query and query.strip() and not only_named:
         fn = planner if planner is not None else plan_with_agent
         try:
             raw = fn(query, eligible_paths)
@@ -159,11 +259,12 @@ def select_files(snapshot, contents, query, limits, header_size, reserved_bytes,
     linked = set().union(*(imported_modules(item["path"], contents[item["path"]]) for _, item, _, _ in candidates[:3]))
     linked_paths = {name.replace(".", "/") + ".py" for name in linked}
     candidates.sort(key=lambda row: (
+        row[1]["path"] not in named,
         -(row[0] + 20 * any(("/" + row[1]["path"]).endswith("/" + path) for path in linked_paths)),
         row[1]["path"],
     ))
     docs = next((row for row in candidates if PurePosixPath(row[1]["path"]).suffix.lower() in DOCS), None)
-    if docs is not None and docs not in candidates[:5]:
+    if docs is not None and docs not in candidates[:5] and len(named) < 5:
         candidates.remove(docs)
         candidates.insert(4, docs)
 
@@ -189,8 +290,8 @@ def select_files(snapshot, contents, query, limits, header_size, reserved_bytes,
         selected.append({"path": item["path"], "sha256": item["sha256"], "start_line": start + 1, "end_line": end})
         remaining_lines -= end - start
         remaining_bytes -= overhead + size
-    if not selected:
-        raise ServiceError(422, "REPOSITORY_NO_CONTEXT", "No complete source line fits the context budget")
+    if not selected or named.difference(excluded, {item["path"] for item in selected}):
+        raise ServiceError(413, "REPOSITORY_CONTEXT_LIMIT", "Requested files exceed the context budget")
     read_lines = limits.context_lines - remaining_lines
     return {
         "selection": {"manifest_sha256": snapshot["manifest_sha256"], "files": selected},

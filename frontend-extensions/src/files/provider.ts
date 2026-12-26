@@ -1,5 +1,5 @@
 import { checkArchivePath } from "./safe-path";
-import { ApiError, readJson, type HttpOptions } from "../api/http";
+import { ApiError, describeApiError, isApiError, readJson, type HttpOptions } from "../api/http";
 import { VERIFICATION_STATES } from "./contract";
 import type {
   CodegenStatus,
@@ -83,6 +83,7 @@ export interface CodegenProvider {
   publish?(
     version: Pick<VersionRef, "model_id" | "number">,
     body: PublicationRequest,
+    key: string,
   ): Promise<Publication>;
 }
 
@@ -164,7 +165,7 @@ export function createCodegenProvider(
       try {
         response = await get("/api/codegen/status", signal);
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (signal?.aborted || isApiError(error)) throw error;
         return { available: false, reason: "Нет связи с сервером генерации" };
       }
       if (response.status === 404) {
@@ -273,11 +274,15 @@ export function createCodegenProvider(
         options.onAuthError,
       );
     },
-    async publish(ref, body) {
+    async publish(ref, body, key) {
       // 403 здесь означает отказ GitHub или GitLab, вход в Проверялку остаётся в силе.
-      return readJson<Publication>(
-        await post(`${versionPath(ref)}/publications`, body, null),
-      );
+      const response = await post(`${versionPath(ref)}/publications`, body, key);
+      const saved = await readJson<Publication>(response);
+      if (saved?.branch !== body.branch
+        || ![saved.directory, saved.commit_sha].every((value) => typeof value === "string" && value.trim())
+        || ![saved.branch_url, saved.review_url].every((url) => typeof url === "string" && url.startsWith("https://")))
+        throw new ApiError(response.status, "INVALID_RESPONSE", "Сервер не подтвердил запись файлов.");
+      return saved;
     },
     comparisons: {
       async listSnapshots(sessionId, signal) {
@@ -303,15 +308,17 @@ export function createCodegenProvider(
   };
 }
 
+const isDetail = (value: unknown) => value !== null && typeof value === "object";
+
 /** Детали ответа 409 VERIFICATION_REQUIRED: статусы свойств, из-за которых нужна явная отметка. */
 export function verificationDetails(error: unknown): Array<{
   property_id: string;
   status: string | null;
   check_run_id: string | null;
 }> | null {
-  if (!(error instanceof ApiError) || error.code !== "VERIFICATION_REQUIRED")
+  if (!isApiError(error) || error.code !== "VERIFICATION_REQUIRED")
     return null;
-  return error.details.map((detail) => ({
+  return error.details.filter(isDetail).map((detail) => ({
     property_id: String(detail.property_id ?? ""),
     status: typeof detail.status === "string" ? detail.status : null,
     check_run_id:
@@ -319,14 +326,29 @@ export function verificationDetails(error: unknown): Array<{
   }));
 }
 
+export function approvalErrorMessage(error: unknown): string {
+  if (!isApiError(error)) return "Не удалось согласовать модель. Проверьте подключение и повторите попытку.";
+  if (error.code === "STORAGE_UNAVAILABLE") return "Хранилище недоступно. Повторите попытку позже.";
+  if (error.status >= 500) return "Не удалось согласовать модель. Сервер временно недоступен.";
+  const { title, details } = describeApiError(error);
+  return [title, ...details].join("\n");
+}
+
 export function codegenErrorMessage(error: unknown): string {
-  if (!(error instanceof ApiError))
+  if (!isApiError(error))
     return "Нет связи с сервером генерации. Повторите попытку.";
-  const details = error.details.map(({ path, reason, message }) => {
+  if (error.status === 401 || error.code === "CSRF_INVALID") return describeApiError(error).title;
+  const details = error.details.filter(isDetail).map(({ path, reason, message }) => {
     const field = Array.isArray(path) ? path.join(".") : path;
     return [field, reason ?? message].filter(Boolean).join(": ");
   });
   return [error.message, ...details.filter(Boolean)].join("\n");
+}
+
+/** Сбрасываем ключ при явном отказе. При потере ответа сервер мог уже выполнить POST. */
+export function shouldResetActionKey(error: unknown): boolean {
+  return isApiError(error) && error.status >= 400 && error.status < 500
+    && ![401, 408, 429].includes(error.status) && error.code !== "CSRF_INVALID";
 }
 
 /** Новый ключ идемпотентности на каждое осознанное действие (контракт генератора). */

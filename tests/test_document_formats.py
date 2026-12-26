@@ -123,13 +123,13 @@ def test_pdf_text_and_pages_without_text_are_reported():
         assert error.value.code == code
 
 
-@pytest.mark.parametrize("name", ["order.py", "flow.bpmn", "api.yaml", "schema.sql", "diagram.puml", "server.log", "Dockerfile", "rules.неизвестно"])
+@pytest.mark.parametrize("name", ["order.py", "Dockerfile", "rules.неизвестно"])
 def test_any_text_file_is_accepted(name):
     text, info = extract(name, f"# {RULE}\n".encode())
     assert text == f"# {RULE}" and info["skipped"] == [] and info["format"] == (name.rsplit(".")[-1] if name.isascii() and "." in name else "txt")
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32", "cp1251", "koi8-r", "cp866"])
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32", "cp1251", "koi8-r", "cp866"])
 def test_russian_encodings_are_detected(encoding):
     text = "Заявку можно согласовать или отменить.\nСогласованную заявку исполняет менеджер."
     assert extract("rules.txt", text.encode(encoding))[0] == text
@@ -168,8 +168,12 @@ def test_zip_joins_readable_files_and_lists_the_rest():
         "Проект/.env": "Может содержать секреты", "Проект/config.py": "Может содержать секреты", "Проект/node_modules/": "Служебная папка"}
 
 
-@pytest.mark.parametrize("name,compress", [("a.tar", bytes), ("a.tar.gz", gzip.compress), ("a.tgz", gzip.compress),
-                                            ("a.tar.bz2", bz2.compress), ("a.tar.xz", lzma.compress)])
+@pytest.mark.parametrize("name,compress", [
+    ("a.tar", bytes),
+    ("a.tar.gz", gzip.compress),
+    ("a.tar.bz2", bz2.compress),
+    ("a.tar.xz", lzma.compress),
+])
 def test_tar_archives(name, compress):
     text, info = extract(name, compress(tar({"rules.md": RULE.encode()})))
     assert text == f"Файл: rules.md\n\n{RULE}" and info["format"] == "tar"

@@ -12,7 +12,7 @@ from .cache import ResultCache
 from .parser import Outcome, interpret, trace_changes
 from .preflight import preflight
 from .runner import EngineUnavailable, detect_engine, run_process
-from .spec import COMPILER_VERSION, MODULE, generate
+from .spec import COMPILER_VERSION, MODULE, generate, property_file_stems
 
 
 ENGINE_NAME = "TLC"
@@ -78,13 +78,15 @@ class TLCChecker:
         except EngineUnavailable as error:
             outcome = Outcome("ENGINE_ERROR", f"ENGINE_UNAVAILABLE: {error}")
             return CheckRun(run_id, self.report(request, model_hash, None, {p: outcome for p in request.property_ids}), None)
-        info = EngineInfo(name=ENGINE_NAME, version=engine.version)
+        info = EngineInfo(name=ENGINE_NAME, version=engine.version, compiler_version=COMPILER_VERSION)
         results, cached = {}, []
         if self.cache is not None:
             for identifier in request.property_ids:
                 hit = self.cache.get(request, identifier, engine.version, model_hash)
                 if hit is not None:
-                    results[identifier] = hit
+                    # Версия компилятора уже входит в ключ. В старых записях
+                    # кэша v3 она ещё не дублировалась в поле engine.
+                    results[identifier] = hit.model_copy(update={"engine": info})
                     cached.append(identifier)
         bundle = self.store.create(run_id)
         stop = self._stops[bundle.run_id] = asyncio.Event()
@@ -118,6 +120,7 @@ class TLCChecker:
 
     async def execute(self, request, engine, bundle, pending, deadline, stop, manifest):
         properties = {prop.id: prop for prop in request.model.properties}
+        stems = property_file_stems(request.model)
         spec = generate(request.model, request.limits, f"spec_hash {manifest['spec_hash']}")
         bundle.write(f"{MODULE}.tla", spec.text)
         sany = await self.process(engine, "tla2sany.SANY", [f"{MODULE}.tla"], bundle, "sany", deadline, stop)
@@ -163,11 +166,12 @@ class TLCChecker:
                         "CANCELLED: проверка остановлена до запуска TLC" if stop.is_set() else "Время истекло до запуска TLC для этого свойства",
                         reason=reason,
                     )
-                outcome = await explore(prop, f"properties/{identifier}", f"tlc:{identifier}")
+                directory = f"properties/{stems[identifier]}"
+                outcome = await explore(prop, directory, f"tlc:{identifier}")
                 if outcome.reason == "domain":
                     # Выход за область останавливает поиск раньше, чем найдено нарушение внутри областей.
                     # Найденный путь — окончательный вывод; его отсутствие выводом не считается.
-                    inside = await explore(prop, f"properties/{identifier}/bounded", f"tlc:{identifier}:bounded", bounded=True)
+                    inside = await explore(prop, f"{directory}/bounded", f"tlc:{identifier}:bounded", bounded=True)
                     if inside.trace:
                         outcome = inside
                 return identifier, outcome

@@ -23,7 +23,7 @@ def dialogue_entries(rows, render_turn):
             except ValueError:
                 pass
         base = {"id": row["id"], "sequence": row["sequence"], "created_at": row["created_at"]}
-        if payload and "file_discussion" in payload:
+        if role == "assistant" and payload and "file_discussion" in payload:
             item = payload["file_discussion"]
             if item["kind"] == "user":
                 entries.append({**base, "id": item["turn_id"], "kind": "user", "text": item["text"], "file_context": item["file_context"], "status": "pending"})

@@ -50,6 +50,25 @@ async def test_mcp_draft_is_atomic_retryable_and_versioned(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_mcp_warns_when_an_unchanging_flag_hides_a_forbidden_state(tmp_path):
+    body = order_draft()
+    for action in body["transitions"]:
+        action["effects"] = [effect for effect in action["effects"] if effect["variable"] != "cancelled"]
+    async with (
+        running(tmp_path, real_tlc=True, policy_changes={"model_scope": "all"}) as (url, *_),
+        streamable_http_client(url) as (read, write),
+        ClientSession(read, write) as client,
+    ):
+        await client.initialize()
+        draft = (await client.call_tool("create_model", body)).structured_content
+        result = (await client.call_tool("check_behavior", {"model": draft["model_ref"]})).structured_content
+        assert result["data"]["check"]["results"][0]["status"] == "PROPERTY_HOLDS"
+        for response in (draft, result):
+            assert any("cancelled" in warning and "NoCancelledExecution" in warning
+                       for warning in response["data"]["model_warnings"])
+
+
+@pytest.mark.anyio
 async def test_allowlisted_reader_cannot_create_unscoped_model(tmp_path):
     async with running(tmp_path, real_tlc=True) as (url, *_):
         async with streamable_http_client(url) as (read, write):

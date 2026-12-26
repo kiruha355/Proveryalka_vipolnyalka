@@ -89,6 +89,7 @@ export interface ProveryalkaApi {
 
   listModels(sessionId: string, signal?: AbortSignal): Promise<Model[]>;
   listVersions(modelId: string, signal?: AbortSignal): Promise<ModelVersion[]>;
+  getVersion?(modelId: string, number: number, signal?: AbortSignal): Promise<ModelVersion>;
   createVersion?(modelId: string, body: {spec: ModelVersion["spec"]; parent_id?: string | null}, key: string, signal?: AbortSignal): Promise<ModelVersion>;
   approveVersion(modelId: string, number: number, signal?: AbortSignal): Promise<ModelVersion>;
 

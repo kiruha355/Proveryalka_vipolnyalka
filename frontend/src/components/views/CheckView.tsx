@@ -4,16 +4,19 @@ import type { WorkspaceViewProps } from "../../app/extensions";
 import type { ProveryalkaApi } from "../../api/api";
 import { describeCode, describeError, isAbort } from "../../api/errors";
 import { isTerminal, type ModelVersion, type VerificationResult } from "../../api/types";
+import { boundResults, checkSummary, latestByProperty, legacyConfigCollision } from "../../domain/checkHistory";
 import { discussionPrompt } from "../../domain/discussion";
 import { idleActions } from "../../domain/idle";
 import { readableCondition } from "../../domain/readable";
-import { RUN_STATE, statusInfo, summarizeResults } from "../../domain/status";
+import { unlinkedRequirementIds } from "../../domain/requirements";
+import { RUN_STATE, statusInfo } from "../../domain/status";
 import type { CheckRunView } from "../../state/types";
 import { CheckArchitecture } from "../check/CheckArchitecture";
 import { findNarrative, ResultDetail } from "../check/ResultDetail";
 import { sameJson } from "../../domain/versionDiff";
 import { useVariableName } from "../Expr";
 import { ErrorNotice, QuietStatus } from "../Notice";
+import { RequirementChips } from "../RequirementChips";
 import { StatusBadge } from "../StatusBadge";
 import { Download, Stop } from "../icons";
 
@@ -61,7 +64,8 @@ function ArtifactDownload({ api, runId, name }: { api: ProveryalkaApi; runId: st
 
 function when(check: CheckRunView, demo: boolean, order: number): string {
   if (!check.startedAt) return `${demo ? "Записанная проверка" : "Проверка"} ${order}`;
-  return new Date(check.startedAt).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const date = new Date(check.startedAt).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  return `№${order} · ${date}`;
 }
 
 /** Правило над действием, которое никогда не происходит, выполняется без всякой защиты. */
@@ -91,29 +95,56 @@ function IdleActions({ version }: { version: ModelVersion }) {
   );
 }
 
-/** Results whose version or model hash differ from the selected version are not shown as its results. */
-export function boundResults(check: CheckRunView, versionId: string, specHash: string): { own: VerificationResult[]; foreign: number } {
-  const results = check.results ?? [];
-  const own = results.filter((r) => r.version_id === versionId && r.spec_hash === specHash);
-  return { own, foreign: results.length - own.length };
-}
-
 function sortForReading(results: VerificationResult[]): VerificationResult[] {
   const rank = (r: VerificationResult) => (r.status === "PROPERTY_VIOLATED" ? 0 : statusInfo(r.status).conclusive ? 2 : 1);
   return [...results].sort((a, b) => rank(a) - rank(b));
 }
 
+function CheckCoverage({ context, version, results, legacy }: WorkspaceViewProps & {
+  version: ModelVersion; results: VerificationResult[]; legacy: Set<string>;
+}) {
+  const { properties, requirements } = version.spec;
+  const partial = results.length < properties.length;
+  const unlinked = unlinkedRequirementIds(version.spec);
+  const incomplete = partial || legacy.size > 0 || results.some(result => !result.conclusive);
+  if (!incomplete && !unlinked.length) return null;
+  const latest = incomplete ? latestByProperty(context.checks, version) : null;
+  return (
+    <div className="small tone--incomplete" role="note">
+      <p>{partial && "Частичная проверка. "}Правил в отчёте — {results.length} из {properties.length}.</p>
+      {legacy.size > 0 && <p>В этом отчёте могли перепутаться правила с идентификаторами, различающимися только регистром.</p>}
+      {latest && properties.map(property => {
+        const other = latest.get(property.id);
+        if (!other) return null;
+        const violated = other.result.status === "PROPERTY_VIOLATED";
+        if (!legacy.has(property.id) &&
+            (!violated || results.some(r => r.property_id === property.id && r.status === "PROPERTY_VIOLATED"))) return null;
+        return <p key={property.id}>
+          {violated ? "В другом запуске этой версии нарушено правило" : "Результат другой проверки правила"}{" "}
+          <button type="button" className="text-link" onClick={() => context.focusTrace({ checkRunId: other.runId, propertyId: property.id })}>
+            «{property.name}»
+          </button>{!violated && ` — «${statusInfo(other.result.status).label}»`}.
+        </p>;
+      })}
+      {unlinked.length > 0 && <p>
+        Требования без связи с моделью — {unlinked.length} из {requirements.length}. Проверка их не охватывает.{" "}
+        <RequirementChips ids={unlinked} index={context.requirements} onSelect={id => context.select({ kind: "requirement", id })} />
+      </p>}
+    </div>
+  );
+}
+
 /** Verdicts of the parent version next to the current ones; a changed condition makes them incomparable, so it is named. */
-function PreviousResults({ parent, version, checks, current }: {
+function PreviousResults({ context, parent, version, checks, current }: WorkspaceViewProps & {
   parent: ModelVersion; version: ModelVersion; checks: CheckRunView[]; current: VerificationResult[];
 }) {
-  const before = checks.filter((check) => check.versionId === parent.id)
-    .map((check) => boundResults(check, parent.id, parent.spec_hash).own).find((results) => results.length > 0);
-  if (!before || current.length === 0) return null;
-  const ids = [...new Set([...current, ...before].map((result) => result.property_id))];
+  const before = latestByProperty(checks, parent);
+  if (!before.size || current.length === 0) return null;
+  const ids = [...new Set([...version.spec.properties, ...parent.spec.properties].map(property => property.id))];
   return (
     <details className="version-results">
       <summary>Сравнить с версией {parent.number}</summary>
+      <p className="small muted">Для версии {parent.number} приоритет имеют проверки с выводом по правилу. Для версии {version.number} — выбранный запуск.</p>
       <table>
         <thead><tr><th scope="col">Правило</th><th scope="col">Версия {parent.number}</th><th scope="col">Версия {version.number}</th></tr></thead>
         <tbody>
@@ -121,14 +152,20 @@ function PreviousResults({ parent, version, checks, current }: {
             const from = parent.spec.properties.find((item) => item.id === id);
             const to = version.spec.properties.find((item) => item.id === id);
             const changed = from && to && (from.kind !== to.kind || !sameJson(from.predicate, to.predicate));
-            const verdict = (results: VerificationResult[], exists: boolean) => {
-              const result = results.find((item) => item.property_id === id);
-              return result ? <StatusBadge status={result.status} size="sm" /> : exists ? "Не проверено" : "Правила нет";
-            };
+            const previous = before.get(id);
+            const result = current.find(item => item.property_id === id);
             return <tr key={id}>
               <th scope="row">{to?.name ?? from?.name ?? id}{changed && ". Условие изменилось"}</th>
-              <td>{verdict(before, Boolean(from))}</td>
-              <td>{verdict(current, Boolean(to))}</td>
+              <td>{previous ? (
+                <button type="button" className="link-button" title={`Открыть отчёт версии ${parent.number}`}
+                  onClick={() => context.openLocation({
+                    modelId: parent.model_id, version: parent.number, view: "check",
+                    check: previous.runId, property: id, step: undefined,
+                  })}>
+                  <StatusBadge status={previous.result.status} size="sm" />
+                </button>
+              ) : from ? "Не проверено" : "Правила нет"}</td>
+              <td>{result ? <StatusBadge status={result.status} size="sm" unreliable={legacyConfigCollision(result, version)} /> : to ? "Вне запуска" : "Правила нет"}</td>
             </tr>;
           })}
         </tbody>
@@ -207,25 +244,27 @@ export function CheckView({ context }: WorkspaceViewProps) {
   }
 
   const run = selected?.run ?? null;
+  const legacy = new Set(ordered.filter(r => legacyConfigCollision(r, version)).map(r => r.property_id));
+  const archiveWarning = legacy.size
+    ? `В этом архиве трассы и журналы правил ${[...legacy].join(", ")} могли перепутаться из-за совпадения имён файлов.`
+    : undefined;
   const parent = context.versions.find((item) => item.id === version.parent_id);
   const active = run ? !isTerminal(run.state) : Boolean(selected && selected.results === null && selected.resultsError === null);
 
   return (
     <div className="view check-view">
       {listError}
-      {parent && <PreviousResults parent={parent} version={version} checks={core.workspace.checks} current={ordered} />}
+      {parent && <PreviousResults key={version.id} context={context} parent={parent} version={version} checks={core.workspace.checks} current={ordered} />}
       {checks.length > 1 && (
         <nav className="runs" aria-label="Проверки версии">
           {checks.map((check, index) => {
-            const summary = summarizeResults(boundResults(check, version.id, version.spec_hash).own);
+            const summary = checkSummary(check, version);
             const current = check.runId === selected?.runId;
             return (
               <button key={check.runId} type="button" className="run-chip" aria-pressed={current}
                 onClick={() => context.focusTrace({ checkRunId: check.runId, propertyId: "" })}>
                 <span>{when(check, demo, checks.length - index)}</span>
-                <span className={`run-chip__state tone--${check.run && !isTerminal(check.run.state) ? "pending" : summary.tone}`}>
-                  {check.run && !isTerminal(check.run.state) ? RUN_STATE[check.run.state] : summary.label}
-                </span>
+                <span className={`run-chip__state tone--${summary.tone}`}>{summary.label}</span>
               </button>
             );
           })}
@@ -276,9 +315,14 @@ export function CheckView({ context }: WorkspaceViewProps) {
             </p>
           )}
 
-          {selected.explanation && ordered.length > 0 && selected.explanation.state !== "ready" && (
+          {ordered.length > 0 && <CheckCoverage context={context} version={version} results={ordered} legacy={legacy} />}
+          {selected.explanation && ordered.length > 0 && !legacy.size && selected.explanation.state !== "ready" && (
             <div className="quiet" role="status">
-              {["queued", "running"].includes(selected.explanation.state) ? "Готовится объяснение" : <>
+              {selected.explanation.error_code === "CONNECTION_LOST" ? <>
+                Связь с объяснением прервана.
+                <button type="button" className="button button--small" disabled={selected.resultsLoading}
+                  onClick={() => core.workspace.fetchCheck(selected.runId)}>Переподключиться</button>
+              </> : ["queued", "running"].includes(selected.explanation.state) ? "Готовится объяснение" : <>
                 {selected.explanation.state === "not_requested" ? "Объяснение не запрошено" : `Объяснение недоступно: ${selected.explanation.error_code ?? selected.explanation.state}`}
                 {context.capabilities.explanations && context.api.retryExplanation && <button type="button" className="button button--small" onClick={() => void core.workspace.retryExplanation(selected.runId)}>Объяснить</button>}
               </>}
@@ -295,13 +339,13 @@ export function CheckView({ context }: WorkspaceViewProps) {
                       <button type="button" className="result-row" aria-pressed={r.property_id === result?.property_id}
                         onClick={() => context.focusTrace({ checkRunId: selected.runId, propertyId: r.property_id })}>
                         <span className="result-row__name">{property?.name ?? r.property_id}</span>
-                        <StatusBadge status={r.status} size="sm" />
+                        <StatusBadge status={r.status} size="sm" unreliable={legacy.has(r.property_id)} />
                       </button>
                     </li>
                   );
                 })}
               </ul>}
-          {result?.status === "PROPERTY_VIOLATED" && <div className="discussion-actions" role="group" aria-label="Обсудить контрпример в чате">
+          {result?.status === "PROPERTY_VIOLATED" && !legacy.has(result.property_id) && <div className="discussion-actions" role="group" aria-label="Обсудить контрпример в чате">
             <button type="button" className="button button--small" onClick={() => core.composeMessage(discussionPrompt(version, selected.runId, result, "cause"))}>Объяснить причину</button>
             <button type="button" className="button button--small" onClick={() => core.composeMessage(discussionPrompt(version, selected.runId, result, "correction"))}>Обсудить исправление</button>
           </div>}
@@ -318,6 +362,7 @@ export function CheckView({ context }: WorkspaceViewProps) {
                     result={result}
                     runId={selected.runId}
                     artifacts={selected.artifacts}
+                    archiveWarning={archiveWarning}
                     artifactsEnabled={Boolean(context.capabilities.artifacts && run?.state === "completed")}
                     selectedFile={selectedArtifact}
                     onSelectFile={setSelectedArtifact}
@@ -330,6 +375,7 @@ export function CheckView({ context }: WorkspaceViewProps) {
           {context.capabilities.artifacts && run?.state === "completed" && (
             <details className="artifacts">
               <summary>Файлы проверки</summary>
+              {archiveWarning && <p className="warn-text small" role="note">{archiveWarning}</p>}
               {selected.artifacts.loading && <QuietStatus busy>Загрузка списка</QuietStatus>}
               {selected.artifacts.error !== null && <p className="muted">{describeError(selected.artifacts.error)}</p>}
               {selected.artifacts.data && (

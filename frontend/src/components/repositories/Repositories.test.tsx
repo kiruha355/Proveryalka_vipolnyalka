@@ -44,6 +44,7 @@ const caps = {
 
 function repositoryApi() {
   return {
+    createSession: vi.fn<RepositoryApi["createSession"]>().mockResolvedValue({ session, snapshot }),
     list: vi.fn<RepositoryApi["list"]>().mockResolvedValue([snapshot]),
     get: vi.fn<RepositoryApi["get"]>().mockImplementation(async (_session, id) => id === snapshot.id ? snapshot : refreshed),
     import: vi.fn<RepositoryApi["import"]>().mockResolvedValue(snapshot),
@@ -69,7 +70,7 @@ function connectionsApi() {
 
 it("imports a private repository into a new chat once, reuses the key after a lost response, and reloads the selected snapshot", async () => {
   const repositories = repositoryApi();
-  repositories.import.mockRejectedValueOnce(new ApiError("network", "lost"));
+  repositories.createSession.mockRejectedValueOnce(new ApiError("network", "lost"));
   const createSession = vi.fn().mockResolvedValue(session);
   const empty = { session_id: session.id, status: "not_started", entries: [], analysis: null, requirements: [], questions: [],
     corrections: [], open_question_ids: [], pending: null, model: null, reply: null, round: null, max_rounds: null };
@@ -90,10 +91,10 @@ it("imports a private repository into a new chat once, reuses the key after a lo
   expect(await within(dialog).findByRole("alert")).toHaveTextContent("Репозиторий не загружен");
   fireEvent.click(within(dialog).getByRole("button", { name: "Повторить" }));
   expect(await screen.findByText(COMMIT)).toBeInTheDocument();
-  expect(createSession).toHaveBeenCalledTimes(1);
-  expect(repositories.import.mock.calls).toEqual([
-    [session.id, { remote_url: REMOTE, ref: "develop", credential_ref: connection.id }, expect.any(String), expect.any(AbortSignal)],
-    [session.id, { remote_url: REMOTE, ref: "develop", credential_ref: connection.id }, repositories.import.mock.calls[0]![2], expect.any(AbortSignal)],
+  expect(createSession).not.toHaveBeenCalled();
+  expect(repositories.createSession.mock.calls).toEqual([
+    [{ remote_url: REMOTE, ref: "develop", credential_ref: connection.id }, expect.any(String), expect.any(AbortSignal)],
+    [{ remote_url: REMOTE, ref: "develop", credential_ref: connection.id }, repositories.createSession.mock.calls[0]![1], expect.any(AbortSignal)],
   ]);
   expect(parseRoute(window.location.hash)).toMatchObject({ sessionId: session.id, snapshotId: snapshot.id });
   unmount();
@@ -105,13 +106,9 @@ it("imports a private repository into a new chat once, reuses the key after a lo
 
 it("gives the corrected repository its own chat after a failed import", async () => {
   const repositories = repositoryApi();
-  repositories.import.mockRejectedValueOnce(new ApiError("http", "denied", { status: 403, code: "REPOSITORY_ACCESS_REQUIRED" }));
-  const failed = { ...session, id: "failed-session" };
-  const api = Object.assign(new DemoApi(), {
-    createSession: vi.fn().mockResolvedValueOnce(failed).mockResolvedValueOnce(session), deleteSession: vi.fn().mockResolvedValue(undefined),
-  });
+  repositories.createSession.mockRejectedValueOnce(new ApiError("http", "denied", { status: 403, code: "REPOSITORY_ACCESS_REQUIRED" }));
   const onImported = vi.fn();
-  render(<NewRepository api={api} repositories={repositories} disabled={false} onImported={onImported} />);
+  render(<NewRepository repositories={repositories} disabled={false} onImported={onImported} />);
   fireEvent.click(screen.getByRole("button", { name: "Подключить репозиторий" }));
   fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: "https://github.com/team/closed" } });
   fireEvent.click(screen.getByRole("button", { name: "Загрузить снимок" }));
@@ -119,8 +116,7 @@ it("gives the corrected repository its own chat after a failed import", async ()
   fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
   fireEvent.click(screen.getByRole("button", { name: "Загрузить снимок" }));
   await waitFor(() => expect(onImported).toHaveBeenCalledWith(session, snapshot.id));
-  expect(api.createSession).toHaveBeenCalledTimes(2);
-  expect(api.deleteSession).toHaveBeenCalledExactlyOnceWith(failed.id);
+  expect(repositories.createSession.mock.calls[1]![1]).not.toBe(repositories.createSession.mock.calls[0]![1]);
 });
 
 it("clears the token before the server responds and supports access check and revoke", async () => {

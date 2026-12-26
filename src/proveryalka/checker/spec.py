@@ -1,16 +1,35 @@
+from collections import Counter
 from dataclasses import dataclass, field
 
 from ..behavior.contracts import BooleanDomain, IntegerDomain
 from ..behavior.review import variables_of
-from .tla import bounded_name, compile_expression, literal, property_name, transition_name, variable_name
-
+from .tla import (
+    bounded_name,
+    compile_expression,
+    literal,
+    property_name,
+    transition_name,
+    variable_name,
+)
 
 MODULE = "Spec"
 TYPE_OK = "TypeOK"
 LIMIT_STATES = "LimitStates"
 LIMIT_DEPTH = "LimitDepth"
-# Меняется при любом изменении перевода модели в TLA+; входит в ключ кэша.
-COMPILER_VERSION = "2"
+# Версия входит в ключ кэша. До v3 свойства могли прочитать чужой конфиг при совпадении имён без учёта регистра.
+COMPILER_VERSION = "3"
+
+
+def property_file_stems(model):
+    """Различаем пути на томах без учёта регистра даже при частичной проверке."""
+    counts = Counter()
+    stems = {}
+    for prop in model.properties:
+        key = prop.id.casefold()
+        counts[key] += 1
+        # В ID нет дефиса, поэтому суффикс не может совпасть с другим ID.
+        stems[prop.id] = prop.id if counts[key] == 1 else f"{prop.id}-{counts[key]}"
+    return stems
 
 
 @dataclass(frozen=True)

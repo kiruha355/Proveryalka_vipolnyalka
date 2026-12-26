@@ -1,5 +1,5 @@
 import { Panel } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   BehavioralModel,
   ModelVersion,
@@ -32,6 +32,7 @@ import {
 import type { DraftAction, ModelChange } from "../draft";
 import {
   deleteGraphDraft,
+  type GraphDraft,
   loadGraphDraft,
   loadTransitionForm,
   saveGraphDraft,
@@ -61,7 +62,7 @@ export type StateGraphWorkspaceProps = {
   /** Версии одной модели (GET /api/models/{id}/versions). */
   versions: ModelVersion[];
   selectedVersionId: string | null;
-  onSelectVersion: (versionId: string) => void;
+  onSelectVersion: (versionId: string, created?: ModelVersion) => void;
   /**
    * Результаты проверки (GET /api/checks/{run_id}).results. Могут относиться к любой
    * версии: трасса показывается только на версии с тем же version_id и spec_hash.
@@ -74,6 +75,7 @@ export type StateGraphWorkspaceProps = {
   versionsPort?: ModelVersionsPort | null;
   /** Ключ для сохранения несохранённого черновика при размонтировании (api/session/version/hash). */
   draftStorageKey?: string | null;
+  onDraftChange?: (spec: BehavioralModel | null, formOpen?: boolean) => void;
   readOnlyReason?: string;
   onVersionCreated?: (version: ModelVersion) => void;
   onRequirementSelect?: (requirementId: string) => void;
@@ -87,7 +89,7 @@ export type StateGraphWorkspaceProps = {
   onTraceStepChange?: (index: number) => void;
   /** Внутри рабочей области ядра версия выбирается в её заголовке. */
   showVersionPicker?: boolean;
-  /** Статус свойства ядро показывает своим StatusBadge. */
+  /** Показать название и результат правила построенной трассы. */
   showStatus?: boolean;
   /**
    * full — свой инспектор этапов, переходов и шага трассы; edit-only — только формы
@@ -100,11 +102,13 @@ export type StateGraphWorkspaceProps = {
   className?: string;
 };
 
-type Draft = { base: ModelVersion; spec: BehavioralModel; revision: number };
 type SaveState =
   | { phase: "idle" }
   | { phase: "saving" }
   | { phase: "error"; title: string; details: string[] };
+
+// При возврате на граф до ответа POST показываем ту же отправку.
+const pendingSaves = new Map<string, Promise<ModelVersion>>();
 
 function changeText(change: ModelChange): string {
   switch (change.kind) {
@@ -166,6 +170,7 @@ export function StateGraphWorkspace({
   onPropertyChange,
   versionsPort = null,
   draftStorageKey = null,
+  onDraftChange,
   readOnlyReason = "Создание версий не подключено",
   onVersionCreated,
   onRequirementSelect,
@@ -188,55 +193,54 @@ export function StateGraphWorkspace({
     () => version ? computeSpecHash(version.spec) !== version.spec_hash : false,
     [version],
   );
-  const [draft, setDraft] = useState<Draft | null>(() =>
+  const [storedDraft, setDraft] = useState<GraphDraft | null>(() =>
     hasPort && !hashMismatch
       ? loadGraphDraft(draftStorageKey, version)
       : null,
   );
+  const draft = storedDraft?.base.id === version?.id ? storedDraft : null;
+  const draftSpec = draft?.spec;
+  const baseSpec = draft?.base.spec;
   const [save, setSave] = useState<SaveState>({ phase: "idle" });
   const [draftError, setDraftError] = useState<string | null>(null);
   const [localSelection, setLocalSelection] = useState<GraphSelection | null>(
     focus,
   );
-  const selection =
-    selectionProp !== undefined ? selectionProp : localSelection;
   const [editingTransition, setEditingTransition] = useState<string | null>(
-    () => loadTransitionForm(draftStorageKey, draft?.revision)?.transitionId ?? null,
+    () => draft?.pendingTransition ?? loadTransitionForm(draftStorageKey, draft?.revision)?.transitionId ?? null,
   );
   const [view, setView] = useState<"graph" | "table">("graph");
   const [positionsByKey, setPositionsByKey] = useState<
     Record<string, Record<string, { x: number; y: number }>>
   >({});
   const [localTraceIndex, setLocalTraceIndex] = useState(0);
-  const [newStage, setNewStage] = useState("");
-  const [newTransitionId, setNewTransitionId] = useState("");
   const saveController = useRef<AbortController | null>(null);
+  const workspace = useRef<HTMLDivElement>(null);
+  const focusOnClose = useRef(false);
+  const sourceNode = useRef<string | null>(null);
 
-  useEffect(() => () => saveController.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (!editingTransition && focusOnClose.current) {
+      focusOnClose.current = false;
+      const root = workspace.current;
+      (root?.querySelector<HTMLElement>(".pv-edit-entry button, .pv-inline-form input, .pv-inspector .pv-button")
+        ?? root?.querySelector<HTMLElement>(".pv-draftbar button"))?.focus();
+    }
+  }, [editingTransition]);
 
-  const spec = draft?.spec ?? version?.spec ?? null;
+  const spec = draftSpec ?? version?.spec ?? null;
   const reach = useMemo(() => (spec ? exploreModel(spec) : null), [spec]);
   const idle = useMemo(
     () => (spec && reach ? idleActions(spec, reach) : []),
     [spec, reach],
   );
 
-  const [projectionIds, setProjectionIds] = useState<string[]>(() =>
-    spec ? defaultProjection(spec, maxNodes, reach) : [],
+  // null — выбрать по модели, [] — явный выбор «Все состояния».
+  const [chosenProjection, setProjection] = useState<string[] | null>(draft?.entry?.projection ?? null);
+  const projectionIds = useMemo(
+    () => chosenProjection ?? (spec ? defaultProjection(spec, maxNodes, reach) : []),
+    [chosenProjection, spec, maxNodes, reach],
   );
-  const variableSignature =
-    spec?.variables.map((variable) => variable.id).join("|") ?? "";
-  useEffect(() => {
-    if (!spec) return;
-    setProjectionIds((current) => {
-      const valid = current.filter((id) =>
-        spec.variables.some((variable) => variable.id === id),
-      );
-      return valid.length > 0 ? valid : defaultProjection(spec, maxNodes, reach);
-    });
-    // Пересчитываем только при смене набора переменных, а не при каждой правке.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [variableSignature, maxNodes]);
 
   const setSelection = useCallback(
     (next: GraphSelection | null) => {
@@ -246,21 +250,31 @@ export function StateGraphWorkspace({
     [onSelectionChange],
   );
 
-  useEffect(() => {
-    saveController.current?.abort();
+  const resumeEntry = (entry: NonNullable<GraphDraft["entry"]>) => {
+    setProjection(entry.projection);
+    setSelection(entry.nodeId ? { kind: "node", nodeId: entry.nodeId } : null);
+  };
+
+  useLayoutEffect(() => {
     const restored =
       hasPort && !hashMismatch
         ? loadGraphDraft(draftStorageKey, version)
         : null;
     setDraft(restored);
     setSave({ phase: "idle" });
+    const pending = draftStorageKey && pendingSaves.get(draftStorageKey);
+    if (restored && pending) void followSave(pending, new AbortController());
     setDraftError(null);
     setLocalSelection(focus);
-    setEditingTransition(loadTransitionForm(draftStorageKey, restored?.revision)?.transitionId ?? null);
+    sourceNode.current = null;
+    setEditingTransition(restored?.pendingTransition ?? loadTransitionForm(draftStorageKey, restored?.revision)?.transitionId ?? null);
+    if (restored?.entry) resumeEntry(restored.entry);
+    else setProjection(null);
     setLocalTraceIndex(0);
+    return () => saveController.current?.abort();
     // focus применяется при смене версии и при его собственном изменении (эффект ниже).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVersionId, draftStorageKey, hasPort, hashMismatch]);
+  }, [selectedVersionId, version?.id, draftStorageKey, hasPort, hashMismatch]);
 
   useEffect(() => {
     if (focus) setLocalSelection(focus);
@@ -278,13 +292,27 @@ export function StateGraphWorkspace({
       if (!spec) return null;
       // В черновике нужны и недостижимые этапы: к ним ещё добавляют действия.
       const full = projectModel(spec, projectionIds, maxNodes);
-      return reach && !(draft && full.ok)
+      return reach && !(draftSpec && full.ok)
         ? projectReachable(spec, projectionIds, reach, maxNodes)
         : full;
     },
-    [spec, projectionIds, maxNodes, reach, draft],
+    [spec, projectionIds, maxNodes, reach, draftSpec],
   );
   const projection = projectionResult?.ok ? projectionResult.projection : null;
+  const singleEnum =
+    projection?.variables.length === 1 && projection.variables[0]!.domain.kind === "enum"
+      ? projection.variables[0]!
+      : null;
+  const selection = selectionProp !== undefined ? selectionProp : localSelection;
+  const entry = draft?.entry;
+  // Ввод принадлежит исходному узлу и проекции.
+  const entryVisible = entry && !editingTransition && entry.projection.join("|") === projectionKey &&
+    (entry.nodeId ? selection?.kind === "node" && selection.nodeId === entry.nodeId : !selection);
+  const formOpen = Boolean(draftSpec && (editingTransition || entryVisible));
+  useLayoutEffect(() => {
+    onDraftChange?.(draftSpec ?? null, formOpen);
+    return () => onDraftChange?.(null);
+  }, [draftSpec, formOpen, onDraftChange]);
   const layout = useMemo(
     () => (projection ? layoutProjection(projection) : null),
     [projection],
@@ -342,12 +370,12 @@ export function StateGraphWorkspace({
 
   const editable = Boolean(versionsPort) && version !== null && !hashMismatch;
   const changes = useMemo(
-    () => (draft ? diffModels(draft.base.spec, draft.spec) : []),
-    [draft],
+    () => (draftSpec && baseSpec ? diffModels(baseSpec, draftSpec) : []),
+    [draftSpec, baseSpec],
   );
   const issues = useMemo(
-    () => (draft ? validateModel(draft.spec) : []),
-    [draft],
+    () => (draftSpec ? validateModel(draftSpec) : []),
+    [draftSpec],
   );
 
   const startDraft = () => {
@@ -359,6 +387,7 @@ export function StateGraphWorkspace({
     setDraftError(null);
   };
   const discardDraft = () => {
+    if (save.phase === "saving") return;
     saveController.current?.abort();
     deleteGraphDraft(draftStorageKey);
     setDraft(null);
@@ -366,11 +395,23 @@ export function StateGraphWorkspace({
     setSave({ phase: "idle" });
     setDraftError(null);
   };
+  const editEntry = (value: string, nodeId?: string) => {
+    if (!draft || save.phase === "saving") return;
+    const entry = value.trim() ? { value, nodeId, projection: projectionIds } : undefined;
+    const next = { ...draft, entry };
+    saveGraphDraft(draftStorageKey, next);
+    setDraft(next);
+    setDraftError(null);
+  };
   const apply = (actions: DraftAction[]) => {
-    if (!draft) return;
+    if (!draft || save.phase === "saving") return;
     try {
       const next = actions.reduce(applyDraftAction, draft.spec);
-      const nextDraft = { ...draft, spec: next, revision: draft.revision + 1 };
+      const pendingTransition = actions.find((action) => action.type === "add_transition")?.transition.id;
+      const nextDraft = {
+        ...draft, spec: next, revision: draft.revision + 1, pendingTransition,
+        entry: entryVisible ? undefined : entry,
+      };
       saveGraphDraft(draftStorageKey, nextDraft);
       setDraft(nextDraft);
       setDraftError(null);
@@ -383,55 +424,64 @@ export function StateGraphWorkspace({
     }
   };
 
-  const createVersion = async () => {
-    if (!draft || !versionsPort || issues.length > 0 || changes.length === 0)
-      return;
-    const controller = new AbortController();
+  async function followSave(request: Promise<ModelVersion>, controller: AbortController) {
     saveController.current = controller;
     setSave({ phase: "saving" });
     try {
-      const created = await versionsPort.createVersion(
-        draft.base.model_id,
-        versionCreateBody(draft.base, draft.spec),
-        draftIdempotencyKey(draft.base.id, draft.spec),
-        controller.signal,
-      );
+      const created = await request;
       if (controller.signal.aborted) return;
-      if (
-        created.parent_id !== draft.base.id ||
-        created.model_id !== draft.base.model_id ||
-        created.spec_hash !== computeSpecHash(draft.spec) ||
-        computeSpecHash(created.spec) !== created.spec_hash
-      ) {
+      setDraft(loadGraphDraft(draftStorageKey, version));
+      setEditingTransition(null);
+      setSave({ phase: "idle" });
+      onVersionCreated?.(created);
+      onSelectVersion(created.id, created);
+    } catch (error) {
+      if (!controller.signal.aborted) setSave({ phase: "error", ...describeApiError(error) });
+    } finally {
+      if (draftStorageKey && pendingSaves.get(draftStorageKey) === request)
+        pendingSaves.delete(draftStorageKey);
+    }
+  }
+
+  const createVersion = () => {
+    if (!draft || editingTransition || entry || !versionsPort || issues.length > 0 ||
+        changes.length === 0 || save.phase === "saving") return;
+    const controller = new AbortController();
+    const request = versionsPort.createVersion(
+      draft.base.model_id,
+      versionCreateBody(draft.base, draft.spec),
+      draftIdempotencyKey(draft.base.id, draft.spec),
+      controller.signal,
+    ).then((created) => {
+      if (created.parent_id !== draft.base.id || created.model_id !== draft.base.model_id) {
         throw new ApiError(
           0,
           "UNEXPECTED_PARENT",
           `Сервер создал версию ${created.number} от другой родительской версии`,
         );
       }
-      deleteGraphDraft(draftStorageKey);
-      setDraft(null);
-      setEditingTransition(null);
-      setSave({ phase: "idle" });
-      onVersionCreated?.(created);
-      onSelectVersion(created.id);
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      setSave({ phase: "error", ...describeApiError(error) });
-    }
+      if (created.spec_hash !== computeSpecHash(draft.spec) || computeSpecHash(created.spec) !== created.spec_hash) {
+        throw new ApiError(0, "UNEXPECTED_SPEC", `Версия ${created.number} не совпадает с отправленным черновиком`);
+      }
+      deleteGraphDraft(draftStorageKey, draft);
+      return created;
+    });
+    if (draftStorageKey) pendingSaves.set(draftStorageKey, request);
+    void followSave(request, controller);
   };
 
   const closeTransitionEditor = useCallback(() => {
+    focusOnClose.current = true;
     setEditingTransition(null);
     saveTransitionForm(draftStorageKey, null);
   }, [draftStorageKey]);
 
   const select = useCallback(
     (next: GraphSelection | null) => {
+      if (editingTransition) return;
       setSelection(next);
-      if (next?.kind !== "transition") closeTransitionEditor();
     },
-    [setSelection, closeTransitionEditor],
+    [setSelection, editingTransition],
   );
 
   if (versions.length === 0 || !version || !spec) {
@@ -445,18 +495,9 @@ export function StateGraphWorkspace({
     );
   }
 
-  const selectedTransition =
-    selection?.kind === "transition"
-      ? (spec.transitions.find(
-          (transition) => transition.id === selection.transitionId,
-        ) ?? null)
-      : null;
-  const singleEnum =
-    projection &&
-    projection.variables.length === 1 &&
-    projection.variables[0]!.domain.kind === "enum"
-      ? projection.variables[0]!
-      : null;
+  // После обновления страницы у хоста ещё нет выбора, но открытая форма уже восстановлена.
+  const selectedId = editingTransition ?? (selection?.kind === "transition" ? selection.transitionId : null);
+  const selectedTransition = spec.transitions.find((transition) => transition.id === selectedId);
   const traceSteps = trace?.analysis.steps.length ?? 0;
   const traceProperty = traceResult
     ? spec.properties.find(
@@ -507,13 +548,17 @@ export function StateGraphWorkspace({
     ) {
       return (
         <TransitionEditor
-          key={`${selectedTransition.id}:${draft.revision}`}
+          key={`${draft.base.id}:${selectedTransition.id}:${draft.revision}`}
           spec={draft.spec}
           transition={selectedTransition}
           draftKey={draftStorageKey}
           revision={draft.revision}
           onApply={(actions) => {
-            if (apply(actions)) closeTransitionEditor();
+            if (!apply(actions)) return;
+            closeTransitionEditor();
+            if (selection?.kind !== "transition" || selection.transitionId !== selectedTransition.id) {
+              setSelection({ kind: "transition", transitionId: selectedTransition.id, edgeId: null });
+            }
           }}
           onRemove={() => {
             if (
@@ -528,7 +573,15 @@ export function StateGraphWorkspace({
               closeTransitionEditor();
             }
           }}
-          onClose={closeTransitionEditor}
+          onClose={() => {
+            if (draft.pendingTransition) {
+              apply([{ type: "remove_transition", transitionId: draft.pendingTransition }]);
+              setSelection(sourceNode.current ? { kind: "node", nodeId: sourceNode.current } : null);
+            } else if (selection?.kind !== "transition") {
+              setSelection({ kind: "transition", transitionId: selectedTransition.id, edgeId: null });
+            }
+            closeTransitionEditor();
+          }}
         />
       );
     }
@@ -545,6 +598,7 @@ export function StateGraphWorkspace({
           <button
             type="button"
             className="pv-button"
+            disabled={save.phase === "saving"}
             onClick={() => setEditingTransition(selectedTransition.id)}
           >
             <PencilIcon /> Изменить условие и результат
@@ -562,7 +616,7 @@ export function StateGraphWorkspace({
           trace={trace?.analysis ?? null}
           onClose={() => select(null)}
           onEdit={
-            draft
+            draft && save.phase !== "saving"
               ? () => setEditingTransition(selectedTransition.id)
               : undefined
           }
@@ -591,7 +645,7 @@ export function StateGraphWorkspace({
           onSelect={select}
           onClose={() => select(null)}
           editSlot={
-            draft && node && !node.outOfDomain ? (
+            draft && node && !node.outOfDomain && (!entry || entryVisible) ? (
               <div className="pv-edit-slot">
                 <form
                   className="pv-inline-form"
@@ -609,7 +663,7 @@ export function StateGraphWorkspace({
                       node.values,
                       requirement,
                     );
-                    const id = newTransitionId.trim() || template.id;
+                    const id = entry?.value.trim() || template.id;
                     if (
                       apply([
                         {
@@ -622,7 +676,7 @@ export function StateGraphWorkspace({
                         },
                       ])
                     ) {
-                      setNewTransitionId("");
+                      sourceNode.current = node.id;
                       setSelection({
                         kind: "transition",
                         transitionId: id,
@@ -636,16 +690,17 @@ export function StateGraphWorkspace({
                     <span>Новый переход отсюда, ID</span>
                     <input
                       className="pv-mono"
-                      value={newTransitionId}
+                      disabled={save.phase === "saving"}
+                      value={entry?.value ?? ""}
                       placeholder={
                         transitionTemplate(draft.spec, node.values, "R").id
                       }
                       onChange={(event) =>
-                        setNewTransitionId(event.target.value)
+                        editEntry(event.target.value, node.id)
                       }
                     />
                   </label>
-                  <button type="submit" className="pv-button">
+                  <button type="submit" className="pv-button" disabled={save.phase === "saving"}>
                     Добавить
                   </button>
                 </form>
@@ -653,7 +708,7 @@ export function StateGraphWorkspace({
                   <button
                     type="button"
                     className="pv-button pv-button--danger"
-                    disabled={usages.length > 0}
+                    disabled={usages.length > 0 || Boolean(entry) || save.phase === "saving"}
                     title={
                       usages.length > 0
                         ? `Используется: ${usages.join(", ")}`
@@ -687,36 +742,32 @@ export function StateGraphWorkspace({
         />
       );
     }
-    if (draft && singleEnum) {
+    if (draft && singleEnum && (!entry || entryVisible)) {
       return (
         <section className="pv-inspector__card" aria-label="Новый этап">
           <form
             className="pv-inline-form"
             onSubmit={(event) => {
               event.preventDefault();
-              if (
-                apply([
-                  {
-                    type: "add_enum_value",
-                    variableId: singleEnum.id,
-                    value: newStage.trim(),
-                  },
-                ])
-              )
-                setNewStage("");
+              apply([{
+                type: "add_enum_value",
+                variableId: singleEnum.id,
+                value: entry?.value.trim() ?? "",
+              }]);
             }}
           >
             <label>
               <span>Новый этап ({singleEnum.id})</span>
               <input
-                value={newStage}
-                onChange={(event) => setNewStage(event.target.value)}
+                disabled={save.phase === "saving"}
+                value={entry?.value ?? ""}
+                onChange={(event) => editEntry(event.target.value)}
               />
             </label>
             <button
               type="submit"
               className="pv-button"
-              disabled={!newStage.trim()}
+              disabled={!entry?.value.trim()}
             >
               Добавить
             </button>
@@ -743,6 +794,7 @@ export function StateGraphWorkspace({
 
   return (
     <div
+      ref={workspace}
       className={cx(
         "pv-root",
         "pv-workspace",
@@ -801,10 +853,10 @@ export function StateGraphWorkspace({
                     checked={checked}
                     disabled={!candidate.allowed && !checked}
                     onChange={() =>
-                      setProjectionIds((current) =>
+                      setProjection(
                         checked
-                          ? current.filter((id) => id !== candidate.variable.id)
-                          : [...current, candidate.variable.id],
+                          ? projectionIds.filter((id) => id !== candidate.variable.id)
+                          : [...projectionIds, candidate.variable.id],
                       )
                     }
                   />
@@ -816,9 +868,7 @@ export function StateGraphWorkspace({
             <button
               type="button"
               className="pv-button pv-button--quiet"
-              onClick={() =>
-                setProjectionIds(defaultProjection(spec, maxNodes, reach))
-              }
+              onClick={() => setProjection(null)}
             >
               По умолчанию
             </button>
@@ -926,7 +976,7 @@ export function StateGraphWorkspace({
             </details>
           )}
           <span className="pv-toolbar__spacer" />
-          <button type="button" className="pv-button" onClick={discardDraft}>
+          <button type="button" className="pv-button" disabled={save.phase === "saving"} onClick={discardDraft}>
             Отменить правки
           </button>
           <button
@@ -934,6 +984,8 @@ export function StateGraphWorkspace({
             className="pv-button pv-button--primary"
             onClick={createVersion}
             disabled={
+              isEditingTransition ||
+              Boolean(entry) ||
               save.phase === "saving" ||
               issues.length > 0 ||
               changes.length === 0
@@ -941,6 +993,20 @@ export function StateGraphWorkspace({
           >
             {save.phase === "saving" ? "Создаётся…" : "Создать версию"}
           </button>
+          {isEditingTransition && (
+            <span className="pv-draftbar__hint">Примените правку перехода или закройте форму, чтобы создать версию.</span>
+          )}
+          {entryVisible && (
+            <span className="pv-draftbar__hint">Добавьте {entry.nodeId ? "переход" : "этап"} или очистите поле перед созданием версии.</span>
+          )}
+          {entry && !entryVisible && !isEditingTransition && (
+            <button type="button" className="pv-link-button" onClick={() => {
+              resumeEntry(entry);
+              requestAnimationFrame(() => workspace.current?.querySelector<HTMLInputElement>(".pv-inline-form input")?.focus());
+            }}>
+              Вернуться к вводу {entry.nodeId ? "перехода" : "этапа"}
+            </button>
+          )}
         </div>
       )}
 
@@ -1078,7 +1144,7 @@ export function StateGraphWorkspace({
         <div className="pv-idle" role="note">
           {idle.map(({ transition, missing }) => (
             <p key={transition.id}>
-              Действие «{transition.name}» никогда не выполняется, поэтому его нет на схеме.
+              Действие «{transition.name}» никогда не выполняется.
               {missing.length > 0 &&
                 ` Не наступает условие ${missing.map((part) => `«${readableCondition(spec, part)}»`).join(", ")}.`}
             </p>

@@ -1,6 +1,6 @@
 import { ApiError } from "./errors";
-import { expect, expectList, isRun, isObject } from "./guards";
-import type { Run, Source, SourceRef } from "./types";
+import { expect, expectList, isRun, isObject, isSession } from "./guards";
+import type { Run, Session, Source, SourceRef } from "./types";
 
 export interface RepositoryFile {
   path: string;
@@ -63,6 +63,7 @@ export interface RepositoryContextSummary {
   source_id: string;
   size_bytes: number;
   ranges: RepositoryRange[];
+  query?: string;
 }
 
 interface RepositoryContext {
@@ -103,6 +104,7 @@ export interface GitConnectionInput {
 }
 
 export interface RepositoryApi {
+  createSession(body: RepositoryImport, key: string, signal?: AbortSignal): Promise<{ session: Session; snapshot: RepositorySnapshot }>;
   branches?(body: { remote_url: string; credential_ref?: string; page: number }, signal?: AbortSignal): Promise<RepositoryBranches>;
   list(session: string, signal?: AbortSignal): Promise<RepositorySnapshot[]>;
   get(session: string, snapshot: string, signal?: AbortSignal): Promise<RepositorySnapshot>;
@@ -145,7 +147,8 @@ const isPlan = (v: unknown): v is RepositoryPlan =>
   && Array.isArray(v.selection.files) && v.selection.files.every(isRange)
   && integer(v.indexed_file_count) && integer(v.selected_line_count) && (v.coverage === "complete" || v.coverage === "partial");
 const isSummary = (v: unknown): v is RepositoryContextSummary =>
-  isObject(v) && string(v.source_id) && integer(v.size_bytes) && Array.isArray(v.ranges) && v.ranges.every(isRange);
+  isObject(v) && string(v.source_id) && integer(v.size_bytes) && Array.isArray(v.ranges) && v.ranges.every(isRange)
+  && (v.query === undefined || string(v.query));
 const isContext = (v: unknown): v is RepositoryContext =>
   isObject(v) && string(v.snapshot_id) && string(v.commit_sha)
   && Array.isArray(v.excerpts) && v.excerpts.every(e => isObject(e) && isRange(e) && string(e.text))
@@ -166,6 +169,14 @@ const snapshotPath = (session: string, snapshot: string) => `${collection(sessio
 
 export function repositoryHttp(request: Request): RepositoryApi {
   return {
+    async createSession(body, key, signal) {
+      const result = await request("POST", "/api/sessions/from-repository", { body, key, signal });
+      if (!isObject(result) || !isSession(result.session) || !isSnapshot(result.snapshot)
+          || result.snapshot.session_id !== result.session.id) {
+        throw new ApiError("malformed", "Чат со снимком репозитория");
+      }
+      return { session: result.session, snapshot: result.snapshot };
+    },
     async branches(body, signal) {
       return expect(await request("POST", "/api/repositories/branches", { body, signal }), isBranches, "Ветки репозитория");
     },

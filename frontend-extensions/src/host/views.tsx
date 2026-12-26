@@ -25,7 +25,6 @@ export function normalizeVersion(version: HostModelVersion): ModelVersion {
   return { ...version, spec: normalizeSpec(version.spec) };
 }
 import {
-  cachedManifest,
   manifestForVersion,
   implementationLinks,
   projectFilesSource,
@@ -40,15 +39,15 @@ export const FILES_VIEW_ID = "files";
 function hostVersionsPort(
   context: HostWorkspaceContext,
 ): ModelVersionsPort | null {
-  const create =
-    context.createVersion ?? context.api.createVersion?.bind(context.api);
-  if (!create) return null;
+  if (!context.createVersion && !context.api.createVersion) return null;
   return {
     async listVersions() {
       return context.versions.map(normalizeVersion);
     },
-    createVersion: async (modelId, body, key) =>
-      normalizeVersion(await create(modelId, body, key)),
+    // Активный граф выбирает версию после сверки ответа с отправленным черновиком.
+    createVersion: async (modelId, body, key, signal) => normalizeVersion(context.createVersion
+      ? await context.createVersion(modelId, body, key, false)
+      : await context.api.createVersion!(modelId, body, key, signal)),
   };
 }
 
@@ -71,20 +70,16 @@ export function DiagramView({ context }: HostViewProps) {
   } | null>(null);
   const [localNode, setLocalNode] = useState<string | null>(null);
 
-  // Трасса: выбранная в ядре; иначе первое нарушение последней проверки этой версии.
-  const latest =
-    [...context.checks]
-      .reverse()
-      .find(
-        (check) =>
-          check.versionId === version?.id &&
-          check.results &&
-          check.results.length > 0,
-      ) ?? null;
-  const results = context.trace
-    ? [context.trace.result]
-    : (latest?.results ?? []);
-  const autoResult = context.trace ? null : pickTraceResult(results);
+  // Выбранный отчёт может быть историческим. Остальные свойства остаются доступны.
+  const latest = new Map(context.propertyResults);
+  const activeTrace = context.trace?.result.trace.length ? context.trace : null;
+  if (activeTrace) {
+    const { result, check } = activeTrace;
+    latest.set(result.property_id, { runId: check.runId, result });
+  }
+  const results = Array.from(latest.values(), ({ result }) => result);
+  const autoResult = activeTrace ? null : pickTraceResult(results);
+  const autoRun = autoResult && latest.get(autoResult.property_id)?.runId;
 
   const element = context.selection.element;
   const selection: GraphSelection | null = useMemo(() => {
@@ -130,20 +125,20 @@ export function DiagramView({ context }: HostViewProps) {
 
   const onTraceStepChange = useCallback(
     (index: number) => {
-      if (context.trace) context.setTraceStep(index);
-      else if (latest && autoResult)
+      if (activeTrace) context.setTraceStep(index);
+      else if (autoRun && autoResult)
         context.focusTrace({
-          checkRunId: latest.runId,
+          checkRunId: autoRun,
           propertyId: autoResult.property_id,
           step: index,
         });
     },
-    [context, latest, autoResult],
+    [context, activeTrace, autoRun, autoResult],
   );
 
   const port = useMemo(() => hostVersionsPort(context), [context]);
   const draftStorageKey = version
-    ? JSON.stringify([context.api.id, context.session?.id ?? version.session_id, version.id, version.spec_hash])
+    ? JSON.stringify([context.api.id, context.api.ownerId, context.session?.id ?? version.session_id, version.id, version.spec_hash])
     : null;
   if (!version) return null;
   return (
@@ -152,23 +147,20 @@ export function DiagramView({ context }: HostViewProps) {
       selectedVersionId={version.id}
       onSelectVersion={context.selectVersion}
       results={results}
-      propertyId={context.trace?.result.property_id ?? null}
-      onPropertyChange={(propertyId) =>
-        latest && context.focusTrace({ checkRunId: latest.runId, propertyId })
-      }
+      propertyId={activeTrace?.result.property_id ?? null}
+      onPropertyChange={(propertyId) => {
+        const run = latest.get(propertyId);
+        if (run) context.focusTrace({ checkRunId: run.runId, propertyId });
+      }}
       versionsPort={port}
       draftStorageKey={draftStorageKey}
+      onDraftChange={context.setGraphDraft}
       readOnlyReason="Создание версий не подключено в этом клиенте"
-      onVersionCreated={(created) => {
-        // context.createVersion обновляет список и выбирает версию сам; api.createVersion — нет.
-        if (!context.createVersion) context.selectVersion(created.id);
-      }}
       selection={selection}
       onSelectionChange={onSelectionChange}
-      traceStep={context.trace ? context.trace.step : undefined}
+      traceStep={activeTrace?.step}
       onTraceStepChange={onTraceStepChange}
       showVersionPicker={false}
-      showStatus={false}
       inspector="edit-only"
       onProjectionChange={setProjection}
     />
@@ -204,9 +196,7 @@ export function FilesView({ context }: HostViewProps) {
         context.select(ruleToElement(ref));
         if (ref.kind === "transition") context.openView(DIAGRAM_VIEW_ID);
       }}
-      onManifestLoaded={(manifest) =>
-        rememberManifest({ projectId: manifest.generation_id }, manifest)
-      }
+      onManifestLoaded={rememberManifest}
     />
   );
 }
@@ -236,7 +226,6 @@ export function IdleSection({ context }: HostViewProps) {
 /** Секция инспектора «Где реализовано»: строки сгенерированного проекта для элемента модели. */
 export function ImplementationSection({ context }: HostViewProps) {
   const element = context.selection.element;
-  const source = projectFilesSource();
   const manifest = context.version
     ? manifestForVersion(context.version.id, context.version.spec_hash)
     : null;

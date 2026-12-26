@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import time
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Protocol
@@ -15,6 +17,8 @@ from ..processes import process_options, terminate
 
 CODING_LABEL = "proveryalka.coding.sandbox"
 SANDBOX_USER = "10001:10001"
+STDIO_RESPONSE_LIMIT = 8 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,7 @@ class StackProfile:
 
 STACK_PROFILES = {
     "python": StackProfile("python"),
+    "python2": StackProfile("python2"),
     "node": StackProfile("node", memory_mb=2048),
     "go": StackProfile("go", memory_mb=2048, cpus=2, pids_limit=384, tmpfs_mb=512),
     "java": StackProfile("java", memory_mb=3072, cpus=2, pids_limit=512, tmpfs_mb=512),
@@ -44,6 +49,7 @@ STACK_PROFILES = {
 
 FALLBACK_OFFICIAL_IMAGES: dict[str, tuple[str, ...]] = {
     "python": ("python:3.12-slim", "python:3.13-slim", "python:3.14-slim"),
+    "python2": ("python:2.7.18-slim-buster",),
     "node": ("node:22-slim", "node:20-slim", "node:20-alpine"),
     "go": ("golang:1.23-alpine", "golang:1.22-alpine"),
     "java": ("eclipse-temurin:21-jdk-alpine", "maven:3.9-eclipse-temurin-21-alpine"),
@@ -157,6 +163,22 @@ class UnavailableWorkspaceSandbox:
         return None
 
 
+async def _finish_docker(operation):
+    """Дождаться ограниченной по времени операции даже при повторной отмене."""
+    task = asyncio.create_task(operation)
+    cancelled = None
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        return task.result()
+    finally:
+        if cancelled is not None:
+            raise cancelled
+
+
 class LocalDockerWorkspace:
     """Долгоживущий на время сессии Docker-контейнер (--network=none, --read-only, /workspace:rw, /spec:ro)."""
 
@@ -180,9 +202,10 @@ class LocalDockerWorkspace:
         self.spec_dir = Path(spec_dir) if spec_dir else None
         self.session_id = session_id
         self.output_limit = output_limit
-        self.container_name = f"pv-coding-{session_id[:16]}-{uuid4().hex[:8]}"
-        self._started = False
-        self._start_lock = asyncio.Lock()
+        self.container_name = ""
+        self._container_id: str | None = None
+        self._command_lock = asyncio.Lock()
+        self._stop_pending = False
         self.capabilities = SandboxCapabilities(
             backend="docker",
             available=True,
@@ -194,9 +217,10 @@ class LocalDockerWorkspace:
         )
 
     async def _ensure_started(self) -> None:
-        async with self._start_lock:
-            if self._started:
-                return
+        if self._stop_pending and not await self._remove_container():
+            raise SandboxUnavailable("Previous coding sandbox cleanup is incomplete")
+        if not self._container_id:
+            self.container_name = f"pv-coding-{self.session_id[:16]}-{uuid4().hex[:12]}"
             cmd = [
                 self.docker, "run", "-d", "--name", self.container_name,
                 "--label", f"{CODING_LABEL}={self.session_id}",
@@ -218,6 +242,7 @@ class LocalDockerWorkspace:
                 "--tmpfs", f"/tmp:rw,nosuid,nodev,size={self.profile.tmpfs_mb}m,mode=1777",
                 "--tmpfs", "/cache:rw,nosuid,nodev,size=512m,mode=1777",
                 "--env", "HOME=/tmp",
+                "--env", "PYTHONDONTWRITEBYTECODE=1",
                 "--env", "XDG_CACHE_HOME=/cache",
                 "--env", "GOCACHE=/cache/go-build",
                 "--env", "GOMODCACHE=/cache/go-mod",
@@ -233,38 +258,106 @@ class LocalDockerWorkspace:
                 self.image,
                 "sh", "-c", "trap 'exit 0' TERM INT; while true; do sleep 3600; done",
             ]
-            code, _, err = await run_tool(cmd, timeout=30.0)
-            if code != 0:
-                raise SandboxUnavailable(f"Failed to start coding sandbox container: {err.strip()[:300]}")
-            self._started = True
+            try:
+                code, out, err = await _finish_docker(run_tool(cmd, timeout=30.0))
+                if code or not re.fullmatch(r"[a-f0-9]{64}", out.strip()):
+                    raise SandboxUnavailable(f"Failed to start coding sandbox: {err.strip()[:300] or 'missing container ID'}")
+            except (asyncio.CancelledError, OSError, asyncio.TimeoutError, SandboxUnavailable):
+                # Docker мог создать контейнер, даже если CLI не вернул его ID.
+                self._stop_pending = True
+                await self._remove_container()
+                raise
+            self._container_id = out.strip()
+
+    async def _owned_id(self) -> str | None:
+        target = f"id={self._container_id}" if self._container_id else f"name=^/{re.escape(self.container_name)}$"
+        code, out, err = await run_tool([
+            self.docker, "ps", "-aq", "--no-trunc", "--filter", target,
+            "--filter", f"label={OWNER_LABEL}={self.owner_id}",
+            "--filter", f"label={CODING_LABEL}={self.session_id}",
+        ], timeout=3.0)
+        if code or (out.strip() and not re.fullmatch(r"[a-f0-9]{64}", out.strip())):
+            raise SandboxUnavailable(f"Unable to identify coding sandbox: {err.strip()[:300]}")
+        return out.strip() or None
+
+    async def _stop_owned(self) -> bool:
+        for attempt in (1, 2):
+            if attempt == 2:
+                await asyncio.sleep(.1)
+            try:
+                container_id = await self._owned_id()
+                if not container_id and attempt == 1:
+                    # После обрыва docker run контейнер может ещё не попасть в список.
+                    continue
+                if container_id:
+                    # Имена могут использоваться повторно. Удаляем по проверенному ID.
+                    self._container_id = container_id
+                    if attempt == 2:
+                        # Даже при недоступном rm команда не должна продолжать писать в проект.
+                        with suppress(OSError, SandboxUnavailable, asyncio.TimeoutError):
+                            await run_tool([self.docker, "kill", container_id], timeout=3.0)
+                    code, _, err = await run_tool([self.docker, "rm", "-f", container_id], timeout=5.0)
+                    if code or await self._owned_id():
+                        raise SandboxUnavailable(err.strip()[:300] or "Container still present after docker rm")
+                self._container_id = None
+                self._stop_pending = False
+                return True
+            except (OSError, SandboxUnavailable, asyncio.TimeoutError) as error:
+                logger.warning("Cannot remove coding sandbox %s (attempt %d/2): %s",
+                               self.container_name, attempt, str(error) or type(error).__name__)
+        return False
+
+    async def _remove_container(self) -> bool:
+        if not self._container_id and not self._stop_pending:
+            return True
+        self._stop_pending = True
+        return await _finish_docker(self._stop_owned())
 
     async def _exec(self, argv: list[str], *, stdin_data: bytes | None, timeout_seconds: float) -> ExecResult:
-        started = time.monotonic()
-        try:
-            await self._ensure_started()
-        except SandboxUnavailable as err:
-            return ExecResult(
-                exit_code=125, stdout="", stderr=f"SANDBOX_UNAVAILABLE: {err}",
-                duration_ms=int((time.monotonic() - started) * 1000), sandbox_unavailable=True,
-            )
-        docker_cmd = [self.docker, "exec", *(["-i"] if stdin_data is not None else []), self.container_name, *argv]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *docker_cmd,
-                stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **process_options(),
-            )
-        except OSError as err:
-            return ExecResult(
-                exit_code=125, stdout="", stderr=f"SANDBOX_UNAVAILABLE: {err}",
-                duration_ms=int((time.monotonic() - started) * 1000), sandbox_unavailable=True,
-            )
+        # Один контейнер обслуживает несколько вызовов. Следующий ждёт и окончания
+        # предыдущей команды, и остановки её процессов при отмене или тайм-ауте.
+        async with self._command_lock:
+            started = time.monotonic()
+            try:
+                await self._ensure_started()
+                try:
+                    return await asyncio.wait_for(self._run(argv, stdin_data, started), timeout_seconds)
+                except asyncio.CancelledError:
+                    await self._remove_container()
+                    raise
+                except asyncio.TimeoutError:
+                    # Остановка docker exec не останавливает команду внутри Docker.
+                    if not await self._remove_container():
+                        raise SandboxUnavailable("Could not confirm coding sandbox removal after timeout")
+                    return ExecResult(
+                        exit_code=124, stdout="", stderr=f"Command timed out after {timeout_seconds:g}s inside sandbox.",
+                        duration_ms=int((time.monotonic() - started) * 1000), timed_out=True,
+                    )
+            except (OSError, SandboxUnavailable, asyncio.TimeoutError) as err:
+                return ExecResult(
+                    exit_code=125, stdout="", stderr=f"SANDBOX_UNAVAILABLE: {str(err) or type(err).__name__}",
+                    duration_ms=int((time.monotonic() - started) * 1000), sandbox_unavailable=True,
+                )
 
-        async def _feed_and_read():
-            out_task = asyncio.create_task(read_capped(proc.stdout, self.output_limit))
-            err_task = asyncio.create_task(read_capped(proc.stderr, self.output_limit))
+    async def _run(self, argv: list[str], stdin_data: bytes | None, started: float) -> ExecResult:
+        docker_cmd = [self.docker, "exec", *(["-i"] if stdin_data is not None else []), self._container_id, *argv]
+        proc = await asyncio.create_subprocess_exec(
+            *docker_cmd,
+            stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **process_options(),
+        )
+        # A complete NDJSON response can be much larger than an interactive log.
+        limit = STDIO_RESPONSE_LIMIT if stdin_data is not None else self.output_limit
+        out_task = asyncio.create_task(read_capped(proc.stdout, limit))
+        err_task = asyncio.create_task(read_capped(proc.stderr, self.output_limit))
+
+        async def finish_client():
+            await terminate(proc)
+            return await asyncio.gather(out_task, err_task)
+
+        try:
             if stdin_data is not None and proc.stdin is not None:
                 try:
                     proc.stdin.write(stdin_data)
@@ -274,27 +367,17 @@ class LocalDockerWorkspace:
                 finally:
                     proc.stdin.close()
             rc = await proc.wait()
-            (out_b, _), (err_b, _) = await asyncio.gather(out_task, err_task)
-            return rc, out_b.decode("utf-8", "replace"), err_b.decode("utf-8", "replace")
-
-        try:
-            rc, out_s, err_s = await asyncio.wait_for(_feed_and_read(), timeout=timeout_seconds)
+        finally:
+            (out, truncated), (err, _) = await _finish_docker(finish_client())
+        if truncated and stdin_data is not None:
             return ExecResult(
-                exit_code=rc,
-                stdout=out_s,
-                stderr=err_s,
+                exit_code=125, stdout="", stderr=f"Ответ драйвера превышает лимит stdout в {limit} байт.",
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        except asyncio.TimeoutError:
-            await terminate(proc)
-            await proc.wait()
-            return ExecResult(
-                exit_code=124,
-                stdout="",
-                stderr=f"Command timed out after {timeout_seconds:g}s inside sandbox.",
-                duration_ms=int((time.monotonic() - started) * 1000),
-                timed_out=True,
-            )
+        return ExecResult(
+            exit_code=rc, stdout=out.decode("utf-8", "replace"), stderr=err.decode("utf-8", "replace"),
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
 
     async def exec_command(self, command: str | list[str], *, timeout_seconds: float = 120.0) -> ExecResult:
         argv = ["sh", "-c", command] if isinstance(command, str) else list(command)
@@ -304,13 +387,8 @@ class LocalDockerWorkspace:
         return await self._exec(list(command), stdin_data=stdin_data, timeout_seconds=timeout_seconds)
 
     async def close(self) -> None:
-        if not self._started:
-            return
-        self._started = False
-        try:
-            await run_tool([self.docker, "rm", "-f", self.container_name], timeout=20.0)
-        except (SandboxUnavailable, asyncio.TimeoutError):
-            pass
+        async with self._command_lock:
+            await self._remove_container()
 
 
 class LocalDockerSandboxProvider:

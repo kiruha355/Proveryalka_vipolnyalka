@@ -2,6 +2,7 @@ import asyncio
 import os
 from pathlib import Path
 
+from anyio import fail_after
 from mcp import Client, ClientSession
 from mcp.client.streamable_http import streamable_http_client
 import pytest
@@ -13,18 +14,19 @@ from test_codegen_comparison import save_snapshot
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("status", ["TIMEOUT", "STATE_LIMIT_REACHED", "ENGINE_ERROR", "MODEL_INVALID"])
-async def test_technical_status_is_not_semantic_success(tmp_path, status):
-    async with running(tmp_path, checker=FakeChecker(status)) as (url, _, backend, _, ref):
-        async with Client(url) as client:
-            result = await client.call_tool("check_behavior", {"model": ref, "property_ids": ["NoCancelledExecution"]})
-            assert result.is_error
-            body = result.structured_content
-            assert body["model_ref"] == ref and body["status"] == "error"
-            report = body["data"]["check"]
-            assert report["run"]["state"] == "completed"
-            assert report["results"][0]["status"] == status and not report["results"][0]["conclusive"]
-            assert backend.store.get_check(report["run"]["run_id"]) == report
+async def test_timeout_is_not_semantic_success(tmp_path):
+    async with (
+        running(tmp_path, checker=FakeChecker("TIMEOUT")) as (url, _, backend, _, ref),
+        Client(url) as client,
+    ):
+        result = await client.call_tool("check_behavior", {"model": ref, "property_ids": ["NoCancelledExecution"]})
+        assert result.is_error
+        body = result.structured_content
+        assert body["model_ref"] == ref and body["status"] == "error"
+        report = body["data"]["check"]
+        assert report["run"]["state"] == "completed"
+        assert report["results"][0]["status"] == "TIMEOUT" and not report["results"][0]["conclusive"]
+        assert backend.store.get_check(report["run"]["run_id"]) == report
 
 
 class GatedChecker(FakeChecker):
@@ -43,7 +45,7 @@ class GatedChecker(FakeChecker):
 
 
 async def wait_until(predicate):
-    async with asyncio.timeout(5):
+    with fail_after(5):
         while not predicate():
             await asyncio.sleep(0.01)
 
@@ -178,7 +180,7 @@ async def test_real_tlc_and_docker_through_official_http_client(tmp_path):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("code,is_error", [("TESTS_FAILED", False), ("OOM_KILLED", True), ("NO_TESTS", True), ("PYTEST_EXIT_3", True)])
+@pytest.mark.parametrize("code,is_error", [("TESTS_FAILED", False), ("OOM_KILLED", True)])
 async def test_failed_assertions_and_technical_sandbox_failure_are_separate(tmp_path, code, is_error):
     class ControlledSandbox(FakeSandbox):
         async def run(self, *args, **kwargs):

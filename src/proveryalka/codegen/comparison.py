@@ -12,6 +12,7 @@ from .templates import PYTEST_INI
 
 OUTCOMES = {"not_enabled": (409, "TRANSITION_NOT_ENABLED"), "out_of_domain": (409, "EFFECT_OUT_OF_DOMAIN")}
 CASE_NAME = re.compile(r"test_transition\[(case_[0-9]+)\]")
+MAX_EVENT_STEPS = 256  # Includes repeated setup steps for the stateful HTTP checks.
 
 
 def snapshot_files(store, session_id, snapshot_id, manifest):
@@ -57,9 +58,20 @@ def reference_cases(files):
                       "requirement_ids": list(requirements)})
 
     add("unknown-transition", reference["initial_state"], unknown, 404, "UNKNOWN_TRANSITION")
+    # Reachable rows are in BFS order. Save the shortest setup as case indices
+    # so older pinned generations need no new data or regenerated tests.
+    paths = {json.dumps(reference["initial_state"], sort_keys=True): []}
+    remaining = MAX_EVENT_STEPS
     for row in reference["rows"]:
         status, expected = (200, row["next"]) if row["outcome"] == "applied" else OUTCOMES[row["outcome"]]
         add(row["id"], row["state"], row["transition"], status, expected, transitions[row["transition"]])
+        if remaining and row["origin"] == "reachable":
+            path = paths.get(json.dumps(row["state"], sort_keys=True))
+            if path is not None and len(path) < remaining:
+                cases[-1]["setup"] = path
+                remaining -= len(path) + 1
+                if status == 200:
+                    paths.setdefault(json.dumps(expected, sort_keys=True), path + [len(cases) - 1])
     for invalid in reference["invalid_states"]:
         add(invalid["id"], invalid["state"], unknown, 422, "INVALID_STATE", variables.get(invalid["variable"], []))
     for trace in reference["traces"]:
@@ -94,6 +106,8 @@ def prepare(store, record, reference_files, request):
 
 
 def comparison_result(result, cases):
+    if result["status"] in {"cancelled", "timeout"}:
+        return {"status": result["status"], "differences": []}
     differences = []
     statuses = set()
     if result["status"] == "passed":
@@ -112,16 +126,22 @@ def comparison_result(result, cases):
             statuses.add("execution_error")
         elif "INCOMPATIBLE_ADAPTER:" in message:
             statuses.add("incompatible_adapter")
+        elif message.removeprefix("Failed: ").startswith("RESET_MISMATCH:"):
+            statuses.add("mismatch")
+            differences.append({"scenario_id": "reset", "transition_id": None, "requirement_ids": [],
+                                "message": message.partition("RESET_MISMATCH:")[2].strip()})
         else:
             match = CASE_NAME.fullmatch(case["name"])
             expected = cases.get(match[1]) if match else None
+            if case["name"] == "test_adapter_contract":
+                expected = cases["case_0"]
             if expected is None:
                 statuses.add("execution_error")
                 continue
             statuses.add("mismatch")
             differences.append({
                 "scenario_id": expected["scenario_id"],
-                "transition_id": None if expected["status"] == 422 else expected["transition"],
+                "transition_id": None if expected["status"] in (404, 422) else expected["transition"],
                 "requirement_ids": expected["requirement_ids"], "message": case["message"],
             })
     status = next((item for item in ("execution_error", "incompatible_adapter", "mismatch") if item in statuses),

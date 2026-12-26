@@ -9,6 +9,7 @@ from ...services import ServiceError
 
 
 POLICY_VERSION = "repository-text-v1"
+DEPENDENCY_LOCKS = frozenset({"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"})
 
 
 @dataclass(frozen=True)

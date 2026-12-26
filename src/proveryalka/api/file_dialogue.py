@@ -1,7 +1,6 @@
 """Read-only generated-file discussion; file bytes never become requirement sources."""
 import json
 import hashlib
-import asyncio
 
 from pydantic import Field
 from ..contracts import Contract
@@ -14,7 +13,7 @@ def marker(data):
     return {"role": "assistant", "content": json.dumps({"file_discussion": data}, ensure_ascii=False)}
 
 
-def pending_file(store, session_id):
+def pending_file(store, session_id, *, include_cancelled=False):
     pending = None
     for item in store.history(session_id):
         content = item.get("content")
@@ -25,7 +24,7 @@ def pending_file(store, session_id):
         elif pending and data.get("turn_id") == pending["turn_id"]:
             if data["kind"] == "retry": pending = {**pending, "run_id": data["run_id"]}
             elif data["kind"] in ("assistant", "discarded"): pending = None
-    if pending:
+    if pending and not include_cancelled:
         run = store.get_run(pending["run_id"])
         if run["state"] == "cancelled" and run["error_code"] == "CANCELLED": return None
     return pending
@@ -85,17 +84,13 @@ async def explain_file(payload):
 
 
 async def discuss_file(store, session_id, body):
-    pending = pending_file(store, session_id) if body.get("retry_pending") else None
-    ref = pending["file_context"] if pending else body["file_context"]
-    context, payload = resolve_file(store, session_id, ref)
-    turn_id = pending["turn_id"] if pending else body["run_id"]
-    question = pending["text"] if pending else body["text"]
-    store.append_messages(session_id, [marker({"kind": "retry", "turn_id": turn_id, "run_id": body["run_id"]}) if pending else
-                                      marker({"kind": "user", "turn_id": turn_id, "run_id": body["run_id"], "text": question, "file_context": context})])
+    pending = pending_file(store, session_id)
+    if pending is None or pending["run_id"] != body["run_id"]:
+        raise ServiceError(409, "NO_PENDING", "There is no unfinished file discussion")
+    context, payload = resolve_file(store, session_id, pending["file_context"])
+    turn_id, question = pending["turn_id"], pending["text"]
     from ..agent.activity import activity
     await activity("file_context_ready", input_entry_id=turn_id, path=context["path"], version_id=context["version_id"], purpose="file_discussion")
     text = await explain_file({**payload, "question": question})
-    if store.get_run(body["run_id"])["state"] in ("cancelling", "cancelled"):
-        raise asyncio.CancelledError()
-    store.append_messages(session_id, [marker({"kind": "assistant", "turn_id": turn_id, "text": text, "file_context": context})])
-    return context, text
+    reply = marker({"kind": "assistant", "turn_id": turn_id, "text": text, "file_context": context})
+    return context, text, reply

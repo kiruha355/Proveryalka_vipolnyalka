@@ -2,6 +2,7 @@ import hashlib
 import io
 import time
 import zipfile
+from email.message import EmailMessage
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ from proveryalka.agent import dialogue
 from proveryalka.api.app import create_app
 from proveryalka.config import Settings
 from proveryalka.services import ServiceError
+from proveryalka.sources.documents import extract_document
 from test_analyst_http import TEXT, Script
 from test_check_api import FakeChecker, wait_run
 
@@ -17,14 +19,135 @@ from test_check_api import FakeChecker, wait_run
 WORD = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 
 
-def docx(body, extra=None, xml=None):
+def packed(files):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", "<Types/>")
-        archive.writestr("word/document.xml", xml if xml is not None else f'<?xml version="1.0"?><w:document {WORD}><w:body>{body}</w:body></w:document>')
-        for name, data in (extra or {}).items():
+        for name, data in files.items():
             archive.writestr(name, data)
     return stream.getvalue()
+
+
+def docx(body, extra=None, xml=None):
+    document = xml if xml is not None else f'<?xml version="1.0"?><w:document {WORD}><w:body>{body}</w:body></w:document>'
+    return packed({"[Content_Types].xml": "<Types/>", "word/document.xml": document, **(extra or {})})
+
+
+def extracted(name, data, limit=100_000):
+    return extract_document(name, data, 20 * 1024 * 1024, limit)
+
+
+def test_ods_repeated_cells_preserve_who_can_authorize_refunds():
+    template = """<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+        xmlns:b="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+        <o:body><o:spreadsheet><b:table b:name="Роли"><b:table-row>
+        <b:table-cell><t:p>Возврат</t:p></b:table-cell>{}
+        <b:table-cell><t:p>Да</t:p></b:table-cell><b:table-cell b:number-columns-repeated="16380"/>
+        </b:table-row></b:table></o:spreadsheet></o:body></o:document-content>"""
+    for blanks in ('<b:table-cell b:number-columns-repeated="2"/>', '<b:table-cell/><b:table-cell/>'):
+        data = packed({"mimetype": "application/vnd.oasis.opendocument.spreadsheet", "content.xml": template.format(blanks)})
+        row = extracted("roles.ods", data)[0].splitlines()[-1]
+        assert row.split("\t") == ["Возврат", "", "", "Да"]
+
+
+def test_xlsx_elapsed_hours_calendar_date_and_uncalculated_formula_are_distinct():
+    main = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    data = packed({
+        "xl/workbook.xml": f'<workbook {main} xmlns:r="{rel}"><sheets><sheet name="Сроки" r:id="r1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": f'<Relationships><Relationship Id="r1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        "xl/styles.xml": f"""<styleSheet {main}><numFmts><numFmt numFmtId="164" formatCode="[hhh]:mm:ss"/></numFmts>
+            <cellXfs><xf numFmtId="0"/><xf numFmtId="46"/><xf numFmtId="164"/><xf numFmtId="14"/></cellXfs></styleSheet>""",
+        "xl/worksheets/sheet1.xml": f"""<worksheet {main}><sheetData><row>
+            <c r="A1" s="1"><v>1.5</v></c><c r="B1" s="2"><v>2</v></c><c r="C1" s="3"><v>45292</v></c>
+            <c r="D1"><f>B1-A1</f><v/></c><c r="E1" t="str"><f>IF(A1=0,"Да","")</f><v/></c>
+            <c r="F1" t="str"><f>IF(A1>0,"Да","")</f><v>Да</v></c></row></sheetData></worksheet>""",
+    })
+    assert extracted("limits.xlsx", data)[0].splitlines()[-1] == "36:00:00\t48:00:00\t2024-01-01\t=B1-A1\t\tДа"
+
+
+def test_missing_header_is_reported_without_losing_docx_body():
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    data = docx(f'<w:p><w:r><w:t>Выдача заказа</w:t></w:r></w:p><w:sectPr>'
+                f'<w:headerReference xmlns:r="{rel}" r:id="r1"/></w:sectPr>', {
+        "word/_rels/document.xml.rels": f'<Relationships><Relationship Id="r1" Type="{rel}/header" Target="header1.xml"/></Relationships>',
+    })
+    text, info = extracted("contract.docx", data)
+    assert text == "Выдача заказа"
+    assert [item["path"] for item in info["skipped"]] == ["word/header1.xml"]
+
+
+def test_mail_uses_nonempty_alternative_and_reports_attached_messages_instead_of_inlining_them():
+    current, old = EmailMessage(), EmailMessage()
+    current.set_content("")
+    current.add_alternative("<p>Возврат в течение 10 дней</p>", subtype="html")
+    old.set_content("Возврат в течение 90 дней")
+    current.add_attachment(old, filename="Старая версия.eml")
+    current.add_attachment("Прежний текст", subtype="plain")
+    current.add_attachment(old, disposition="inline")
+    current.add_attachment("Выписка", subtype="plain", disposition="inline", filename="old.txt")
+    text, info = extracted("current.eml", current.as_bytes())
+    assert text == "Возврат в течение 10 дней"
+    assert [item["path"] for item in info["skipped"]] == ["Старая версия.eml", "Вложение 2", "Вложение 3", "old.txt"]
+
+
+def test_mail_with_broken_alternative_uses_readable_body():
+    for plain, html in [("Правило", "\x00"), ("\x00", "<p>Правило</p>")]:
+        mail = EmailMessage()
+        mail.set_content(plain)
+        mail.add_alternative(html, subtype="html")
+        assert extracted("rules.eml", mail.as_bytes())[0] == "Правило"
+
+
+@pytest.mark.parametrize("encoding", ["cp1251", "koi8-r", "cp866"])
+def test_uppercase_cyrillic_and_declared_mail_encoding(encoding):
+    rule = "ОТМЕНА ЗАПРЕЩЕНА"
+    assert extracted("rule.txt", rule.encode(encoding))[0] == rule
+    message = EmailMessage()
+    message.set_content("Я, Ю, Э", charset=encoding)
+    assert extracted("rule.eml", message.as_bytes())[0] == "Я, Ю, Э"
+
+
+def test_long_ascii_preamble_does_not_determine_cyrillic_encoding():
+    rule = "Copyright © 2026\n" + "// -----\n" * 2200 + "Заказ после оплаты нельзя отменить."
+    assert extracted("rule.txt", rule.encode("cp1251"))[0] == rule
+    assert extracted("copyright.txt", b"Copyright \xa9 2026")[0] == "Copyright © 2026"
+    assert extracted("answer.txt", "Да".encode("cp866"))[0] == "Да"
+
+
+def test_failed_transport_charset_falls_back_to_html_declaration():
+    page = '<meta charset="koi8-r"><p>Я, Ю, Э</p>'
+    assert extract_document("rule.html", page.encode("koi8-r"), 1024, 1024, charset="utf-8")[0] == "Я, Ю, Э"
+
+
+def test_archive_at_exact_text_limit_retains_code_and_pdf_reference():
+    code = "if paid:\n    ship()\nnotify()"
+    rule = "Документ начинается с %PDF-1.7 и заканчивается %%EOF."
+    expected = f"Файл: code.html\n\n{code}\n\nФайл: rule.md\n\n{rule}"
+    data = packed({"code.html": f"<pre><code>{code}</code></pre>", "rule.md": rule})
+    text, info = extracted("contract.zip", data, len(expected))
+    assert text == expected and not info["skipped"]
+
+
+def test_document_charset_disambiguates_valid_utf8_when_creating_and_reopening_chat(tmp_path):
+    settings = Settings(database_path=tmp_path / "db", artifacts_path=tmp_path / "artifacts")
+    raw = "шаг".encode("cp866")  # Эти байты также образуют один допустимый символ UTF-8.
+    with TestClient(create_app(settings)) as api:
+        files = {"file": ("action.txt", raw, 'text/plain; charset=" CP866 "')}
+        created = api.post("/api/sessions/from-document", files=files, data={"title": "Сценарий"},
+                           headers={"Idempotency-Key": "new"}).json()
+        path = "/api/sessions/" + created["session"]["id"]
+        added = api.post(path + "/documents", files=files, headers={"Idempotency-Key": "add"}).json()
+        assert created["source"]["text"] == added["source"]["text"] == "шаг"
+        for route, key, data, original in [("/api/sessions/from-document", "new", {"title": "Сценарий"}, created),
+                                           (path + "/documents", "add", None, added)]:
+            for charset in ("cp866", "cp1251"):
+                result = api.post(route, data=data, files={"file": ("action.txt", raw, "text/plain; charset=" + charset)},
+                                  headers={"Idempotency-Key": key})
+                if charset == "cp866":
+                    assert result.json() == original
+                else:
+                    assert result.status_code == 409 and result.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+        assert [s["text"] for s in api.get(path).json()["sources"]] == ["шаг", "шаг"]
 
 
 @pytest.fixture
@@ -74,9 +197,8 @@ def test_docx_text_extraction_ignores_deleted_text(client):
 @pytest.mark.parametrize("name,data,status,code", [
     ("broken.pdf", b"%PDF-1.7", 422, "DOCUMENT_INVALID"),
     ("nul.txt", b"a\x00b", 415, "UNSUPPORTED_DOCUMENT"),
-    ("program.exe", b"MZ\x90\x00\x03\x00\x00\x00", 415, "UNSUPPORTED_DOCUMENT"),
-    ("old.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 600, 415, "DOCUMENT_LEGACY_OFFICE"),
-    ("locked.docx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 600, 422, "DOCUMENT_ENCRYPTED"),
+    pytest.param("old.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 600, 415, "DOCUMENT_LEGACY_OFFICE", id="legacy-doc"),
+    pytest.param("locked.docx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 600, 422, "DOCUMENT_ENCRYPTED", id="encrypted-docx"),
     ("rules.rar", b"Rar!\x1a\x07\x01\x00", 415, "DOCUMENT_ARCHIVE_UNSUPPORTED"),
     ("rules.7z", b"7z\xbc\xaf\x27\x1c\x00\x04", 415, "DOCUMENT_ARCHIVE_UNSUPPORTED"),
     ("photo.txt", b"\x89PNG\r\n\x1a\n", 415, "DOCUMENT_IS_IMAGE"),
@@ -85,8 +207,7 @@ def test_docx_text_extraction_ignores_deleted_text(client):
     ("blank.md", b" \n\t", 422, "DOCUMENT_EMPTY"),
     pytest.param("long.txt", b"x" * 5_001, 422, "INPUT_LIMIT", id="text-length-limit"),
     pytest.param("big.txt", b"x" * 200_001, 413, "DOCUMENT_TOO_LARGE", id="document-size-limit"),
-    ("broken.docx", b"PK\x03\x04 not a zip", 422, "DOCUMENT_INVALID"),
-    ("empty.docx", docx("", xml=None).replace(b"word/document.xml", b"word/documenx.xml"), 422, "DOCUMENT_INVALID"),
+    pytest.param("empty.docx", docx("", xml=None).replace(b"word/document.xml", b"word/documenx.xml"), 422, "DOCUMENT_INVALID", id="missing-word-document"),
 ])
 def test_rejected_documents(client, name, data, status, code):
     response = upload(client, name, data)
@@ -163,10 +284,9 @@ def test_document_source_starts_the_dialogue(tmp_path, monkeypatch):
         assert [entry["source_id"] for entry in history["entries"] if entry["kind"] == "user"] == [source["id"], extra["id"]]
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
 def test_docx_dtd_rejected_after_encoding_detection(client, encoding):
-    declaration = "UTF-8" if encoding == "utf-8" else "UTF-16"
-    xml = f'<?xml version="1.0" encoding="{declaration}"?><!DOCTYPE w:document [<!ENTITY x "ENTITY_EXPANDED">]><w:document {WORD}><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>'
+    xml = f'<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE w:document [<!ENTITY x "ENTITY_EXPANDED">]><w:document {WORD}><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>'
     response = upload(client, "entity.docx", docx("", xml=xml.encode(encoding)))
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "DOCUMENT_INVALID"

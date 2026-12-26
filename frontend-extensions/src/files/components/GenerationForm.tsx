@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../../api/http";
 import type {
   ApplicationMode,
   CodegenStatus,
@@ -9,7 +8,7 @@ import type {
   VerificationState,
   VersionRef,
 } from "../contract";
-import { codegenErrorMessage, newActionKey, verificationDetails, type CodegenProvider } from "../provider";
+import { approvalErrorMessage, codegenErrorMessage, newActionKey, shouldResetActionKey, verificationDetails, type CodegenProvider } from "../provider";
 
 const fields = {
   language: "Язык",
@@ -40,7 +39,7 @@ const conditionNames: Record<string, string> = {
 };
 const conditionLabel = (value: string) => conditionNames[value] ?? value;
 
-/** Создание кода на Python. Версия, которую ещё не согласовали, согласуется этой же кнопкой. */
+/** Версию можно утвердить отдельно или вместе с созданием сервиса. */
 export function GenerationForm({
   provider,
   version,
@@ -71,6 +70,7 @@ export function GenerationForm({
   const [draft, setDraft] = useState<Partial<TechnicalConditions>>({});
   const [mode, setMode] = useState<ApplicationMode>("template");
   const [error, setError] = useState<string | null>(null);
+  const [approving, setApproving] = useState(false);
   const [gate, setGate] = useState<ReturnType<typeof verificationDetails>>(null);
   const retry = useRef<{ body: string; key: string } | null>(null);
   const lifetime = useRef<AbortController | null>(null);
@@ -93,6 +93,28 @@ export function GenerationForm({
     setError(null);
     setGate(null);
   };
+  const approve = async (signal?: AbortSignal) => {
+    if (!onApprove) return false;
+    try {
+      await onApprove();
+      return true;
+    } catch (cause) {
+      if (!signal?.aborted) setError(approvalErrorMessage(cause));
+      return false;
+    }
+  };
+  const approveOnly = async () => {
+    if (!onApprove || busy || version.approved) return;
+    const signal = lifetime.current?.signal;
+    onBusy(true);
+    setApproving(true);
+    setError(null);
+    await approve(signal);
+    if (!signal?.aborted) {
+      setApproving(false);
+      onBusy(false);
+    }
+  };
   const submit = async (allowUnverified: boolean) => {
     const signal = lifetime.current?.signal;
     onBusy(true);
@@ -101,10 +123,10 @@ export function GenerationForm({
       ? { allowUnverified, target: status.target, technicalConditions: conditions, applicationMode: mode }
       : { allowUnverified };
     const body = JSON.stringify(options);
-    if (retry.current?.body !== body) retry.current = { body, key: newActionKey("generate") };
     try {
-      if (!version.approved) await onApprove?.();
+      if (!version.approved && !await approve(signal)) return;
       if (signal?.aborted) return;
+      if (retry.current?.body !== body) retry.current = { body, key: newActionKey("generate") };
       const generation = await provider.createGeneration(version, options, retry.current.key, signal);
       if (signal?.aborted) return;
       retry.current = null;
@@ -112,7 +134,7 @@ export function GenerationForm({
       onCreated(generation);
     } catch (cause) {
       if (signal?.aborted) return;
-      if (cause instanceof ApiError) retry.current = null;
+      if (shouldResetActionKey(cause)) retry.current = null;
       const details = verificationDetails(cause);
       if (details) {
         const statuses = details.map((item) => item.status);
@@ -151,10 +173,14 @@ export function GenerationForm({
       {!version.approved && (
         <p>
           {onApprove
-            ? `Код создаётся по согласованной модели. Вместе с кодом согласуется версия ${version.number}, отменить согласование нельзя.`
+            ? <>Для создания сервиса нужно согласовать версию {version.number}, отменить согласование нельзя.{" "}
+              <button type="button" className="pv-link-button" disabled={busy} onClick={() => void approveOnly()}>
+                {approving ? "Утверждение…" : "Утвердить только модель без создания сервиса"}
+              </button></>
             : "Код создаётся по согласованной модели, эта версия ещё не согласована."}
         </p>
       )}
+      {version.approved && <p role="status">Модель v{version.number} утверждена.</p>}
       <fieldset className="pv-generation-fields" disabled={busy}>
         <legend className="pv-visually-hidden">Настройки кода</legend>
         {storage.length > 1 && (
@@ -223,7 +249,7 @@ export function GenerationForm({
           </button>
         ) : (
           <button type="submit" className="pv-button pv-button--primary" disabled={cannotSubmit}>
-            {busy ? "Создание…" : version.approved ? "Создать код" : "Согласовать модель и создать код"}
+            {busy && !approving ? "Создание…" : version.approved ? "Создать код" : "Согласовать модель и создать код"}
           </button>
         )}
         {(gate || onCancel) && (

@@ -25,6 +25,7 @@ export interface ImageAnalysis {
 export interface ImageAnalysisRecord {
   id: string;
   source_id: string;
+  region?: ImageRegion | null;
   state: "running" | "completed" | "failed";
   error_code: string | null;
   result: ImageAnalysis | null;
@@ -61,6 +62,7 @@ export function isImageAnalysis(v: unknown): v is ImageAnalysis {
 
 export function isImageAnalysisRecord(v: unknown): v is ImageAnalysisRecord {
   return object(v) && string(v.id) && string(v.source_id) && (v.error_code === null || string(v.error_code)) &&
+    (v.region === undefined || region(v.region)) &&
     (v.state === "completed" ? isImageAnalysis(v.result) && v.result.id === v.id && v.result.source_id === v.source_id
       : (v.state === "running" || v.state === "failed") && v.result === null);
 }

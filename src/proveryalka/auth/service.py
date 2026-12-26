@@ -111,20 +111,27 @@ class AuthService:
 
     def request_reset(self,email):
         self.limit('reset-account',email)
-        with self.store.transaction() as c:
-            user = c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone()
-        if not user:
-            return
         token = secrets.token_urlsafe(32)
+        token_hash = digest(token)
         with self.store.transaction(write=True) as c:
-            c.execute('DELETE FROM password_resets WHERE user_id=?',(user[0],))
-            c.execute('INSERT INTO password_resets VALUES (?,?,?)',(digest(token),user[0],self.clock()+self.settings.reset_seconds))
+            user = c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone()
+            if not user:
+                return
+            # Reserve the request's order without activating it or blocking SQLite during SMTP.
+            c.execute('INSERT INTO password_resets VALUES (?,?,0)', (token_hash, user[0]))
         try:
             self.delivery(email,token)
         except Exception:
             # Do not leak existence, SMTP credentials, or a recovery token.
             with self.store.transaction(write=True) as c:
-                c.execute('DELETE FROM password_resets WHERE token_hash=?',(digest(token),))
+                c.execute('DELETE FROM password_resets WHERE token_hash=?', (token_hash,))
+            return
+        with self.store.transaction(write=True) as c:
+            # A newer successful delivery or password change may have removed this request.
+            c.execute('UPDATE password_resets SET expires=? WHERE token_hash=?',
+                      (self.clock() + self.settings.reset_seconds, token_hash))
+            c.execute('DELETE FROM password_resets WHERE user_id=? AND rowid < '
+                      '(SELECT rowid FROM password_resets WHERE token_hash=?)', (user[0], token_hash))
 
     def reset_password(self,token,password):
         encoded = password_hash(password)

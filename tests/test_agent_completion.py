@@ -128,7 +128,7 @@ def scripted_analyst(monkeypatch, outputs):
     return scripted
 
 
-def test_empty_model_fields_without_questions_are_returned_to_the_agent_once(monkeypatch):
+def test_empty_model_fields_without_questions_get_all_available_repair_attempts(monkeypatch):
     case = order_case()
     source = Source.model_validate(case['source'])
     good = DialogueDraft(analysis=case['draft'], questions=[], resolutions=[], corrections=[])
@@ -142,7 +142,7 @@ def test_empty_model_fields_without_questions_are_returned_to_the_agent_once(mon
     assert asyncio.run(dialogue.generate_state(payload, [source], None, None, 5)).status == 'ready'
     assert f"events.{event['id']}.guard" in scripted.calls[1]['validation_feedback']['error']
 
-    for rest in ([hollow], ['not JSON', 'not JSON']):
+    for rest in ([hollow, hollow], ['not JSON', 'not JSON']):
         scripted = scripted_analyst(monkeypatch, [hollow, *rest])
         state = asyncio.run(dialogue.generate_state(payload, [source], None, None, 5))
         assert state.status == 'model_incomplete' and len(scripted.calls) == 1 + len(rest)

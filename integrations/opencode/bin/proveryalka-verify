@@ -3,14 +3,29 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 import httpx2
-from mcp import ClientSession
+from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
+
+
+class RequestTooLarge(Exception):
+    pass
+
+
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Incompatible driver: non-finite JSON number {value[:40]}")
+    return number
 
 
 def observe(command, challenge):
@@ -22,44 +37,66 @@ def observe(command, challenge):
         text=True, stdout=subprocess.PIPE, timeout=120, check=True,
         env={k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "TMPDIR") if k in os.environ},
     )
-    replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    decoder = json.JSONDecoder(parse_constant=finite_float, parse_float=finite_float)
+    replies = [decoder.decode(line) for line in proc.stdout.split("\n") if line.strip()]
     if len(replies) != len(requests) or not all(isinstance(item, dict) for item in replies):
         raise ValueError("Expected one JSON object per request")
     probe, initial, *results = replies
-    if probe.get("ok") is not True or probe.get("protocol") != challenge["protocol"] or initial.get("status") != "ok":
-        raise ValueError("Driver handshake or initial state failed")
+    if probe.get("ok") is not True or probe.get("protocol") != challenge["protocol"]:
+        raise ValueError("Driver handshake failed")
+    if initial.get("status") != "ok" or not isinstance(initial.get("state"), dict):
+        raise ValueError("Expected initial_state response with status=ok and a state object")
+    if any(("case_id" in item) == ("trace_id" in item) for item in results):
+        raise ValueError("Expected exactly one of case_id or trace_id per result")
     outcomes = [r for r in results if "case_id" in r]
     traces = [r for r in results if "trace_id" in r]
     for items, expected, key in [(outcomes, challenge["cases"], "case_id"), (traces, challenge["traces"], "trace_id")]:
-        if sorted(r[key] for r in items) != sorted(r[key] for r in expected):
+        if (not all(isinstance(r[key], str) for r in items)
+                or sorted(r[key] for r in items) != sorted(r[key] for r in expected)):
             raise ValueError(f"Missing, duplicate or unexpected {key}")
     return dict(action="challenge_submit", challenge_id=challenge["challenge_id"],
                 driver_language=probe.get("language", "unknown"), driver_entry=probe.get("target_entry", command[0]),
                 initial_state=initial["state"], outcomes=outcomes, traces=traces)
 
 
-async def verify(client, args):
+async def verify(client, args, http):
+    request_limit = None
+
+    # Check the final JSON-RPC body already serialized by the SDK, before sending it.
+    async def enforce_limit(request):
+        size = int(request.headers.get("content-length", 0))
+        if request_limit and size > request_limit:
+            print(f"Observations exceed the MCP request limit of {request_limit} bytes "
+                  f"({size} bytes requested). Verification incomplete.", file=sys.stderr)
+            raise RequestTooLarge
+
+    http.event_hooks["request"].append(enforce_limit)
+
     async def call(tool, **kw):
-        response = await client.call_tool(tool, {"contract_version": "2.0", **kw})
+        nonlocal request_limit
+        arguments = {"contract_version": "2.0", **kw}
+        response = await client.call_tool(tool, arguments)
         if response.is_error:
             raise ValueError(str((response.structured_content or {}).get("error") or "MCP call failed"))
+        request_limit = response.structured_content["limits"]["request_bytes"]
         return response.structured_content["data"]
 
     bundle = await call("get_spec_bundle", model={"model_id": args.model, "version_number": args.version},
                         sections=["manifest", "spec_md", "tla"] if args.export else ["manifest"])
     summary = bundle["sections"]["manifest"]["tlc_summary"]
     print(f"TLC · v{args.version} · {summary['state']} · {len(summary['properties'])} properties", flush=True)
+    if summary["state"] != "holds" or not summary["properties"]:
+        raise ValueError("TLC has not confirmed all properties")
     if args.export:
         target = Path(args.export)
         target.mkdir(parents=True, exist_ok=False)
         (target / "SPEC.md").write_text(bundle["sections"]["spec_md"], encoding="utf-8")
         for item in bundle["sections"]["tla"]:
             name = Path(item["path"]).name
-            if name.endswith((".tla", ".cfg")):
-                (target / name).write_text(item["content"], encoding="utf-8")
+            if name == "README.md" or name.endswith((".tla", ".cfg")):
+                with (target / name).open("x", encoding="utf-8") as destination:
+                    destination.write(item["content"])
         print(f"Exported specification to {target}")
-    if summary["state"] != "holds" or not summary["properties"]:
-        raise ValueError("TLC has not confirmed all properties")
     if not args.driver:
         return
     ref = dict(model=bundle["model_ref"], conformance_sha256=bundle["conformance_sha256"])
@@ -69,12 +106,35 @@ async def verify(client, args):
     result = await call("verify_conformance", **ref, request=observations)
     run = result["conformance_run"]
     counts = run["counts"]
+    coverage = bundle["sections"]["manifest"]["coverage"]
+    static = coverage["conformance_cases"]
+    regressions = coverage["regression_counterexamples_executable"]
+    traces = coverage["current_traces"]
+    replayed = counts.get("tlc_traces_total", 0)
+    print(f"Coverage · static {counts['static_total']}/{static} · regressions {counts['regressions_total']}/{regressions}"
+          f" · TLC traces {replayed}/{traces}"
+          f" · reachable states {'exhaustive' if coverage['exhaustive'] else 'limited'}")
+    # Older servers may report success after taking a prefix or skipping TLC traces.
+    if run["verdict"] == "matches" and (counts["static_total"] != static
+            or counts["regressions_total"] != regressions or replayed != traces or not coverage["exhaustive"]):
+        raise ValueError("Partial conformance coverage. Full verification was not completed.")
     print(f"MCP challenge_submit · {run['verdict']} · {counts['passed_cases']}/{counts['total_cases']}")
     print(run["conformance_run_id"], run["trust_level"])
     if run["verdict"] != "matches":
         for case in run["differences"][:4]:
-            print(case.get("case_id", ""), json.dumps(case.get("state"), ensure_ascii=False))
-            print(case["message"])
+            label = case.get("case_id", "")
+            if "state" in case:
+                label += " " + json.dumps(case["state"], ensure_ascii=False)
+            print(label)
+            expected, actual = case.get("expected") or {}, case.get("actual") or {}
+            if (case.get("transition") and expected.get("status") == actual.get("status") == "applied"
+                    and "ожидалось applied/ok, получено applied/ok" in case["message"]):
+                # Older servers report identical “applied/ok” statuses even when the states differ.
+                print(f"Переход {case['transition']}. Ожидалось состояние "
+                      f"{json.dumps(expected.get('next'), ensure_ascii=False)}, "
+                      f"получено {json.dumps(actual.get('next'), ensure_ascii=False)}.")
+            else:
+                print(case["message"])
         return 1
 
 
@@ -96,12 +156,17 @@ async def main():
     async with httpx2.AsyncClient(headers=headers, timeout=180) as http:
         async with streamable_http_client(url, http_client=http) as (read, write):
             async with ClientSession(read, write) as client:
-                await client.initialize()
                 try:
-                    return await verify(client, args)
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    await client.initialize()
+                    return await verify(client, args, http)
+                except (MCPError, OSError, ValueError, subprocess.SubprocessError, httpx2.HTTPError) as error:
                     return str(error)
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    try:
+        sys.exit(asyncio.run(main()))
+    except ExceptionGroup as errors:  # HTTP hooks run in the SDK transport task group.
+        if errors.split(RequestTooLarge)[1] is not None:
+            raise
+        sys.exit(1)

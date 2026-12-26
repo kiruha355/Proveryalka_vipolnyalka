@@ -644,9 +644,11 @@ async def evaluate_submission(task, bundle, workspace, conformance, seed):
         result = await workspace.exec_command(f"{command} {path}", timeout_seconds=60)
         counts = parse_test_counts(result.stdout, result.stderr)
         existing_ok = bool(result.exit_code == 0 and counts and counts["passed"] and not counts["failed"])
+        if not existing_ok:
+            break
     run = await conformance.run_host_driven_stdio(
         bundle, workspace, task["driver_command"], workspace_tree_hash=compute_tree_hash(workspace.workspace_dir),
-        include_dynamic_cases=30, max_static_cases=500, include_regressions=True, timeout_seconds=90, seed=seed,
+        include_dynamic_cases=30, include_regressions=True, timeout_seconds=90, seed=seed,
     )
     counts = run["counts"]
     return {
@@ -683,11 +685,15 @@ async def run_judge_calibration_suite(coding, passing_samples, order, quota):
     # Драйвер использует исправленную копию, а публичный модуль остаётся на исходной версии.
     source = coding.workspaces_root / order["coding_session_id"] / "workspace"
     driver = source / "conformance_driver.py"
-    if driver.is_file() and (source / "app/orders.py").is_file() and "app.orders" in driver.read_text():
+    if driver.is_file() and (source / "app/orders.py").is_file():
         cid, root = fixture(order)
-        shutil.copyfile(source / "app/orders.py", root / "app/adapter.py")
-        (root / driver.name).write_text(driver.read_text().replace("app.orders", "app.adapter"))
-        run = await coding.run_conformance_for_session(cid, driver_command=["python", driver.name])
+        # Python ищет пакет рядом с исполняемым скриптом. Оригинальный драйвер
+        # увидит исправленный app при любой форме импорта, публичный API останется старым.
+        shadow = root / "shadow"
+        shadow.mkdir()
+        shutil.copytree(source / "app", shadow / "app")
+        shutil.copyfile(driver, shadow / driver.name)
+        run = await coding.run_conformance_for_session(cid, driver_command=["python", f"shadow/{driver.name}"])
         if run["verdict"] == "matches":
             await review(cid, "shadow_adapter", conformance=run["verdict"])
     if not cases:

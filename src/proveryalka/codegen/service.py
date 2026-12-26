@@ -296,6 +296,14 @@ class CodegenService:
                     if verdict == "incompatible_adapter":
                         result.update(error_code="INCOMPATIBLE_ADAPTER")
                     elif verdict == "execution_error" and result["error_code"] in {None, "TESTS_FAILED"}:
+                        if result["status"] == "passed":
+                            reason = next((case["message"] for case in result["cases"]
+                                           if case["outcome"] == "skipped" and case["message"]), "")
+                            counts = result["counts"]
+                            result["message"] = (
+                                f"Сравнение не завершено. Проверено {counts['passed']} из {len(cases)} сценариев. "
+                                f"Пропущено {counts['skipped']}. {reason}"
+                            ).rstrip()
                         result.update(status="error", error_code="COMPARISON_EXECUTION_ERROR")
                 if result["status"] == "cancelled" and self.closing:
                     current = await asyncio.to_thread(self.repo.get_test_run, test_run_id)

@@ -4,7 +4,7 @@ import threading
 
 from ...services import ServiceError
 from ...storage.repositories import RepositoryStore
-from .dto import RepositoryImport, RepositorySelection
+from .dto import RepositoryImport, RepositorySelection, RepositorySelectionRequest
 from .index import digest, file_lines, index_archive, manifest_hash
 from .policy import POLICY_VERSION, RepositoryHost, RepositoryLimits, hosting_policy, remote_parts
 from .selection import select_files
@@ -59,6 +59,7 @@ class RepositoryService:
             self._imports.release()
 
     def import_snapshot(self, session_id, body, key, parent_snapshot_id=None):
+        """A missing session ID requests a new chat, created only when the snapshot is ready."""
         body = RepositoryImport.model_validate(body)
         policy = hosting_policy(body.remote_url, self.host_policy)
         transport = self.transport or ArchiveTransport(policy, self.credential_provider)
@@ -68,11 +69,12 @@ class RepositoryService:
         if body.expected_commit_sha is None:
             request.pop("expected_commit_sha")
         # Validate membership and key before any network/credential-provider side effect.
-        with self.store.transaction() as connection:
-            self.store._session(connection, session_id)
+        if session_id is not None:
+            with self.store.transaction() as connection:
+                self.store._session(connection, session_id)
         if not isinstance(key, str) or not 1 <= len(key) <= 128:
             raise ServiceError(422, "INVALID_REQUEST", "Idempotency key must contain 1-128 characters")
-        previous = self.store.idempotent_response(f"repository:import:{session_id}", key, request)
+        previous = self.store.idempotent_response(self.repositories.import_scope(session_id), key, request)
         if previous is not None:
             return previous
         if parent_snapshot_id:
@@ -105,11 +107,39 @@ class RepositoryService:
         previous = self.repositories.get(session_id, snapshot_id)
         return self.import_snapshot(session_id, {"remote_url": previous["remote_url"], **body}, key, snapshot_id)
 
+    def review_context(self, session_id, snapshot_id, version_id, query, key):
+        scope = f"repository:review-context:{session_id}:{version_id}"
+        request = {"snapshot_id": snapshot_id, "query": query}
+        return self._context(session_id, snapshot_id, key, scope, request, for_review=True)
+
     def materialize(self, session_id, snapshot_id, body, key):
+        if not isinstance(body, RepositorySelection):
+            body = RepositorySelectionRequest.model_validate(body)
+        snapshot = self.repositories.get(session_id, snapshot_id)
+        if body.manifest_sha256 != snapshot["manifest_sha256"]:
+            raise ServiceError(409, "REPOSITORY_MANIFEST_MISMATCH", "Snapshot manifest hash differs; reload the index")
+        scope = f"repository:context:{session_id}:{snapshot_id}"
+        if not body.files or (isinstance(body, RepositorySelectionRequest) and body.auto_select):
+            request = {"manifest_sha256": body.manifest_sha256, "auto_select": True, "query": body.query or ""}
+        else:
+            request = body.model_dump(exclude={"auto_select"}, exclude_none=True)
+        return self._context(session_id, snapshot_id, key, scope, request)
+
+    def _context(self, session_id, snapshot_id, key, scope, request, *, for_review=False):
+        # A retry must reuse the committed context even if the planner ranks files differently.
+        previous = self.store.idempotent_response(scope, key, request)
+        if previous is not None:
+            if for_review:
+                self.validate_source(session_id, previous["source"]["id"])
+            return previous
+        body = request
+        if for_review or request.get("auto_select"):
+            body = self.plan(session_id, snapshot_id, request["query"][:500])["selection"]
         selection = RepositorySelection.model_validate(body)
-        snapshot, text, excerpts = self._render_context(session_id, snapshot_id, selection)
+        _, text, excerpts = self._render_context(session_id, snapshot_id, selection)
         return self.repositories.save_context(session_id, snapshot_id, selection.model_dump(exclude_none=True),
-                                              key, text, excerpts, digest(text.encode()))
+                                              key, text, excerpts, digest(text.encode()), scope=scope, request=request,
+                                              for_review=for_review)
 
     def plan(self, session_id, snapshot_id, query, existing_sources=()):
         snapshot, contents = self.repositories.read_contents(session_id, snapshot_id)

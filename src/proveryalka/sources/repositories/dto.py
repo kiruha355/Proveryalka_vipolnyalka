@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 
-from ...contracts import Contract, Source
+from ...contracts import Contract, Session, Source
 
 
 class RepositoryBranchQuery(Contract):
@@ -52,6 +52,11 @@ class RepositorySnapshot(Contract):
     files: list[RepositoryFile]
     excluded: dict[str, int]
     policy_version: str
+
+
+class SessionRepositoryImport(Contract):
+    session: Session
+    snapshot: RepositorySnapshot
 
 
 class RepositoryRange(Contract):

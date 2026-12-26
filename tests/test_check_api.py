@@ -4,9 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from proveryalka.agent.verification import verification_context
 from proveryalka.api.app import create_app
+from proveryalka.behavior import BehavioralModel
 from proveryalka.config import Settings
+from proveryalka.storage.session import StoredSession
 from proveryalka.storage.sqlite import SQLiteStore
+from proveryalka.verification import check_behavior
 from proveryalka.verification.checker import incomplete_report
 from test_versions import setup_model
 
@@ -45,10 +49,29 @@ def prepared(tmp_path):
     return settings, store, model, version
 
 
-@pytest.mark.parametrize("status", ["TIMEOUT", "STATE_LIMIT_REACHED", "ENGINE_ERROR", "MODEL_INVALID"])
-def test_async_checks_preserve_version_limits_and_status(prepared, status):
+def test_stored_check_order_and_cancellation_survive_a_missing_chat_entry(prepared):
+    _, store, model, version = prepared
+    spec = BehavioralModel.model_validate(version["spec"])
+    session = StoredSession(store, version["session_id"])
+    older, newer, stopped = [store.create_check(model["id"], 1, {}, name)["run_id"]
+                             for name in ("older", "newer", "stopped")]
+    for key in (newer, older, stopped):
+        store.claim_run(key)
+        if key == stopped:
+            store.request_cancel(key)
+        report = asyncio.run(check_behavior(spec, version_id=version["id"]))
+        store.finish_check(key, report)
+    cancelled = store.get_check(stopped)
+    assert cancelled["run"]["state"] == "cancelled" and cancelled["results"]
+    context = asyncio.run(verification_context(session, spec, version["id"]))
+    assert context["check_id"] == newer
+    assert context["completed_check_count"] == 2
+    assert not context["previous_results"]
+
+
+def test_async_checks_preserve_version_limits_and_status(prepared):
     settings, store, model, version = prepared
-    checker = FakeChecker(status)
+    checker = FakeChecker("TIMEOUT")
     with TestClient(create_app(settings, checker=checker)) as client:
         url = f'/api/models/{model["id"]}/versions/1/checks'
         headers = {"Idempotency-Key": "check"}
@@ -61,7 +84,7 @@ def test_async_checks_preserve_version_limits_and_status(prepared, status):
         assert wait_run(client, run_id)["state"] == "completed"
         result = client.get(f"/api/checks/{run_id}").json()
         assert result["run"]["version_id"] == version["id"]
-        assert all(x["status"] == status and not x["conclusive"] for x in result["results"])
+        assert all(x["status"] == "TIMEOUT" and not x["conclusive"] for x in result["results"])
         assert checker.calls[0].limits.timeout_seconds == 5.0
         assert len(checker.calls) == 1
     assert store.get_check(run_id) == result

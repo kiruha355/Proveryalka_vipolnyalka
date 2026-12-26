@@ -57,7 +57,7 @@ class ComparisonDifference(Contract):
 
 
 class CandidateComparison(Contract):
-    status: Literal["pending", "matches", "mismatch", "incompatible_adapter", "execution_error"]
+    status: Literal["pending", "matches", "mismatch", "incompatible_adapter", "execution_error", "cancelled", "timeout"]
     snapshot_id: str
     commit_sha: str
     manifest_sha256: str

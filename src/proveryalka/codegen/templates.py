@@ -114,6 +114,8 @@ API = '''"""HTTP API сервиса: модель, текущее состоян
 from typing import Annotated, Optional, Union
 
 from fastapi import APIRouter, FastAPI, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
 
@@ -176,6 +178,20 @@ def create_app(database=None):
     router = APIRouter(prefix=API_PREFIX)
     store = state_store(database)
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, failure):
+        issues = failure.errors()
+        state_error = any(tuple(item["loc"][:2]) == ("body", "state") and item["type"] != "extra_forbidden"
+                          for item in issues)
+        code = "INVALID_STATE" if state_error else "INVALID_REQUEST"
+        message = "Некорректное состояние" if state_error else "Некорректные параметры запроса"
+        return JSONResponse(status_code=422, content={"error": {"code": code, "message": message},
+                                                      "detail": jsonable_encoder(issues)})
+
+    @app.exception_handler(RevisionConflict)
+    async def conflict(request, failure):
+        return error(409, "REVISION_CONFLICT", "Состояние изменилось. Перечитайте /state")
+
     def snapshot(current):
         state, revision = current
         return {"state": state, "revision": revision, "enabled": engine.enabled_transitions(state)}
@@ -206,8 +222,6 @@ def create_app(database=None):
         try:
             current = store.update(instance_id, lambda state: engine.apply(state, body.transition),
                                    expected_revision=body.expected_revision)
-        except RevisionConflict:
-            return error(409, "REVISION_CONFLICT", "Состояние изменилось; перечитайте /state")
         except REJECTIONS as failure:
             return rejection(body.transition, failure)
         return {**snapshot(current), "applied": body.transition}
@@ -221,10 +235,11 @@ def create_app(database=None):
         return {"state": following, "enabled": engine.enabled_transitions(following)}
 
     @router.post("/reset")
-    def reset(instance_id: InstanceID = "default"):
+    def reset(body: Optional[RevisionRequest] = None, instance_id: InstanceID = "default"):
         if unsupported_instance(instance_id):
             return error(422, "INSTANCE_UNSUPPORTED", "Именованные экземпляры требуют SQLite")
-        return snapshot(store.update(instance_id, lambda _: engine.initial_state()))
+        return snapshot(store.update(instance_id, lambda _: engine.initial_state(),
+                                     expected_revision=body.expected_revision if body else None))
 
     if APPLICATION_MODE == "agent":
         from .actions import ACTIONS

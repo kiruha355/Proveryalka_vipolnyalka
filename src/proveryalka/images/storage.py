@@ -84,6 +84,7 @@ class ImageStore:
         self.get(session_id, source_id)  # Enforce the same session boundary as content access.
         with self.store.transaction() as db:
             return [{"id": row["id"], "source_id": source_id, "state": row["state"],
+                     "region": json.loads(row["request_json"]).get("region"),
                      "error_code": row["error_code"],
                      "result": json.loads(row["response_json"]) if row["response_json"] else None}
                     for row in db.execute("SELECT * FROM image_analyses WHERE source_id=? ORDER BY created_at,id", (source_id,))]

@@ -81,7 +81,47 @@ def too_large(message):
     return invalid(message, "DOCUMENT_TOO_LARGE", 413)
 
 
-def decode_text(data):
+def upload_charset(content_type):
+    from python_multipart.multipart import parse_options_header
+
+    _, options = parse_options_header(content_type)
+    return options.get(b"charset", b"").decode("latin-1").strip().lower() or None
+
+
+def legacy_text(data):
+    # Для текста без указания кодировки сравниваем и регистры, и частые сочетания букв.
+    # Длинные ASCII-вставки между заголовком и текстом не должны вытеснять слова из выборки.
+    sample = bytearray()
+    for word in re.finditer(rb"[\x80-\xff]{1,16384}", data):
+        sample.extend(word[0])
+        sample.append(32)
+        if len(sample) >= 16384:
+            break
+    # Одиночные знаки вроде © ещё не означают, что весь текст записан в CP866.
+    if not re.search(rb"[\x80-\xff]{2}", sample) and not any(c.isalpha() for c in sample.decode("cp1251", "replace")):
+        return data.decode("cp1252", "replace")
+    pairs = (
+        "ст", "но", "то", "на", "ен", "ов", "ни", "ра", "во", "ко", "ро", "по", "пр", "не", "ть",
+        "го", "ос", "от", "ка", "ан", "те", "ер", "ор", "ал", "ре", "ол", "ли", "од", "ат", "ла",
+        "та", "ет", "ит", "ри", "ис", "за", "ве", "ий", "об", "ло", "ми", "пе", "ем", "со", "ав",
+        "ил", "ог", "ед", "ас", "ак", "ый", "ва", "ом", "вр", "ма", "хо", "сх",
+    )
+
+    def score(encoding):
+        value = sample.decode(encoding, "replace")
+        lower = value.lower()
+        common = sum(lower.count(letter) for letter in "оеаинтсрвлкмдпу")
+        russian = len(re.findall("[а-яё]", lower))
+        return russian + common + sum(lower.count(pair) for pair in pairs) - len(re.findall("[а-яё][А-ЯЁ]", value))
+
+    encoding = max(("cp1251", "koi8-r", "cp866"), key=score)
+    foreign = [char for char in sample.decode(encoding, "replace") if ord(char) > 127]
+    if sum(char.isalpha() and "Ѐ" <= char <= "ӿ" for char in foreign) < len(foreign) / 2:
+        encoding = "cp1252"
+    return data.decode(encoding, "replace")
+
+
+def decode_text(data, charset=None, *, html=False):
     for mark, encoding in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
                            (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
         if data.startswith(mark):
@@ -91,15 +131,20 @@ def decode_text(data):
             except UnicodeDecodeError:
                 continue
     else:
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            # Без метки кодировки: среди русских кодировок верная даёт больше частых строчных букв.
-            variants = [data.decode(name, "replace") for name in ("cp1251", "koi8-r", "cp866")]
-            text = max(variants, key=lambda value: sum(value.count(letter) for letter in "оеаинтсрвлкмдпу"))
-            foreign = [char for char in text if ord(char) > 127]
-            if sum(char.isalpha() and "Ѐ" <= char <= "ӿ" for char in foreign) < len(foreign) / 2:
-                text = data.decode("cp1252", "replace")
+        declaration = re.match(rb"""\s*<\?xml\b[^>]*?\bencoding\s*=\s*['"]([\w.-]+)""", data[:4096], re.IGNORECASE)
+        if html and not declaration:
+            declaration = re.search(rb"""<meta\b[^>]*?\bcharset\s*=\s*['"]?\s*([\w.-]+)""", data[:4096], re.IGNORECASE)
+        declared = declaration[1].decode("ascii") if declaration else None
+        for encoding in (charset.strip() if charset else None, declared, "utf-8"):
+            if not encoding or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", encoding):
+                continue
+            try:
+                text = data.decode(encoding)
+                break
+            except (UnicodeError, LookupError):
+                continue
+        else:
+            text = legacy_text(data)
     if any(ord(char) < 32 and char not in "\t\n\r\f\x1b" for char in text) or text.count("�") > len(text) / 100:
         raise invalid("File is binary and has no readable text", "UNSUPPORTED_DOCUMENT", 415)
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
@@ -111,44 +156,89 @@ class HtmlText(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts, self.hidden = [], None
+        self.blocks, self.pre = [], False
+
+    def flush(self):
+        text = "".join(self.parts)
+        if self.pre:
+            text = text.strip("\n")
+        else:
+            text = "\n".join(line.strip() for line in text.split("\n") if line.strip())
+        if text:
+            self.blocks.append(text)
+        self.parts.clear()
 
     def handle_starttag(self, tag, attrs):
+        if tag == "pre":
+            self.flush()
+            self.pre = True
+            return
         if tag in ("script", "style") and self.hidden is None:
             self.hidden = tag
         self.parts.append("\n" if tag in self.BLOCKS else "\t" if tag in ("td", "th") else "")
 
     def handle_endtag(self, tag):
+        if tag == "pre":
+            self.flush()
+            self.pre = False
+            return
         if tag == self.hidden:
             self.hidden = None
         self.parts.append("\n" if tag in self.BLOCKS else "")
 
     def handle_data(self, data):
         if self.hidden is None:
-            self.parts.append(re.sub(r"\s+", " ", data))
+            self.parts.append(data if self.pre else re.sub(r"\s+", " ", data))
 
 
 def html_text(markup):
     parser = HtmlText()
     parser.feed(markup)
     parser.close()
-    lines = (line.strip() for line in "".join(parser.parts).split("\n"))
-    return "\n".join(line for line in lines if line)
+    parser.flush()
+    return "\n".join(parser.blocks)
 
 
 def mail_text(data):
     """Письмо или веб-архив MHTML; в таком же виде Confluence выгружает страницы в .doc."""
-    message = email.message_from_bytes(data, policy=email.policy.default)
-    parts = [f"{name}: {message[key]}" for name, key in (("Тема", "subject"), ("От", "from"), ("Дата", "date")) if message[key]]
-    plain, markup, skipped = [], [], []
-    for part in message.walk():
+    skipped = []
+
+    def body(part):
+        # Не спускаемся внутрь вложенного письма, даже когда у него есть текстовая часть.
+        kind = part.get_content_type()
+        if part is not message and (part.get_content_disposition() == "attachment" or kind == "message/rfc822"
+                                    or kind in ("text/plain", "text/html") and part.get_filename()):
+            name = part.get_filename() or f"Вложение {len(skipped) + 1}"
+            skipped.append({"path": clean_filename(name), "reason": "Вложение: приложите его отдельно"})
+            return ""
+        if kind == "multipart/alternative":
+            failure = None
+            for child in sorted(part.iter_parts(), key=lambda item: item.get_content_type() != "text/plain"):
+                try:
+                    text = body(child)
+                except ServiceError as error:
+                    if error.code != "UNSUPPORTED_DOCUMENT":
+                        raise
+                    failure = error
+                    continue
+                if text.strip():
+                    return text
+            if failure:
+                raise failure
+            return ""
         if part.is_multipart():
-            continue
-        if part.get_filename() and part.get_content_disposition() == "attachment":
-            skipped.append({"path": clean_filename(part.get_filename()), "reason": "Вложение: приложите его отдельно"})
-        elif part.get_content_type() in ("text/plain", "text/html"):
-            text = decode_text(part.get_payload(decode=True) or b"")
-            (plain if part.get_content_type() == "text/plain" else markup).append(text)
-    return "\n\n".join([*parts, *(plain or [html_text(text) for text in markup])]), skipped
+            return "\n\n".join(text for child in part.iter_parts() if (text := body(child)).strip())
+        if kind not in ("text/plain", "text/html"):
+            return ""
+        text = decode_text(part.get_payload(decode=True) or b"", part.get_content_charset(), html=kind == "text/html")
+        return html_text(text) if kind == "text/html" else text
+
+    try:
+        message = email.message_from_bytes(data, policy=email.policy.default)
+        parts = [f"{name}: {message[key]}" for name, key in (("Тема", "subject"), ("От", "from"), ("Дата", "date")) if message[key]]
+        return "\n\n".join([*parts, body(message)]), skipped
+    except RecursionError as error:
+        raise invalid("Email structure is too deep") from error
 
 
 def pdf_text(data, deadline):
@@ -310,7 +400,7 @@ class Extraction:
             raise invalid("Archive cannot be read") from error
         return kind
 
-    def read(self, path, data, depth=0):
+    def read(self, path, data, depth=0, *, charset=None):
         """Добавляет текст файла в texts и возвращает его вид."""
         kind = extension(path)
         if not data:
@@ -339,7 +429,7 @@ class Extraction:
 
         skipped = []
         if kind in OFFICE:
-            text = office_text(OFFICE[kind], data)
+            text, skipped = office_text(OFFICE[kind], data)
             kind = OFFICE[kind] if OFFICE[kind] != "odf" else kind
         elif data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
             try:
@@ -352,8 +442,9 @@ class Extraction:
                 if "[Content_Types].xml" in names:
                     raise invalid("Unknown Office format", "UNSUPPORTED_DOCUMENT", 415)
                 return self.archive("zip", data, path, depth)
-            text, kind = office_text(office, data), "odt" if office == "odf" else office
-        elif b"%PDF-" in data[:1024] or kind == "pdf":
+            text, skipped = office_text(office, data)
+            kind = "odt" if office == "odf" else office
+        elif kind == "pdf" or (data[:1024].lstrip().startswith(b"%PDF-") and b"%%EOF" in data[-1024:]):
             kind, (text, skipped) = "pdf", pdf_text(data, self.deadline)
         elif data.startswith(b"{\\rtf"):
             kind, text = "rtf", rtf_text(data)
@@ -362,12 +453,12 @@ class Extraction:
         elif kind == "eml" or re.search(rb"^MIME-Version:", data[:4096], re.I | re.M) and kind in ("doc", ""):
             kind, (text, skipped) = "eml", mail_text(data)
         else:
-            text = decode_text(data)
+            text = decode_text(data, charset, html=kind in ("html", "doc", "xls"))
             if kind == "html" or kind in ("doc", "xls") and re.search(r"<html|<!doctype html", text[:4096], re.I):
                 kind, text = "html", html_text(text)
             kind = kind or "txt"
-        text = text.strip()
-        if not text:
+        text = text.strip("\n") if kind in ("html", "docx", "odt", "ods", "odp", "tsv") else text.strip()
+        if not text.strip():
             raise invalid("File contains no text", "DOCUMENT_EMPTY")
         self.texts.append((path, text, kind))
         for item in skipped:
@@ -386,24 +477,25 @@ def fit(texts, skip, max_chars):
     chosen, used = [], 0
     for path, text, _ in sorted(texts, key=rank):
         block = f"Файл: {path}\n\n{text}"
-        if used + len(block) + 2 > max_chars:
+        required = len(block) + (2 if chosen else 0)
+        if used + required > max_chars:
             skip(path, "Не поместился в предел объёма текста")
             continue
         chosen.append((path, block))
-        used += len(block) + 2
+        used += required
     if not chosen:
         raise invalid("No archive file fits the configured input limit", "INPUT_LIMIT")
     return "\n\n".join(block for _, block in sorted(chosen))
 
 
-def extract_document(filename, data, max_bytes, max_chars):
+def extract_document(filename, data, max_bytes, max_chars, *, charset=None):
     name = clean_filename(filename)
     if not data:
         raise invalid("Document is empty", "DOCUMENT_EMPTY")
     if len(data) > max_bytes:
         raise too_large(f"Document exceeds {max_bytes} bytes")
     extraction = Extraction()
-    kind = extraction.read(name, data)
+    kind = extraction.read(name, data, charset=charset)
     if kind in ("zip", "tar"):
         if not extraction.texts:
             reasons = {item["reason"] for item in extraction.skipped}

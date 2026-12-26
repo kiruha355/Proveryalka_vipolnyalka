@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError } from "../../api/http";
 import type { Generation, TestRun } from "../contract";
 import { isTerminalTestRun } from "../contract";
 import { testsProvenance } from "../manifest";
-import { codegenErrorMessage, newActionKey, type CodegenProvider } from "../provider";
+import { codegenErrorMessage, newActionKey, shouldResetActionKey, type CodegenProvider } from "../provider";
 import { useRunPolling } from "../useRunPolling";
 import { RepositoryComparison } from "./RepositoryComparison";
 import { TestResultsPanel } from "./TestResultsPanel";
@@ -56,7 +55,7 @@ export function SandboxPanel({ provider, generation, runnable }: {
     );
     return () => controller.abort();
   }, [provider, loadingLogId]);
-  const action = async (fn: () => Promise<TestRun>) => {
+  const action = async (fn: () => Promise<TestRun | null>) => {
     setTestBusy(true);
     setTestError(null);
     setLog(null);
@@ -71,7 +70,7 @@ export function SandboxPanel({ provider, generation, runnable }: {
     } catch (e) {
       if (alive.current) {
         setTestError(codegenErrorMessage(e));
-        if (e instanceof ApiError) testKey.current = null;
+        if (shouldResetActionKey(e)) testKey.current = null;
       }
     } finally {
       if (alive.current) setTestBusy(false);
@@ -112,17 +111,15 @@ export function SandboxPanel({ provider, generation, runnable }: {
               : "Отменить тесты"}
           </button>
         )}
-        {test && (
-          <button
-            className="pv-button"
-            disabled={testBusy}
-            onClick={() =>
-              action(() => provider.getTestRun(test.test_run_id))
-            }
-          >
-            Обновить тесты
-          </button>
-        )}
+        <button
+          className="pv-button"
+          disabled={testBusy}
+          onClick={() => action(async () =>
+            (await provider.listTestRuns(generation.generation_id)).at(-1) ?? null
+          )}
+        >
+          Обновить тесты
+        </button>
         {test?.log_available && (
           <button
             className="pv-button"

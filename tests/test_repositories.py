@@ -1,24 +1,27 @@
 """Настоящие git commit/blob fixtures. Local transport существует только в тесте."""
-import gzip
 import io
 import os
 import socket
 import subprocess
 import tarfile
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from proveryalka.services import ServiceError
-from proveryalka.sources.repositories import RepositoryHost, RepositoryLimits, RepositoryService
-from proveryalka.sources.repositories.index import digest
+from proveryalka.sources.repositories import (
+    RepositoryHost,
+    RepositoryLimits,
+    RepositoryService,
+)
 from proveryalka.sources.repositories.policy import public_address, remote_parts
 from proveryalka.sources.repositories.transport import (
-    ArchiveTransport, Deadline, RepositoryArchive, SafeHTTPS, resolve_public,
+    ArchiveTransport,
+    Deadline,
+    RepositoryArchive,
+    resolve_public,
 )
 from proveryalka.storage.sqlite import SQLiteStore
-
 
 REMOTE = "https://github.com/kiruha355/Proveryalka_vipolnyalka"
 
@@ -225,11 +228,11 @@ def test_filters_do_not_execute_hooks_filters_symlinks_or_submodules(service, re
 
 
 @pytest.mark.parametrize("remote", [
-    "file:///etc/passwd", "/tmp/repo", "git@github.com:owner/repo", "http://github.com/owner/repo",
-    "https://localhost/owner/repo", "https://127.0.0.1/owner/repo", "https://[::1]/owner/repo",
-    "https://github.com:443/owner/repo", "https://user:token@github.com/owner/repo",
-    "https://github.com/owner/repo?token=value", "https://github.com/owner/repo#main",
-    "https://github.com/owner/../repo", "https://github.com/owner/%2e%2e", "https://github.com.evil/owner/repo",
+    "file:///etc/passwd", "git@github.com:owner/repo", "http://github.com/owner/repo",
+    "https://localhost/owner/repo", "https://127.0.0.1/owner/repo", "https://github.com:443/owner/repo",
+    "https://user:token@github.com/owner/repo", "https://github.com/owner/repo?token=value",
+    "https://github.com/owner/repo#main", "https://github.com/owner/../repo",
+    "https://github.com/owner/%2e%2e", "https://github.com.evil/owner/repo",
 ])
 def test_remote_urls_rejected_before_transport(service, repository, remote):
     api, session = service

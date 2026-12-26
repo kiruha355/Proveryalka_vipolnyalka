@@ -1,4 +1,5 @@
 import pytest
+import test_ownership
 from fastapi.testclient import TestClient
 
 from proveryalka.agent import dialogue
@@ -7,14 +8,102 @@ from proveryalka.config import Settings
 from test_analyst_http import TEXT, Script, draft, question
 from test_check_api import wait_run
 from test_documents import docx
-from test_ownership import users  # noqa: F401
 from test_repositories import GitFixture, REMOTE, selection
+
+users = test_ownership.users
 
 
 def post(client, path, body, key, status):
     response = client.post(path, json=body, headers={"Idempotency-Key": key})
     assert response.status_code == status, response.text
     return response.json()
+
+
+def test_new_chat_import_is_atomic_and_retries_are_scoped_to_the_owner(tmp_path, users):
+    repo = GitFixture(tmp_path / "git")
+    users.app.state.repositories.transport = repo
+    large = "x" * (256 * 1024 + 1)
+    repo.write("app.js", large)
+    repo.write("web/package-lock.json", large)
+    repo.commit()
+    users.switch("alice")
+    path = "/api/sessions/from-repository"
+    body = {"remote_url": REMOTE}
+    assert post(users, path, body, "first", 413)["error"]["code"] == "REPOSITORY_FILE_SIZE_LIMIT"
+    assert users.get("/api/sessions").json() == []
+
+    repo.write("app.js", "export const state = 'new'\n")
+    repo.commit()
+    result = post(users, path, body, "first", 201)
+    assert post(users, path, body, "first", 201) == result
+    assert users.get("/api/sessions").json() == [result["session"]]
+    snapshot = result["snapshot"]
+    assert snapshot["session_id"] == result["session"]["id"]
+    assert [file["path"] for file in snapshot["files"]] == ["app.js"]
+    assert snapshot["excluded"] == {"oversized_dependency_lock": 1}
+    endpoint = f"/api/sessions/{snapshot['session_id']}/repositories/{snapshot['id']}/selection"
+    missing = post(users, endpoint, {"query": "Только web/package-lock.json"}, "scope", 422)
+    assert missing["error"]["code"] == "REPOSITORY_FILE_UNAVAILABLE"
+    users.switch("bob")
+    assert users.get("/api/sessions").json() == []
+    assert post(users, path, body, "first", 201)["session"]["id"] != snapshot["session_id"]
+    users.switch("alice")
+    assert users.delete(f"/api/sessions/{snapshot['session_id']}").status_code == 204
+    assert post(users, path, body, "first", 201)["session"]["id"] != snapshot["session_id"]
+
+
+def test_explicit_config_scope_survives_automatic_selection_and_reopening(tmp_path):
+    repo = GitFixture(tmp_path / "git")
+    repo.write("package.json", '{"scripts":{"start":"node app.js"}}')
+    repo.write("web/package.json", '{"name":"web"}')
+    repo.write(".github/workflows/test.yml", "name: Tests\n")
+    repo.write("README", "Hello World!\n")
+    repo.write("app.js", "const state = 'new'\n")
+    repo.write("empty.js", "")
+    repo.write("web/LICENSE", "Web\n")
+    repo.write("api/LICENSE", "API\n")
+    repo.commit()
+    app = create_app(Settings(database_path=tmp_path / "db"), codegen_sandbox=object())
+    app.state.repositories.transport = repo
+    with TestClient(app) as client:
+        result = post(client, "/api/sessions/from-repository", {"remote_url": REMOTE}, "first", 201)
+        snapshot = result["snapshot"]
+        root = f"/api/sessions/{snapshot['session_id']}/repositories/{snapshot['id']}"
+        plan = post(client, root + "/selection", {}, "default", 200)
+        assert "README" in {item["path"] for item in plan["selection"]["files"]}
+        for query in ("Режим разрешён только при запуске, см. README", "Проверь только сервер на node.js",
+                      "Check only license renewal", "Allow only file owners", "Node.js", "Проверь только Next.js",
+                      "Проверь только node.js приложение", "Check only Node.js and authentication",
+                      "CI/CD", "Проверь только GET/POST запросы", "Only HTTP/1.1 requests",
+                      'Check "license renewal" flow', "Проверь «license key»", "Check only Node.js and Vue.js"):
+            plan = post(client, root + "/selection", {"query": query}, "plan", 200)
+            assert "app.js" in {item["path"] for item in plan["selection"]["files"]}
+        for query, paths in (("Only App.js, README, and package.json", {"app.js", "README", "package.json"}),
+                             ("Только файл README и файл web/license", {"README", "web/LICENSE"})):
+            plan = post(client, root + "/selection", {"query": query}, "plan", 200)
+            assert {item["path"] for item in plan["selection"]["files"]} == paths
+        for query, code in (("Только package.json и missing.py", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ("Только missing.js и app.js", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ("Только файл Next.js", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ("Только ./src/LICENSE", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ("Только файл .env", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ("Только файл yarn.lock", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ("файл secret.py", "REPOSITORY_FILE_UNAVAILABLE"),
+                            ('Check "license" flow', "REPOSITORY_FILE_AMBIGUOUS"),
+                            ("Only LICENSE", "REPOSITORY_FILE_AMBIGUOUS"),
+                            ("Проверь empty.js и app.js", "REPOSITORY_NO_CONTEXT")):
+            assert post(client, root + "/selection", {"query": query}, "plan", 422)["error"]["code"] == code
+        for path in ("package.json", "web/package.json", ".github/workflows/test.yml"):
+            query = f"Проверь только `{path}`."
+            plan = post(client, root + "/selection", {"query": query}, "plan", 200)
+            assert [item["path"] for item in plan["selection"]["files"]] == [path]
+            body = {"manifest_sha256": snapshot["manifest_sha256"], "query": query, "auto_select": True}
+            context = post(client, root + "/context", body, path, 201)
+            assert [item["path"] for item in context["excerpts"]] == [path]
+            assert post(client, root + "/context", plan["selection"], path, 409)["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+            assert post(client, root + "/context", body, path, 201) == context
+            summary = client.get(root + "/context").json()
+            assert summary["query"] == query and summary["ranges"] == plan["selection"]["files"]
 
 
 def test_snapshot_file_ranges_are_immutable_and_owner_scoped(tmp_path, users):

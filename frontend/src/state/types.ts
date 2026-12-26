@@ -40,7 +40,7 @@ export interface CheckRunView {
   explanation?: ExplanationView;
   runId: string;
   versionId: string | null;
-  /** Client time the check was requested; null for runs discovered on the server. */
+  /** Server start time, falling back to local request time while queued. */
   startedAt: string | null;
   run: Run | null;
   /** null until GET /api/checks/{id} answered; [] means the server has no report yet. */

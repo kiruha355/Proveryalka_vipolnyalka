@@ -32,11 +32,14 @@ class VersionStore:
     def create_model(self, session_id, body, key):
         with self.transaction(write=True) as connection:
             self._session(connection, session_id)
-            def action():
-                result = {"id": "m_" + uuid4().hex, "session_id": session_id, "name": body["name"]}
-                connection.execute("INSERT INTO models VALUES (:id,:session_id,:name)", result)
-                return result
-            return self._idempotent(connection, f"model:create:{session_id}", key, body, action)
+            return self._create_model(connection, session_id, body, key)
+
+    def _create_model(self, connection, session_id, body, key):
+        def action():
+            result = {"id": "m_" + uuid4().hex, "session_id": session_id, "name": body["name"]}
+            connection.execute("INSERT INTO models VALUES (:id,:session_id,:name)", result)
+            return result
+        return self._idempotent(connection, f"model:create:{session_id}", key, body, action)
 
     def list_models(self, session_id):
         with self.transaction() as connection:
@@ -49,16 +52,34 @@ class VersionStore:
         except (ValidationError, KeyError) as error:
             raise ServiceError(422, "MODEL_INVALID", "Invalid behavioral model") from error
         with self.transaction(write=True) as connection:
-            model = self._model(connection, model_id)
-            # A valid model's embedded sources must also belong to the durable session.
-            for source in spec.sources:
-                row = connection.execute("SELECT text FROM sources WHERE id=? AND session_id=?", (source.id, model["session_id"])).fetchone()
-                if source.session_id != model["session_id"] or row is None or row["text"] != source.text:
-                    raise ServiceError(404, "SOURCE_NOT_FOUND", "Model source does not match the session source")
             return self._idempotent(connection, f"version:create:{model_id}", key, body,
                                     lambda: self._insert_version(connection, model_id, spec, body.get("parent_id")))
 
+    def _save_analyst_version(self, connection, session_id, behavior, parent_id):
+        if parent_id:
+            previous = connection.execute(
+                "SELECT v.* FROM model_versions v JOIN models m ON m.id=v.model_id WHERE m.session_id=? AND v.id=?",
+                (session_id, parent_id),
+            ).fetchone()
+            if previous is None:
+                raise ServiceError(404, "NOT_FOUND", "Version not found in session")
+            model_id = previous["model_id"]
+        else:
+            model_id = self._create_model(connection, session_id, {"name": "Analyst model"}, "analyst-model")["id"]
+            previous = connection.execute(
+                "SELECT * FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1", (model_id,),
+            ).fetchone()
+        if previous is not None and previous["spec_hash"] == spec_hash(behavior):
+            return previous, False
+        return self._insert_version(connection, model_id, behavior, parent_id), True
+
     def _insert_version(self, connection, model_id, spec, parent):
+        model = self._model(connection, model_id)
+        # A valid model's embedded sources must also belong to the durable session.
+        for source in spec.sources:
+            row = connection.execute("SELECT text FROM sources WHERE id=? AND session_id=?", (source.id, model["session_id"])).fetchone()
+            if source.session_id != model["session_id"] or row is None or row["text"] != source.text:
+                raise ServiceError(404, "SOURCE_NOT_FOUND", "Model source does not match the session source")
         last = connection.execute("SELECT id,number FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1", (model_id,)).fetchone()
         number = last["number"] + 1 if last else 1
         if parent is not None:

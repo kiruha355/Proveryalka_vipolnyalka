@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from collections import Counter
 from typing import Protocol
 
 from ..behavior import BehavioralModel, evaluate, initial_state, step
@@ -23,6 +24,30 @@ class InvalidCheckResult(ValueError):
 def spec_hash(model: BehavioralModel) -> str:
     data = json.dumps(model.model_dump(mode="json"), sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def usable_property_results(reports, property_ids):
+    """Результаты одной модели, которые можно использовать вне исходного отчёта."""
+    names = Counter(pid.casefold() for pid in property_ids)
+    for source, report in reports:
+        # До v3 два свойства TLC могли прочитать один и тот же конфиг на
+        # томе без учёта регистра. Проверяем имена всей модели, даже при частичном запуске.
+        engine = report.engine
+        legacy = engine and engine.name == "TLC" and engine.compiler_version in (None, "1", "2")
+        for result in report.results:
+            if legacy and names[result.property_id.casefold()] > 1:
+                continue
+            yield source, result
+
+
+def latest_property_results(reports, property_ids):
+    """Отчёты одной версии от новых к старым, с привязкой к источнику результата."""
+    decisive, incomplete = {}, {}
+    for source, result in usable_property_results(reports, property_ids):
+        # Некорректная модель блокирует возврат к прежнему доказательству.
+        target = decisive if result.conclusive or result.status == "MODEL_INVALID" else incomplete
+        target.setdefault(result.property_id, (source, result))
+    return incomplete | decisive
 
 
 def incomplete_report(request, status, message, executed):
@@ -119,7 +144,7 @@ async def check_behavior(
     else:
         try:
             report = await asyncio.wait_for(checker.check(request), timeout=request.limits.timeout_seconds)
-        except TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             report = incomplete_report(request, "TIMEOUT", "Проверяющий адаптер не вернул результат за отведённое время", True)
         except CheckerError as error:
             report = incomplete_report(request, "ENGINE_ERROR", str(error), True)

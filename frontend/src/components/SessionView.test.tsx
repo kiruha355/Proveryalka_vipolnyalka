@@ -1,11 +1,15 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { workspaceViews } from "../../../frontend-extensions/src";
 import { DemoApi } from "../api/demo";
 import type { FileContextRef, ModelVersion } from "../api/types";
+import { registerWorkspaceView, resetExtensions } from "../app/extensions";
 import { focusGeneratedFile } from "../extensions/load";
 import { SessionView } from "./SessionView";
 
 vi.mock("../extensions/load", () => ({ focusGeneratedFile: vi.fn() }));
+beforeAll(() => registerWorkspaceView(workspaceViews.find(view => view.id === "files")!));
+afterAll(resetExtensions);
 
 it.each(["loaded", "retry", "missing"])("keeps a chat file link while versions load (%s)", async (outcome) => {
   vi.mocked(focusGeneratedFile).mockClear();

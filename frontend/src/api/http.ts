@@ -17,11 +17,17 @@ interface RequestOptions {
   key?: string;
   signal?: AbortSignal;
   headers?: Record<string, string>;
+  resumeRead?: boolean;
 }
 
 const segment = encodeURIComponent;
 const imagesPath = (sessionId: string) => `/api/sessions/${segment(sessionId)}/images`;
 const imagePath = (sessionId: string, sourceId: string) => `${imagesPath(sessionId)}/${segment(sourceId)}`;
+
+function discardResponse(response: Response) {
+  // The browser may already have terminated the stream via the request signal.
+  void response.body?.cancel().catch(() => {});
+}
 
 export interface AuthUser {
   id: string;
@@ -56,6 +62,8 @@ export class HttpApi implements ProveryalkaApi {
   private readonly onAuthError?: AccountTransport["onAuthError"];
   private csrfToken: string | null;
   private authEpoch = 0;
+  private recoverReads = false;
+  private pendingLogin?: AbortController;
   private capabilitiesPromise: Promise<ApiCapabilities> | null = null;
 
   readonly reviews = reviewHttp((method, path, options) => this.request(method, path, options));
@@ -87,20 +95,59 @@ export class HttpApi implements ProveryalkaApi {
     );
   }
 
+  /** Only a mounted workspace can show the re-login dialog and continue its reads. */
+  mountWorkspace() {
+    this.recoverReads = true;
+    return () => {
+      this.recoverReads = false;
+      this.releaseReads();
+    };
+  }
+
+  private releaseReads() {
+    this.pendingLogin?.abort();
+    this.pendingLogin = undefined;
+  }
+
   suspendAccount() {
     this.csrfToken = null;
     this.authEpoch++;
+    this.releaseReads();
   }
 
   resumeAccount(session: AuthSession) {
     if (this.ownerId !== session.user.id) throw new Error("Workspace account mismatch");
     this.csrfToken = session.csrf_token;
+    this.releaseReads();
   }
 
   /** Also used by optional file extensions, so downloads share account state. */
-  readonly fetchWithSession: FetchLike = async (input, init) => {
+  readonly fetchWithSession = async (input: RequestInfo | URL, init?: RequestInit, resumeRead = true): Promise<Response> => {
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    if (!resumeRead || !this.recoverReads || method.toUpperCase() !== "GET") return this.fetchOnce(input, init);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    for (;;) {
+      const epoch = this.authEpoch;
+      try {
+        const response = await this.fetchOnce(input, init);
+        if (epoch === this.authEpoch) return response;
+        discardResponse(response);
+      } catch (error) {
+        if (!requiresSignIn(error) || (epoch === this.authEpoch && !this.pendingLogin)) throw error;
+      }
+      // Another request may have already triggered (and even completed) sign-in.
+      const pending = this.pendingLogin?.signal;
+      if (pending) {
+        const wake = signal ? AbortSignal.any([signal, pending]) : pending;
+        if (!wake.aborted) await new Promise<void>(resolve => wake.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      if (signal?.aborted || !this.recoverReads || !this.csrfToken) throw new ApiError("aborted", "Запрос отменён");
+    }
+  };
+
+  private async fetchOnce(input: RequestInfo | URL, init?: RequestInit) {
     const epoch = this.authEpoch;
-    const signal = init?.signal;
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const signedOut = () => new ApiError("http", "Требуется вход", { status: 401, code: "AUTH_REQUIRED" });
     if (this.ownerId && !this.csrfToken) {
       throw signedOut();
@@ -112,8 +159,10 @@ export class HttpApi implements ProveryalkaApi {
     }
     const response = await this.fetcher(input, { ...init, headers, credentials: "include" });
     const checkLifetime = () => {
+      if (!signal?.aborted && epoch === this.authEpoch) return;
+      discardResponse(response);
       if (signal?.aborted) throw new ApiError("aborted", "Запрос отменён");
-      if (epoch !== this.authEpoch) throw signedOut();
+      throw signedOut();
     };
     checkLifetime();
     if (this.onAuthError && (response.status === 401 || response.status === 403)) {
@@ -121,11 +170,12 @@ export class HttpApi implements ProveryalkaApi {
       checkLifetime();
       if (requiresSignIn(error)) {
         this.suspendAccount();
+        if (this.recoverReads) this.pendingLogin = new AbortController();
         this.onAuthError(error);
       }
     }
     return response;
-  };
+  }
 
   async me(signal?: AbortSignal): Promise<AuthSession> {
     return authSession(await this.request("GET", "/api/auth/me", { signal }));
@@ -219,9 +269,8 @@ export class HttpApi implements ProveryalkaApi {
   }
   async uploadDocument(sessionId: string, file: File, key: string, signal?: AbortSignal) {
     const body = new FormData(); body.append("file", file);
-    const response = await this.send("POST", `/api/sessions/${segment(sessionId)}/documents`, {body, key, signal});
-    if (!response.ok) throw await errorFrom(response);
-    const data = expect(await response.json(), isDocumentUpload, "Загруженный документ");
+    const response = await this.request("POST", `/api/sessions/${segment(sessionId)}/documents`, { body, key, signal });
+    const data = expect(response, isDocumentUpload, "Загруженный документ");
     return {id: data.source.id, session_id: sessionId, filename: data.document.filename,
       media_type: data.document.media_type, size: data.document.size_bytes, status: "extracted" as const,
       text: data.source.text, error: null, skipped: data.document.skipped};
@@ -327,6 +376,10 @@ export class HttpApi implements ProveryalkaApi {
     return expectList(await this.request("GET", `/api/models/${segment(modelId)}/versions`, { signal }), isModelVersion, "Список версий");
   }
 
+  async getVersion(modelId: string, number: number, signal?: AbortSignal) {
+    return expect(await this.request("GET", `/api/models/${segment(modelId)}/versions/${number}`, { signal }), isModelVersion, "Версия");
+  }
+
   async listCheckRuns(version: CheckVersion, signal?: AbortSignal) {
     const runs = expectList(
       await this.request("GET", `/api/models/${segment(version.model_id)}/versions/${version.number}/checks`, { signal }),
@@ -383,7 +436,7 @@ export class HttpApi implements ProveryalkaApi {
         credentials: "include",
         body: options.body === undefined ? undefined : options.body instanceof FormData ? options.body : JSON.stringify(options.body),
         signal: options.signal,
-      });
+      }, options.resumeRead);
     } catch (error) {
       if (options.signal?.aborted) throw new ApiError("aborted", "Запрос отменён");
       if (error instanceof ApiError) throw error;
@@ -399,7 +452,7 @@ export class HttpApi implements ProveryalkaApi {
       return await response.json();
     } catch {
       if (options.signal?.aborted) throw new ApiError("aborted", "Запрос отменён");
-      throw new ApiError("malformed", `Ответ ${method} ${path} не является JSON`, { status: response.status });
+      throw new ApiError("malformed", "не удалось прочитать JSON", { status: response.status });
     }
   }
 }

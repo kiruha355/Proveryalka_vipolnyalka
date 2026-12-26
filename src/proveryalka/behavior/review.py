@@ -4,11 +4,11 @@
 ошибку: автор модели пересматривает запись и может оставить её прежней.
 """
 from collections import deque
-from itertools import product
+from itertools import chain, product
 
 from .contracts import BooleanDomain, IntegerDomain
 from .expressions import BinaryExpression, LiteralExpression, UnaryExpression, VariableExpression
-from .runtime import evaluate, initial_state
+from .runtime import OPERATIONS, evaluate, initial_state
 from .validation import contains
 
 
@@ -61,6 +61,8 @@ def combinations(expression, model):
         if isinstance(domain, BooleanDomain):
             values[variable.id] = (False, True)
         elif isinstance(domain, IntegerDomain):
+            if domain.maximum - domain.minimum >= MAX_VALUES:
+                return None
             values[variable.id] = range(domain.minimum, domain.maximum + 1)
         else:
             values[variable.id] = domain.values
@@ -114,33 +116,87 @@ def predicate_remark(prop, model):
     return None
 
 
+def shared_conditions(model) -> list[str]:
+    """По одному сообщению на группу равносильных проверок разных требований."""
+    if len(model.properties) < 2:
+        return []
+    groups = {}
+    for prop in model.properties:
+        names = frozenset(variables_of(prop.predicate))
+        if not names or prop.origin != "requirement" or prop.kind == "deadlock_free":
+            continue
+        states = combinations(prop.predicate, model)
+        if states is None:
+            continue
+        # Запрет P и инвариант ¬P проверяют одно ограничение. Достижимость — отдельная цель.
+        values = tuple(evaluate(prop.predicate, state) != (prop.kind == "forbidden_state") for state in states)
+        if len(set(values)) < 2:
+            continue
+        groups.setdefault((prop.kind == "reachable", names, values), []).append(prop)
+    found = []
+    for group in groups.values():
+        if len({frozenset(p.requirement_ids) for p in group}) < 2:
+            continue
+        rules = ", ".join(f"«{p.name}» ({p.id})" for p in sorted(group, key=lambda p: p.id))
+        found.append(f"Проверки {rules} равносильны. Если требования различаются порядком событий, "
+                     "эти проверки его не различают.")
+    return found
+
+
 def unbounded(model, steps):
-    """Действия, которые выводят значение за область, пока все правила соблюдены: проверка на этом остановится."""
-    rules = [prop for prop in model.properties if prop.kind in ("invariant", "forbidden_state")]
+    """Каждое свойство проверяется отдельно. Нарушение одного не останавливает обход для остальных."""
     found = {}
-    for identifier, before, after in steps:
-        outside = [variable.id for variable in model.variables if not contains(variable.domain, after[variable.id])]
-        if outside and (identifier, outside[0]) not in found and all(
-                evaluate(prop.predicate, before) == (prop.kind == "invariant") for prop in rules):
-            found[identifier, outside[0]] = (
-                f"действие {identifier} выводит {outside[0]} за domain, и ни одно правило этого не запрещает: если дальнейший "
-                "счёт ничего не меняет, добавь в guard остановку на крайнем значении domain")
+    for identifier, _, after in steps:
+        for variable in model.variables:
+            name = variable.id
+            if (identifier, name) not in found and not contains(variable.domain, after[name]):
+                found[identifier, name] = (
+                    f"действие {identifier} выводит {name} за domain ({after[name]!r}). Проверь весь достижимый "
+                    "диапазон, включая шаги после нарушения. Не сужай действия ради соблюдения правила. "
+                    "Если важен только факт достижения порога, используй флаг или раздели действие "
+                    "на варианты до и после порога с сохранением остальных эффектов")
     return list(found.values())
 
 
+def fixed_value(expression, fixed):
+    """Значение, известное без чтения изменяемых переменных. None означает, что оно неизвестно."""
+    if isinstance(expression, LiteralExpression):
+        return expression.value
+    if isinstance(expression, VariableExpression):
+        return fixed.get(expression.name)
+    if isinstance(expression, UnaryExpression):
+        value = fixed_value(expression.operand, fixed)
+        if value is None:
+            return None
+        return not value if expression.op == "not" else -value
+    left = fixed_value(expression.left, fixed)
+    right = fixed_value(expression.right, fixed)
+    if left is not None and right is not None:
+        return OPERATIONS[expression.op](left, right)
+    if expression.op == "and" and (left is False or right is False):
+        return False
+    if expression.op == "or" and (left is True or right is True):
+        return True
+    if expression.op == "implies" and (left is False or right is True):
+        return True
+    return None
+
+
 def frozen(model):
-    """Переменные, от которых зависят действия и правила, но которые ни одно действие не меняет."""
+    """Условия, ставшие постоянными из-за переменных без присваиваний."""
     written = {effect.variable for transition in model.transitions for effect in transition.effects}
+    fixed = {v.id: v.initial_value for v in model.variables if v.id not in written}
+    if not fixed:
+        return []
     found = []
-    for variable in model.variables:
-        if variable.id in written:
+    for item, expression in chain(((t, t.guard) for t in model.transitions), ((p, p.predicate) for p in model.properties)):
+        used = variables_of(expression) & fixed.keys()
+        if not used or fixed_value(expression, fixed) is None or fixed_value(expression, {}) is not None:
             continue
-        users = [item.id for item, expression in (
-            *((item, item.guard) for item in model.transitions), *((item, item.predicate) for item in model.properties),
-        ) if variable.id in variables_of(expression)]
-        if users:
-            found.append(f"переменную {variable.id} не меняет ни одно действие, поэтому условие в {users[0]} постоянно: "
-                         "запиши действие, которое её меняет")
+        if len(used) == 1:
+            found.append(f"переменную {next(iter(used))} не меняет ни одно действие, поэтому условие в {item.id} постоянно")
+        else:
+            found.append(f"условие в {item.id} постоянно, действия не меняют ни одну из переменных {', '.join(sorted(used))}")
     return found
 
 
@@ -154,7 +210,7 @@ def remarks(model):
             continue
         outcomes = {}
         for identifier, before, after in steps:
-            if before != after and evaluate(prop.predicate, before) == (prop.kind == "invariant"):
+            if evaluate(prop.predicate, before) == (prop.kind == "invariant"):
                 outcomes.setdefault(identifier, set()).add(evaluate(prop.predicate, after) == (prop.kind == "invariant"))
         always = [identifier for identifier, held in outcomes.items() if held == {False}]
         if always and complete:

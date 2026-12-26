@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ErrorNotice } from "./Notice";
+import { ProjectZip } from "./ProjectZip";
 import type { CodingApi, CodingSessionView } from "../api/coding";
 
 interface Props {
@@ -17,14 +18,27 @@ export function DeleteSessionDialog({ title, sessionId, coding, onDelete, onDele
   const [error, setError] = useState<unknown>(null);
   const [projects, setProjects] = useState<CodingSessionView[]>([]);
   const [projectError, setProjectError] = useState(false);
-  useEffect(() => {
+  const [downloading, setDownloading] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const loadProjects = useCallback(async () => {
     if (!coding || !sessionId) return;
+    request.current?.abort();
     const controller = new AbortController();
-    coding.listSessions(sessionId, controller.signal).then(result => {
-      if (!controller.signal.aborted) setProjects(result);
-    }, () => { if (!controller.signal.aborted) setProjectError(true); });
-    return () => controller.abort();
+    request.current = controller;
+    try {
+      const rows = await coding.listSessions(sessionId, controller.signal);
+      if (controller.signal.aborted) return;
+      setProjects(rows);
+      setProjectError(false);
+      return rows;
+    } catch {
+      if (!controller.signal.aborted) setProjectError(true);
+    }
   }, [coding, sessionId]);
+  useEffect(() => {
+    void loadProjects();
+    return () => request.current?.abort();
+  }, [loadProjects]);
 
   useEffect(() => {
     const element = dialog.current!;
@@ -61,14 +75,17 @@ export function DeleteSessionDialog({ title, sessionId, coding, onDelete, onDele
           const label = `Сессия ${number} · версия ${s.model_ref.version_number} · ${s.target_stack}`;
           if (s.status !== "ready" || s.workspace_file_count === 0)
             return <span key={s.coding_session_id}>{label} · {s.workspace_file_count === 0 ? "нет файлов" : "архив пока недоступен"}</span>;
-          return <a className="text-link" key={s.coding_session_id}
-            href={coding.projectZipUrl(s.coding_session_id, s.workspace_tree_hash)} download>{label} · ZIP</a>;
+          return <ProjectZip key={s.coding_session_id} api={coding} session={s} backupLabel={label + " · ZIP"}
+            disabled={busy || downloading} onBusy={setDownloading}
+            refresh={async () => (await loadProjects())?.find(row => row.coding_session_id === s.coding_session_id)} />;
         })}
       </div>}
+      {(projectError || projects.some(s => s.status !== "ready")) && <button className="text-link" type="button"
+        disabled={busy || downloading} onClick={() => void loadProjects()}>Обновить список проектов</button>}
       {error !== null && <ErrorNotice error={error} title="Не удалось удалить чат" />}
       <footer className="dialog__footer">
         <button type="button" className="button" autoFocus disabled={busy} onClick={() => dialog.current?.close()}>Отмена</button>
-        <button type="button" className="button button--danger" disabled={busy} onClick={() => void confirmDelete()}>
+        <button type="button" className="button button--danger" disabled={busy || downloading} onClick={() => void confirmDelete()}>
           {busy ? "Удаление…" : "Удалить"}
         </button>
       </footer>

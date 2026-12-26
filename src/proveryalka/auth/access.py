@@ -22,11 +22,15 @@ def require_owner(store, kind, value, user=None):
     user = user or principal.get()
     if user is None:
         raise ServiceError(401, 'AUTH_REQUIRED', 'Authentication required')
+    with store.transaction() as c:
+        require_owner_in_transaction(c, kind, value, user)
+
+
+def require_owner_in_transaction(c, kind, value, user):
     table, key = RESOURCES[kind]
     join = '' if table == 'sessions' else f' JOIN sessions s ON s.id=r.session_id'
     owner = 'r.owner_id' if table == 'sessions' else 's.owner_id'
-    with store.transaction() as c:
-        row = c.execute(f'SELECT 1 FROM {table} r{join} WHERE r.{key}=? AND {owner}=?', (value,user['id'])).fetchone()
+    row = c.execute(f'SELECT 1 FROM {table} r{join} WHERE r.{key}=? AND {owner}=?', (value,user['id'])).fetchone()
     if row is None:
         raise ServiceError(404, 'NOT_FOUND', 'Resource not found')
 

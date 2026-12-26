@@ -10,6 +10,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from ..services import ServiceError
+from ..verification.checker import latest_property_results
 from ..verification.contracts import VerificationReport
 from .sqlite import encode, now
 
@@ -28,23 +29,25 @@ def ensure_schema(store):
 
 
 def verification_snapshot(connection, version):
-    """Последний завершённый результат TLC по каждому свойству этой версии с тем же spec_hash."""
+    """Сводка по свойствам одной неизменяемой версии. Отдельные запуски остаются в истории."""
     properties = [prop["id"] for prop in version["spec"]["properties"]]
     kinds = {prop["id"]: prop["kind"] for prop in version["spec"]["properties"]}
-    found = {}
-    rows = connection.execute(
-        "SELECT run_id,result_json FROM runs WHERE kind='check' AND version_id=? AND state='completed' AND result_json IS NOT NULL ORDER BY rowid DESC",
-        (version["id"],),
-    )
-    for row in rows:
-        try:
-            report = VerificationReport.model_validate_json(row["result_json"])
-        except ValidationError:
-            continue
-        if report.spec_hash != version["spec_hash"]:
-            continue
-        for result in report.results:
-            found.setdefault(result.property_id, (row["run_id"], result))
+
+    def reports():
+        rows = connection.execute(
+            "SELECT run_id,result_json FROM runs WHERE kind='check' AND version_id=? "
+            "AND state='completed' AND result_json IS NOT NULL ORDER BY rowid DESC",
+            (version["id"],),
+        )
+        for row in rows:
+            try:
+                report = VerificationReport.model_validate_json(row["result_json"])
+            except ValidationError:
+                continue
+            if report.version_id == version["id"] and report.spec_hash == version["spec_hash"]:
+                yield row["run_id"], report
+
+    found = latest_property_results(reports(), properties)
     items, traces = [], []
     for property_id in properties:
         run_id, result = found.get(property_id, (None, None))
@@ -195,9 +198,14 @@ class CodegenStore:
         }
         if row["comparison_json"] is not None:
             comparison = json.loads(row["comparison_json"])
-            comparison.update(result.get("comparison") or {
-                "status": "execution_error" if row["status"] in TERMINAL else "pending", "differences": [],
-            })
+            if row["status"] in ("cancelled", "timeout"):
+                # У отменённого в очереди сравнения нет результата. Старые
+                # записи также могли получить общий execution_error.
+                comparison.update(status=row["status"], differences=[])
+            else:
+                comparison.update(result.get("comparison") or {
+                    "status": "execution_error" if row["status"] in TERMINAL else "pending", "differences": [],
+                })
             run.update(code_hash=comparison["code_hash"], comparison=comparison)
         return run
 

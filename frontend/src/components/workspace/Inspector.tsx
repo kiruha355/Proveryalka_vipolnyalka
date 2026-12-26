@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { inspectorSections } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import type { BehavioralModel, ExtractedRequirement } from "../../api/types";
+import { latestByProperty } from "../../domain/checkHistory";
 import { formatDomain, formatValue, variablesOf } from "../../domain/expression";
 import { PROPERTY_KIND } from "../../domain/status";
 import { Effect, Expr, Val } from "../Expr";
@@ -65,9 +66,9 @@ function ElementLinks({ items, context }: { items: { kind: "variable" | "transit
   );
 }
 
-export function Inspector({ context }: { context: WorkspaceContextValue }) {
+export function Inspector({ context, draft }: { context: WorkspaceContextValue; draft: BehavioralModel | null }) {
   const element = context.selection.element;
-  const model = context.version?.spec;
+  const model = draft ?? context.version?.spec;
   const heading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
@@ -119,7 +120,7 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
     const p = model.properties.find((x) => x.id === element.id);
     if (!p) return null;
     title = p.name; kind = "Правило";
-    const latest = context.checks.flatMap((c) => c.results ?? []).find((r) => r.property_id === p.id && r.version_id === context.version?.id);
+    const latest = !draft && context.version ? latestByProperty(context.checks, context.version).get(p.id) : null;
     body = (
       <dl>
         <Row label={PROPERTY_KIND[p.kind].condition}><Expr value={p.predicate} /></Row>
@@ -129,7 +130,13 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
             Предложено агентом{p.approved_by ? <>, подтверждено ответом <q>{p.approved_by.quote}</q></> : ", не подтверждено"}
           </Row>
         )}
-        <Row label="Последний результат">{latest ? <StatusBadge status={latest.status} size="sm" /> : <span className="muted">не проверялось</span>}</Row>
+        <Row label={latest?.afterStop ? "Результат до прерванного повтора" : "Последний результат"}>{latest ? <>
+          <StatusBadge status={latest.result.status} size="sm" />{" "}
+          <button type="button" className="text-link" onClick={() => {
+            context.select(null);
+            context.openLocation({ view: "check", check: latest.runId, property: p.id, step: undefined });
+          }}>Открыть отчёт</button>
+        </> : <span className="muted">{draft ? "Черновик не проверяется" : "нет результата"}</span>}</Row>
         <Row label="Требования"><RequirementTexts ids={p.requirement_ids} context={context} /></Row>
         <Row label="Имя в коде"><code>{p.id}</code></Row>
       </dl>
@@ -149,7 +156,9 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
         <dl>
           <Row label="Текст">{r.text}</Row>
           <Row label="Цитаты"><Quotes requirement={r} model={model} /></Row>
-          <Row label="Элементы модели"><ElementLinks context={context} items={users} /></Row>
+          <Row label="Элементы модели">{users.length > 0
+            ? <ElementLinks context={context} items={users} />
+            : <span className="tone--incomplete">Нет связи с моделью. Проверка не охватывает это требование.</span>}</Row>
         </dl>
       );
     }
@@ -165,13 +174,14 @@ export function Inspector({ context }: { context: WorkspaceContextValue }) {
     );
   }
 
-  const sections = inspectorSections().filter((s) => s.matches(context));
+  // Extensions refer to the saved version and its generated files.
+  const sections = draft ? [] : inspectorSections().filter((s) => s.matches(context));
 
   return (
     <aside className="inspector" aria-labelledby="inspector-title">
       <header className="inspector__header">
         <div>
-          <span className="inspector__kind">{kind}</span>
+          <span className="inspector__kind">{kind}{draft && " · Черновик"}</span>
           <h2 id="inspector-title" ref={heading} tabIndex={-1}>{title}</h2>
         </div>
         <button type="button" className="icon-button" onClick={() => context.select(null)} aria-label="Закрыть инспектор"><Close /></button>

@@ -140,7 +140,7 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
     <section className="start" aria-labelledby="new-chat-title">
       {capabilities?.repositories && api.repositories && (
         <div className="start__project">
-          <NewRepository api={api} repositories={api.repositories} disabled={busy}
+          <NewRepository repositories={api.repositories} disabled={busy}
             connections={capabilities.gitConnections ? api.gitConnections : undefined}
             onImported={(session, snapshotId) => {
               updateLocal(api, session.id, local => ({ ...local, draft }));

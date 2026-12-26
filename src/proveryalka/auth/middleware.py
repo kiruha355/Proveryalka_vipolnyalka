@@ -77,6 +77,6 @@ async def authorize_resource(request: Request):
             checked=True
     if not checked and request.url.path not in (
         '/api/sessions', '/api/sessions/from-document', '/api/codegen/status', '/api/coding/sandbox-status',
-        '/api/repositories/branches',
+        '/api/repositories/branches', '/api/sessions/from-repository',
     ) and not request.url.path.startswith('/api/connections'):
         raise ServiceError(404,'NOT_FOUND','Resource not found')

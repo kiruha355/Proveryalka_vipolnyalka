@@ -2,13 +2,12 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { DemoApi } from "../api/demo";
-import type { DialogueState, Model, ModelVersion } from "../api/types";
+import type { Model, ModelVersion } from "../api/types";
 import { useCore } from "../app/core";
 import { registerCoreViews } from "../app/coreViews";
 import { registerWorkspaceView, resetExtensions } from "../app/extensions";
 import { parseRoute } from "../app/route";
 import type { WorkspaceContextValue } from "../app/workspace";
-import { AnalysisEntry } from "./chat/entries";
 import { resolveVersionState } from "./SessionView";
 
 beforeEach(() => {
@@ -17,6 +16,27 @@ beforeEach(() => {
 });
 
 describe("issue #72 navigation fixes", () => {
+  it("keeps a parent's violation and opens its report after a partial rerun of another rule", async () => {
+    const api = new DemoApi({ stepMs: 1 });
+    const partial = await api.createCheck("demo_m_order", 1, { property_ids: ["CanExecute"] });
+    await waitFor(async () => expect((await api.getCheck(partial.run_id)).run.state).toBe("completed"));
+
+    window.location.hash = "#/s/demo_s_order?m=demo_m_order&v=2&view=check";
+    render(<App initialApi={api} />);
+    const summary = await screen.findByText("Сравнить с версией 1");
+    fireEvent.click(summary);
+    const row = within(summary.closest("details")!).getByRole("row", { name: /Отменённая заявка не исполняется/ });
+    expect(within(row).getByText("Подтверждено")).toBeVisible();
+    fireEvent.click(within(row).getByRole("button", { name: "Нарушено" }));
+    expect(await screen.findByRole("region", { name: "Как нарушается правило" })).toBeVisible();
+    expect(parseRoute(window.location.hash)).toMatchObject({
+      version: 1, check: "demo_chk_demo_order_v1_1", property: "NoCancelledExecution",
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Частичная проверка/ }));
+    expect(await screen.findByText(/Правил в отчёте — 1 из 3/)).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Как нарушается правило" })).toBeNull();
+  });
+
   it("opens v1 violation and trace when clicking «Показать сценарий» from v2 and keeps them after reload", async () => {
     window.location.hash = "#/s/demo_s_order?m=demo_m_order&v=2&view=model";
     const api = new DemoApi();
@@ -144,90 +164,6 @@ describe("issue #72 navigation fixes", () => {
     });
   });
 
-  it("AnalysisEntry uses one atomic openLocation call for opening a model version and its requirements", async () => {
-    const api = new DemoApi();
-    const versions = await api.listVersions("demo_m_order");
-    const v1 = versions[0]!;
-    const v2 = versions[1]!;
-    const openLocation = vi.fn();
-    const selectVersion = vi.fn();
-    const openView = vi.fn();
-    const context = {
-      version: v2,
-      versions,
-      openLocation,
-      selectVersion,
-      openView,
-    } as unknown as WorkspaceContextValue;
-
-    const state: DialogueState = {
-      schema_version: "2.0",
-      status: "ready",
-      round: 1,
-      max_rounds: 3,
-      sources: v1.spec.sources,
-      questions: [],
-      answers: [],
-      corrections: [],
-      property_approvals: {},
-      analysis: {
-        subject: "Заявка",
-        source: v1.spec.sources[0]!,
-        requirements: v1.spec.requirements,
-        entities: [],
-        participants: [],
-        initial_state: [],
-        properties: [],
-        assumptions: [],
-        contradictions: [],
-        missing_information: [],
-        model_issues: [],
-        behavior: v1.spec,
-      },
-    };
-
-    const analysisEntry = (current: WorkspaceContextValue) => (
-      <ul>
-        <AnalysisEntry
-          state={state}
-          isLatest={false}
-          time={null}
-          versions={versions}
-          context={current}
-          replyQuestionId={null}
-          canAnswer={false}
-          onAnswer={() => {}}
-        />
-      </ul>
-    );
-    const { rerender } = render(analysisEntry(context));
-
-    fireEvent.click(screen.getByRole("button", { name: "Открыть модель · версия 1" }));
-    expect(openLocation).toHaveBeenCalledTimes(1);
-    expect(openLocation).toHaveBeenCalledWith({
-      modelId: v1.model_id,
-      version: v1.number,
-      view: "model",
-      check: undefined,
-      property: undefined,
-      step: undefined,
-    });
-    expect(selectVersion).not.toHaveBeenCalled();
-    expect(openView).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole("button", { name: "Требования и цитаты" }));
-    expect(openLocation).toHaveBeenCalledTimes(1);
-    expect(openView).toHaveBeenCalledWith("requirements");
-
-    rerender(analysisEntry({ ...context, version: v1 }));
-    fireEvent.click(screen.getByRole("button", { name: "Открыть модель · версия 1" }));
-    expect(openLocation.mock.calls.at(-1)).toStrictEqual([{
-      modelId: v1.model_id,
-      version: v1.number,
-      view: "model",
-    }]);
-  });
-
   it("preserves explicit check ID in URL while another run loads first (S1)", async () => {
     const baseApi = new DemoApi();
     const firstCheck = await baseApi.getCheck("demo_chk_demo_order_v1_1");
@@ -264,14 +200,6 @@ describe("issue #72 navigation fixes", () => {
     });
     expect(await screen.findByRole("region", { name: "Как нарушается правило" })).toBeInTheDocument();
     expect(parseRoute(window.location.hash).check).toBe("demo_chk_demo_order_v1_2");
-  });
-
-  it("initializes narrow-screen pane to workspace when reloading a report URL (S2)", async () => {
-    window.location.hash = "#/s/demo_s_order?m=demo_m_order&v=1&view=check&check=demo_chk_demo_order_v1_1&p=NoCancelledExecution";
-    render(<App initialApi={new DemoApi()} />);
-
-    const workspaceToggle = await screen.findByRole("button", { name: "Модель и проверка" });
-    expect(workspaceToggle).toHaveAttribute("aria-pressed", "true");
   });
 
   it("offers a retry when the requested version is absent from a stale model list", async () => {

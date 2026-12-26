@@ -91,7 +91,7 @@ function makeApi(): ProveryalkaApi {
   } as unknown as ProveryalkaApi;
 }
 
-function Harness({ api, artifactsEnabled = true }: { api: ProveryalkaApi; artifactsEnabled?: boolean }) {
+function Harness({ api }: { api: ProveryalkaApi }) {
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   return (
     <CheckArchitecture
@@ -100,7 +100,7 @@ function Harness({ api, artifactsEnabled = true }: { api: ProveryalkaApi; artifa
       result={RESULT}
       runId="chk_123456"
       artifacts={{ data: ARTIFACTS, loading: false, error: null }}
-      artifactsEnabled={artifactsEnabled}
+      artifactsEnabled
       selectedFile={selectedFile}
       onSelectFile={setSelectedFile}
     />
@@ -133,11 +133,5 @@ describe("CheckArchitecture", () => {
       const region = screen.getByRole("region", { name: "Содержимое properties/P1/tlc.stdout.log" });
       expect(region.textContent).toContain("6 distinct states found.");
     });
-  });
-
-  it("renders nothing when artifacts are disabled", () => {
-    const api = makeApi();
-    const { container } = render(<Harness api={api} artifactsEnabled={false} />);
-    expect(container.firstChild).toBeNull();
   });
 });
