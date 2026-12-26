@@ -2,7 +2,7 @@ import { SkippedFiles } from "../SkippedFiles";
 import { useCore } from "../../app/core";
 import type { WorkspaceViewProps } from "../../app/extensions";
 import type { DialogueState, ExtractedRequirement, Question, Source } from "../../api/types";
-import { highlightSpans, indexRequirements, refMatches } from "../../domain/requirements";
+import { highlightSpans, indexRequirements, refMatches, sourceChars } from "../../domain/requirements";
 import { describeError } from "../../api/errors";
 import { ImageQuote, ImageSourceLink } from "../images/ImageCitation";
 
@@ -35,7 +35,7 @@ function SourceText({ source, label, requirements, onPick, active }: {
       <figcaption className="source__label"><ImageSourceLink sourceId={source.id} fallback={label} /></figcaption>
       <p className="source__text">
         {spans.map((span) => {
-          const text = Array.from(source.text).slice(span.start, span.end).join("");
+          const text = sourceChars(source).slice(span.start, span.end).join("");
           if (span.requirementIds.length === 0) return <span key={span.start}>{text}</span>;
           const first = span.requirementIds[0]!;
           const labels = span.requirementIds.map((id) => index.label(id)).join(", ");

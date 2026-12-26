@@ -332,3 +332,20 @@ def test_unbounded_counter_does_not_hide_violations_found_inside_the_domain(chec
     assert full.status == "PROPERTY_HOLDS" and len(full.trace) == 5
     # Внутри области нарушения нет, но перебор неполный: вывода о правиле нет.
     assert wide.status == "MODEL_INVALID" and "«take» выводит «Остаток» (count=-2)" in wide.message and not wide.trace
+
+
+def test_edit_reuses_only_unchanged_formulas_and_isolates_reports(settings):
+    checker = TLCChecker(replace(settings, check_cache_path=settings.artifacts_path / "cache"))
+    model = load("order_bug")
+    first = asyncio.run(checker.run(make_request(model)))
+    first.report.results[0].trace[-1].state.clear()
+    model.requirements[0].text += " (уточнено)"
+    model.properties[1].predicate = model.properties[0].predicate
+    request = make_request(model, version_id="edited")
+    edited = asyncio.run(checker.run(request))
+    assert set(edited.cached) == {model.properties[0].id, model.properties[2].id}
+    assert edited.report.results[0].trace[-1].state["status"] == "Executed"
+    assert edited.report.version_id == "edited"
+    assert edited.report.spec_hash != first.report.spec_hash
+    model.transitions[0].guard = model.transitions[1].guard
+    assert not asyncio.run(checker.run(make_request(model))).cached

@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type ReactNode } from "react";
+import { Component, Suspense, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { useCore } from "../../app/core";
 import { workspaceViews, type WorkspaceViewDefinition } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
@@ -9,6 +9,20 @@ import { useHorizontalScrollCue } from "../ScrollCue";
 import { ModelIssues } from "../views/ModelView";
 import { CheckLauncher } from "./CheckLauncher";
 import { Inspector } from "./Inspector";
+
+class ViewBoundary extends Component<{ children: ReactNode }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+
+  render() {
+    if (this.state.failed) {
+      return <ErrorNotice title="Не удалось открыть вкладку"
+        detail="Проверьте соединение и сохраните черновики перед обновлением."
+        action={<button type="button" className="button" onClick={() => window.location.reload()}>Обновить страницу</button>} />;
+    }
+    return <Suspense fallback={<QuietStatus busy>Загрузка вкладки</QuietStatus>}>{this.props.children}</Suspense>;
+  }
+}
 
 interface Props {
   context: WorkspaceContextValue;
@@ -183,7 +197,7 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
         )}
         {isReady && ActiveView && !nothing && !(fileOpenNotice && active?.id === "files") && (
           <div role="tabpanel" id={`panel-${active!.id}`} aria-labelledby={`tab-${active!.id}`} className={`workspace__view${active!.id === "files" ? " workspace__view--files" : active!.id === "diagram" ? " workspace__view--diagram" : ""}`}>
-            <ActiveView context={context} />
+            <ViewBoundary key={active!.id}><ActiveView context={context} /></ViewBoundary>
           </div>
         )}
       </div>

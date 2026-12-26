@@ -8,7 +8,7 @@ from ..config import Settings
 from ..verification.checker import CheckerError, check_behavior, make_request, spec_hash, validate_trace
 from ..verification.contracts import EngineInfo, VerificationReport, VerificationResult
 from .artifacts import ArtifactStore, new_run_id, now, remove_tree
-from .cache import ResultCache
+from .cache import ResultCache, property_hashes
 from .parser import Outcome, interpret, trace_changes
 from .preflight import preflight
 from .runner import EngineUnavailable, detect_engine, run_process
@@ -81,10 +81,11 @@ class TLCChecker:
         info = EngineInfo(name=ENGINE_NAME, version=engine.version)
         results, cached = {}, []
         if self.cache is not None:
+            hashes = property_hashes(request.model)
             for identifier in request.property_ids:
-                hit = self.cache.get(request, identifier, engine.version, model_hash)
+                hit = self.cache.get(request, identifier, engine.version, hashes[identifier])
                 if hit is not None:
-                    results[identifier] = hit
+                    results[identifier] = hit.model_copy(update={"spec_hash": model_hash})
                     cached.append(identifier)
         bundle = self.store.create(run_id)
         stop = self._stops[bundle.run_id] = asyncio.Event()
@@ -109,7 +110,7 @@ class TLCChecker:
         report = self.report(request, model_hash, info, outcomes, results)
         for result in report.results:
             if self.cache is not None and result.property_id not in cached:
-                self.cache.put(result)
+                self.cache.put(result.model_copy(update={"spec_hash": hashes[result.property_id]}))
         bundle.write("report.json", report.model_dump_json(indent=2))
         manifest["elapsed_seconds"] = round(time.monotonic() - started, 3)
         manifest["finished_at"] = now()
@@ -142,7 +143,8 @@ class TLCChecker:
                 "-metadir", f"{directory}/states", "-dumpTrace", "json", f"{directory}/trace.json",
                 "-config", f"{directory}/{MODULE}.cfg", f"{MODULE}.tla",
             ]
-            result = await self.process(engine, "tlc2.TLC", arguments, bundle, f"{directory}/tlc", deadline, stop)
+            result = await self.process(engine, "tlc2.TLC", arguments, bundle, f"{directory}/tlc", deadline, stop,
+                                        small_search=request.limits.max_states <= 100_000)
             remove_tree(bundle.file(f"{directory}/states"))
             outcome = interpret(result, prop, request.model, spec, bundle.file(f"{directory}/trace.json"), request.limits)
             outcome = self.confirm(request, prop, outcome)
@@ -174,10 +176,10 @@ class TLCChecker:
 
         return dict(await asyncio.gather(*(check_property(identifier) for identifier in pending)))
 
-    async def process(self, engine, main, arguments, bundle, name, deadline, stop):
+    async def process(self, engine, main, arguments, bundle, name, deadline, stop, *, small_search=False):
         tmpdir = bundle.file(f"{name}.tmp")
         tmpdir.mkdir(parents=True, exist_ok=True)
-        command = engine.command(main, arguments, self.settings.tlc_heap_mb, tmpdir)
+        command = engine.command(main, arguments, self.settings.tlc_heap_mb, tmpdir, small_search=small_search)
         try:
             result = await run_process(command, bundle.path, deadline, stop)
         finally:

@@ -32,7 +32,7 @@ import {
   ImplementationSection,
   inspectorSections,
   workspaceViews,
-} from "./views";
+} from "../index";
 
 function makeCalls() {
   return {

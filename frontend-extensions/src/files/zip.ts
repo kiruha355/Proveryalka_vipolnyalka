@@ -1,4 +1,4 @@
-import { zipSync } from "fflate";
+import { unzipSync, zipSync } from "fflate";
 import type { Zippable } from "fflate";
 import { sha256Hex } from "../util/sha256";
 import type { Generation, Specification } from "./contract";
@@ -203,7 +203,6 @@ export async function downloadProjectArchive(
     at !== offset + view.getUint32(end + 12, true)
   )
     throw new Error("Размер ZIP не совпадает с manifest");
-  const { unzipSync } = await import("fflate");
   // Фильтр ограничивает распаковку также при расхождении local и central headers.
   const extracted = unzipSync(bytes, {
     filter: (f) => {

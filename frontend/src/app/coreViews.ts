@@ -1,9 +1,11 @@
+import { lazy } from "react";
 import { registerWorkspaceView } from "./extensions";
-import { CheckView } from "../components/views/CheckView";
 import { ModelView } from "../components/views/ModelView";
 import { RequirementsView } from "../components/views/RequirementsView";
-import { ReviewView } from "../components/views/ReviewView";
 import { Doc, Search, Shield, Table } from "../components/icons";
+
+const CheckView = lazy(() => import("../components/views/CheckView").then(m => ({ default: m.CheckView })));
+const ReviewView = lazy(() => import("../components/views/ReviewView").then(m => ({ default: m.ReviewView })));
 
 export function registerCoreViews(): void {
   registerWorkspaceView({

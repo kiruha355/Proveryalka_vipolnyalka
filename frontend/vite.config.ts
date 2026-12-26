@@ -20,9 +20,9 @@ export default defineConfig(({ mode }) => {
       fs: { allow: [here("."), here("../frontend-extensions")] },
       port: Number(env.PROVERYALKA_UI_PORT || 5173),
       strictPort: false,
-      proxy: { "/api": proxied, "/health": proxied, "/ready": proxied, "/openapi.json": proxied },
+      proxy: { "/api": proxied, "/health": proxied, "/ready": proxied, "/capabilities": proxied, "/openapi.json": proxied },
     },
-    preview: { proxy: { "/api": proxied, "/health": proxied, "/ready": proxied, "/openapi.json": proxied } },
+    preview: { proxy: { "/api": proxied, "/health": proxied, "/ready": proxied, "/capabilities": proxied, "/openapi.json": proxied } },
     test: {
       environment: "jsdom",
       globals: true,

@@ -83,7 +83,7 @@ def agent_runs(store, session_id, render_turn, before=None, limit=50):
     with store.transaction() as connection:
         store._session(connection, session_id)
         records = connection.execute(
-            "SELECT rowid AS cursor_id,* FROM runs WHERE session_id=? AND kind='agent' "
+            "SELECT rowid AS cursor_id,run_id,session_id,state,version_id,error_code FROM runs WHERE session_id=? AND kind='agent' "
             "AND (? IS NULL OR rowid<?) ORDER BY rowid DESC LIMIT ?", (session_id, before, before, limit + 1),
         ).fetchall()
         has_more = len(records) > limit

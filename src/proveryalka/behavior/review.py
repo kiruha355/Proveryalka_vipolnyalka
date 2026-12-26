@@ -18,11 +18,14 @@ BOOLEAN_OPERATIONS = {"and", "or", "implies", "eq", "ne", "lt", "le", "gt", "ge"
 
 
 def explore(model):
-    """Переходы (действие, состояние до, состояние после) и признак полного обхода."""
+    """Переходы, выходы за область и признак полного обхода."""
     start = initial_state(model)
-    ids = list(start)
     queue, seen, steps = deque([start]), {tuple(start.values())}, []
-    domains = {variable.id: variable.domain for variable in model.variables}
+    # A transition can only leave the domain of a variable it writes. Keep model order
+    # so the first reported offending variable stays deterministic.
+    writes = {t.id: {e.variable for e in t.effects} for t in model.transitions}
+    changed = {tid: [v for v in model.variables if v.id in names] for tid, names in writes.items()}
+    outside = []
     while queue:
         state = queue.popleft()
         for transition in model.transitions:
@@ -30,14 +33,18 @@ def explore(model):
                 continue
             following = {**state, **{effect.variable: evaluate(effect.value, state) for effect in transition.effects}}
             steps.append((transition.id, state, following))
-            key = tuple(following[name] for name in ids)
-            if key in seen or not all(contains(domains[name], following[name]) for name in ids):
+            key = tuple(following.values())
+            if key in seen:
+                continue
+            invalid = next((v.id for v in changed[transition.id] if not contains(v.domain, following[v.id])), None)
+            if invalid is not None:
+                outside.append((transition.id, state, invalid))
                 continue
             if len(seen) == MAX_STATES:
-                return steps, False
+                return steps, outside, False
             seen.add(key)
             queue.append(following)
-    return steps, True
+    return steps, outside, True
 
 
 def variables_of(expression):
@@ -114,16 +121,15 @@ def predicate_remark(prop, model):
     return None
 
 
-def unbounded(model, steps):
+def unbounded(model, outside):
     """Действия, которые выводят значение за область, пока все правила соблюдены: проверка на этом остановится."""
     rules = [prop for prop in model.properties if prop.kind in ("invariant", "forbidden_state")]
     found = {}
-    for identifier, before, after in steps:
-        outside = [variable.id for variable in model.variables if not contains(variable.domain, after[variable.id])]
-        if outside and (identifier, outside[0]) not in found and all(
+    for identifier, before, variable in outside:
+        if (identifier, variable) not in found and all(
                 evaluate(prop.predicate, before) == (prop.kind == "invariant") for prop in rules):
-            found[identifier, outside[0]] = (
-                f"действие {identifier} выводит {outside[0]} за domain, и ни одно правило этого не запрещает: если дальнейший "
+            found[identifier, variable] = (
+                f"действие {identifier} выводит {variable} за domain, и ни одно правило этого не запрещает: если дальнейший "
                 "счёт ничего не меняет, добавь в guard остановку на крайнем значении domain")
     return list(found.values())
 
@@ -147,23 +153,25 @@ def frozen(model):
 def remarks(model):
     found = [remark for prop in model.properties if (remark := predicate_remark(prop, model))]
     unclear = bool(found)
-    steps, complete = explore(model)
+    steps, outside, complete = explore(model)
     fired = {identifier for identifier, _, _ in steps}
     for prop in model.properties:
-        if prop.kind not in ("invariant", "forbidden_state"):
+        if not complete or prop.kind not in ("invariant", "forbidden_state"):
             continue
         outcomes = {}
         for identifier, before, after in steps:
+            if outcomes.get(identifier) is True:
+                continue
             if before != after and evaluate(prop.predicate, before) == (prop.kind == "invariant"):
-                outcomes.setdefault(identifier, set()).add(evaluate(prop.predicate, after) == (prop.kind == "invariant"))
-        always = [identifier for identifier, held in outcomes.items() if held == {False}]
-        if always and complete:
+                outcomes[identifier] = evaluate(prop.predicate, after) == (prop.kind == "invariant")
+        always = [identifier for identifier, held in outcomes.items() if not held]
+        if always:
             found.append(f"действие {always[0]} нарушает правило {prop.id} при каждом выполнении")
             unclear = True
     if unclear:
         found.append("если правило зависит от того, что было раньше, одного текущего статуса мало: "
                      "добавь переменную, которая это запоминает, и измени её в действиях")
-    found += frozen(model) + unbounded(model, steps)
+    found += frozen(model) + unbounded(model, outside)
     if complete:
         found += [f"действие {transition.id} не может выполниться ни в одном состоянии: проверь его guard "
                   "и действия, которые должны к нему приводить"
