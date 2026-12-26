@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -16,9 +17,16 @@ from ..codegen.sandbox import OWNER_LABEL, SandboxUnavailable, read_capped, run_
 from ..processes import process_options, terminate
 
 CODING_LABEL = "proveryalka.coding.sandbox"
-SANDBOX_USER = "10001:10001"
 STDIO_RESPONSE_LIMIT = 8 * 1024 * 1024
 logger = logging.getLogger(__name__)
+
+
+def _workspace_user() -> str:
+    # Native Linux bind mounts keep the host's numeric ownership and permissions.
+    # The agent and the service both need to edit files in the same private directory.
+    if sys.platform == "linux" and os.geteuid() != 0:
+        return f"{os.geteuid()}:{os.getegid() or 10001}"
+    return "10001:10001"
 
 
 @dataclass(frozen=True)
@@ -227,7 +235,7 @@ class LocalDockerWorkspace:
                 "--label", f"{OWNER_LABEL}={self.owner_id}",
                 "--network", "none",
                 "--read-only",
-                "--user", SANDBOX_USER,
+                "--user", _workspace_user(),
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges:true",
                 "--memory", f"{self.profile.memory_mb}m",
