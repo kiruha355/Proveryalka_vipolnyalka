@@ -52,7 +52,7 @@ function hostVersionsPort(
   };
 }
 
-/** Вкладка «Диаграмма»: этапы выбранной версии, выбор и шаг трассы общие с ядром. */
+/** Вкладка «Граф» показывает этапы выбранной версии. Выбор и шаг трассы общие с ядром. */
 export function DiagramView({ context }: HostViewProps) {
   const version = context.version;
   const versions = useMemo(
@@ -179,7 +179,7 @@ function ruleToElement(ref: ModelElementRef): HostElementRef {
   return { kind: ref.kind, id: ref.id };
 }
 
-/** Вкладка «Файлы»: спецификация TLA+ выбранной версии и код на Python по ней. */
+/** Файлы текущей версии модели и выбранной сессии агента. */
 export function FilesView({ context }: HostViewProps) {
   const source = projectFilesSource();
   const { focus } = useProjectFilesState();
@@ -188,6 +188,10 @@ export function FilesView({ context }: HostViewProps) {
   return (
     <ProjectFilesView
       provider={source.provider}
+      coding={context.capabilities.coding ? context.api.coding : undefined}
+      codingSessionId={context.codingSessionId}
+      onSelectSession={context.selectCodingSession}
+      onOpenCoding={() => context.openView("coding")}
       currentVersion={context.version}
       sessionId={context.session?.id ?? null}
       onApprove={context.approveVersion}
@@ -276,7 +280,7 @@ const FilesTabIcon = ({ size = 16 }: { size?: number }) => (
 export const workspaceViews: HostWorkspaceView[] = [
   {
     id: DIAGRAM_VIEW_ID,
-    label: "Диаграмма",
+    label: "Граф",
     icon: DiagramTabIcon,
     order: 40,
     component: DiagramView,

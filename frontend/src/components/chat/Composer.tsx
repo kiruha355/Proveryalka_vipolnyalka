@@ -1,4 +1,4 @@
-import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { newKey } from "../../api/api";
 import { ApiError, describeError, requiresSignIn } from "../../api/errors";
 import { IMAGE_ACCEPT, imageFileError, isImageFile } from "../images/imageFile";
@@ -15,12 +15,13 @@ interface Props {
   onSubmit(): void;
   placeholder: string;
   label: string;
+  sendLabel?: string;
   /** Why sending is unavailable; shown under the field. */
   blockedReason?: string | null;
   busy?: boolean;
   canSendEmpty?: boolean;
   reply?: { text: string; onClear(): void } | null;
-  attach?: { onFile(file: File): void; busy: boolean } | null;
+  attach?: { onFile(file: File): void; onFiles?(files: File[]): void; busy: boolean } | null;
   attachImage?: (file: File, key: string) => Promise<void>;
   tools?: ReactNode;
   footer?: ReactNode;
@@ -29,6 +30,7 @@ interface Props {
 export const Composer = forwardRef<ComposerHandle, Props>(function Composer(props, ref) {
   const { value, onChange, onSubmit, blockedReason, busy = false, reply, attach } = props;
   const area = useRef<HTMLTextAreaElement>(null);
+  const reasonId = useId();
   const file = useRef<HTMLInputElement>(null);
   const image = useRef<HTMLInputElement>(null);
   const uploading = useRef(false);
@@ -76,7 +78,28 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
     el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.4))}px`;
   }, [value]);
 
-  const canSend = !blockedReason && !busy && (value.trim().length > 0 || Boolean(props.canSendEmpty));
+  const canSend = !blockedReason && !busy && !imageBusy && !attach?.busy && (value.trim().length > 0 || Boolean(props.canSendEmpty));
+  const [fileHint, setFileHint] = useState("");
+  function chooseFiles(files: FileList, imagesOnly = false) {
+    if (busy || attach?.busy || imageBusy) return;
+    if (imagesOnly) {
+      for (const file of Array.from(files)) {
+        const invalid = imageFileError(file);
+        if (invalid) { setImageError({ text: invalid }); return; }
+      }
+      setImageError(null);
+    }
+    if (attach?.onFiles) {
+      attach.onFiles(Array.from(files));
+      return;
+    }
+    if (files.length !== 1) {
+      setFileHint("Выберите один файл или одно изображение. Ничего не прикреплено.");
+      return;
+    }
+    setFileHint("");
+    if (files[0]) attachFile(files[0]);
+  }
   const submit = () => {
     if (canSend) onSubmit();
   };
@@ -106,7 +129,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
           const dropped = event.dataTransfer.files[0];
           if (!canAttach || !dropped) return;
           event.preventDefault();
-          attachFile(dropped);
+          chooseFiles(event.dataTransfer.files);
         }}>
         <textarea
           ref={area}
@@ -121,7 +144,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
             // Office puts a picture of the copied text next to the text itself.
             if (!canAttach || !pasted || e.clipboardData.types.includes("text/plain")) return;
             e.preventDefault();
-            attachFile(pasted);
+            chooseFiles(e.clipboardData.files);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -129,50 +152,49 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
               submit();
             }
           }}
-          aria-describedby={blockedReason ? "composer-blocked" : undefined}
+          aria-describedby={blockedReason ? reasonId : undefined}
         />
         <div className="composer__tools">
           {attach && (
             <>
-              <button type="button" className="icon-button" onClick={() => file.current?.click()} disabled={attach.busy || imageBusy}
+              <button type="button" className="icon-button" onClick={() => file.current?.click()} disabled={busy || attach.busy || imageBusy}
                 aria-label="Приложить файл" title="Приложить файл">
-                <Paperclip /><span>Файл</span>
+                <Paperclip />
               </button>
-              <input ref={file} type="file" hidden
+              <input ref={file} type="file" multiple={Boolean(attach?.onFiles)} hidden
                 onChange={(e) => {
-                  const chosen = e.target.files?.[0];
-                  if (chosen) attachFile(chosen);
+                  if (e.target.files?.length) chooseFiles(e.target.files);
                   e.target.value = "";
                 }} />
             </>
           )}
           {props.attachImage && (
             <>
-              <button type="button" className="icon-button" disabled={busy || imageBusy} onClick={() => image.current?.click()}
+              <button type="button" className="icon-button" disabled={busy || imageBusy || attach?.busy} onClick={() => image.current?.click()}
                 aria-label="Приложить изображение PNG, JPEG или WebP" title="Приложить изображение PNG, JPEG или WebP">
-                {imageBusy ? <span className="spinner" aria-hidden="true" /> : <Picture />}<span>Изображение</span>
+                {imageBusy ? <span className="spinner" aria-hidden="true" /> : <Picture />}
               </button>
-              <input ref={image} type="file" hidden accept={IMAGE_ACCEPT} onChange={(event) => {
-                const chosen = event.target.files?.[0];
+              <input ref={image} type="file" multiple={Boolean(attach?.onFiles)} hidden accept={IMAGE_ACCEPT} onChange={(event) => {
+                if (event.target.files?.length) chooseFiles(event.target.files, true);
                 event.target.value = "";
-                if (chosen) void uploadImage(chosen, newKey());
               }} />
             </>
           )}
           {props.tools}
           <button type="button" className="send-button" onClick={submit} disabled={!canSend}
-            aria-label={busy ? "Отправка" : "Отправить"} title="Отправить (Enter)">
+            aria-label={busy ? "Отправка" : props.sendLabel ?? "Отправить"} title={`${props.sendLabel ?? "Отправить"} (Enter)`}>
             {busy ? <span className="spinner spinner--light" aria-hidden="true" /> : <Send size={22} />}
           </button>
         </div>
       </div>
       {imageBusy && <span className="quiet" role="status">Загрузка изображения</span>}
+      {fileHint && <span className="quiet" role="alert">{fileHint}</span>}
       {imageError && <div className="image-upload-error" role="alert">
         <span>Изображение не загружено. {imageError.text}</span>
         {imageError.retry && <button type="button" className="link-button" disabled={busy}
           onClick={() => { const retry = imageError.retry; if (retry) void uploadImage(retry.file, retry.key); }}>Повторить</button>}
       </div>}
-      {blockedReason && <p className="composer__blocked" id="composer-blocked">{blockedReason}</p>}
+      {blockedReason && <p className="composer__blocked" id={reasonId}>{blockedReason}</p>}
       {props.footer}
     </div>
   );

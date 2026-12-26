@@ -14,6 +14,7 @@ export interface RepositorySnapshot {
   session_id: string;
   remote_url: string;
   commit_sha: string;
+  branch?: string | null;
   manifest_sha256: string;
   parent_snapshot_id: string | null;
   created_at: string;
@@ -23,7 +24,14 @@ export interface RepositorySnapshot {
 
 export interface RepositoryRefresh {
   ref: string;
+  expected_commit_sha?: string;
   credential_ref?: string;
+}
+
+export interface RepositoryBranches {
+  default_branch: string | null;
+  branches: { name: string; commit_sha: string }[];
+  has_more: boolean;
 }
 
 export interface RepositoryImport extends RepositoryRefresh {
@@ -95,6 +103,7 @@ export interface GitConnectionInput {
 }
 
 export interface RepositoryApi {
+  branches?(body: { remote_url: string; credential_ref?: string; page: number }, signal?: AbortSignal): Promise<RepositoryBranches>;
   list(session: string, signal?: AbortSignal): Promise<RepositorySnapshot[]>;
   get(session: string, snapshot: string, signal?: AbortSignal): Promise<RepositorySnapshot>;
   import(session: string, body: RepositoryImport, key: string, signal?: AbortSignal): Promise<RepositorySnapshot>;
@@ -122,8 +131,13 @@ const isFile = (v: unknown): v is RepositoryFile =>
   isObject(v) && string(v.path) && string(v.sha256) && integer(v.size_bytes) && integer(v.lines);
 const isSnapshot = (v: unknown): v is RepositorySnapshot =>
   isObject(v) && string(v.id) && string(v.session_id) && string(v.remote_url) && string(v.commit_sha) && string(v.manifest_sha256)
+  && (v.branch == null || string(v.branch))
   && (v.parent_snapshot_id === null || string(v.parent_snapshot_id)) && string(v.created_at)
   && Array.isArray(v.files) && v.files.every(isFile) && isObject(v.excluded) && Object.values(v.excluded).every(integer);
+const isBranches = (v: unknown): v is RepositoryBranches =>
+  isObject(v) && (v.default_branch === null || string(v.default_branch)) && typeof v.has_more === "boolean"
+  && Array.isArray(v.branches) && v.branches.every(b => isObject(b) && string(b.name)
+    && string(b.commit_sha) && /^[a-f0-9]{40}$/.test(b.commit_sha));
 const isRange = (v: unknown): v is RepositoryRange =>
   isObject(v) && string(v.path) && string(v.sha256) && integer(v.start_line) && v.start_line > 0 && integer(v.end_line) && v.end_line >= v.start_line;
 const isPlan = (v: unknown): v is RepositoryPlan =>
@@ -152,6 +166,9 @@ const snapshotPath = (session: string, snapshot: string) => `${collection(sessio
 
 export function repositoryHttp(request: Request): RepositoryApi {
   return {
+    async branches(body, signal) {
+      return expect(await request("POST", "/api/repositories/branches", { body, signal }), isBranches, "Ветки репозитория");
+    },
     async list(session, signal) {
       const snapshots: RepositorySnapshot[] = [];
       const limit = 100;

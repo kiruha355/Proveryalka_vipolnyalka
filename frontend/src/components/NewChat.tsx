@@ -4,15 +4,11 @@ import { newKey } from "../api/api";
 import { ApiError, isAbort, requiresSignIn } from "../api/errors";
 import type { Session } from "../api/types";
 import { loadLocal, updateLocal } from "../state/persist";
-import { Composer, type ComposerHandle } from "./chat/Composer";
-import { Doc } from "./icons";
+import { Composer } from "./chat/Composer";
 import { ErrorNotice } from "./Notice";
 import { NewRepository } from "./repositories/NewRepository";
 
 const NEW = "__new__";
-
-// The example from the assignment (ТЗ, «Основной сценарий»).
-const EXAMPLE = "Заявка после согласования может быть исполнена. Пользователь может отменить заявку до исполнения. Отменённая заявка не должна быть исполнена.";
 
 export function titleFrom(text: string): string {
   const line = text.trim().split(/\n/)[0]?.trim() ?? "";
@@ -43,7 +39,6 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
   const draftRef = useRef(draft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const composer = useRef<ComposerHandle>(null);
 
   const updateDraft = (value: string) => {
     draftRevRef.current += 1;
@@ -143,30 +138,29 @@ export function NewChat({ api, capabilities, onCreated }: Props) {
   const retryError = documentError ? (documentToRetry ? () => void attach(documentToRetry) : null) : () => void start(true);
   return (
     <section className="start" aria-labelledby="new-chat-title">
-      <div className="start__content">
-        <h1 className="start__header" id="new-chat-title">Что проверим?</h1>
-        {error !== null && (
-          <ErrorNotice error={error} title={documentError ? "Файл не загружен" : "Чат не создан"}
-            action={retryError ? <button type="button" className="button button--small" onClick={retryError} disabled={busy}>Повторить</button> : undefined} />
-        )}
-        <Composer ref={composer} value={draft} label="Описание поведения"
-          onChange={updateDraft}
-          onSubmit={() => void start()} busy={busy} blockedReason={blocked}
-          attach={capabilities?.documents && api.uploadDocument ? {busy, onFile: file => void attach(file)} : null}
-          attachImage={capabilities?.images && api.uploadImage ? attach : undefined}
-          tools={capabilities?.repositories && api.repositories ? <NewRepository api={api} repositories={api.repositories}
-            connections={capabilities.gitConnections ? api.gitConnections : undefined} disabled={busy}
+      {capabilities?.repositories && api.repositories && (
+        <div className="start__project">
+          <NewRepository api={api} repositories={api.repositories} disabled={busy}
+            connections={capabilities.gitConnections ? api.gitConnections : undefined}
             onImported={(session, snapshotId) => {
               updateLocal(api, session.id, local => ({ ...local, draft }));
               updateLocal(api, NEW, local => ({ ...local, draft: "", outbox: null }));
               onCreated(session, snapshotId);
-            }} /> : undefined}
-          placeholder="Например, заказ нельзя отменить после отгрузки…" />
-        <button type="button" className="start__example" disabled={busy} onClick={() => {
-          composer.current?.prefill(EXAMPLE);
-        }}>
-          <Doc /> Вставить пример из ТЗ
-        </button>
+            }} />
+        </div>
+      )}
+      <div className="start__content">
+        <h1 className="start__header" id="new-chat-title">С чего начнём?</h1>
+        {error !== null && (
+          <ErrorNotice error={error} title={documentError ? "Файл не загружен" : "Чат не создан"}
+            action={retryError ? <button type="button" className="button button--small" onClick={retryError} disabled={busy}>Повторить</button> : undefined} />
+        )}
+        <Composer value={draft} label="Описание поведения"
+          onChange={updateDraft}
+          onSubmit={() => void start()} busy={busy} blockedReason={blocked}
+          attach={capabilities?.documents && api.uploadDocument ? {busy, onFile: file => void attach(file)} : null}
+          attachImage={capabilities?.images && api.uploadImage ? attach : undefined}
+          placeholder="Опишите задачу или приложите требования…" />
       </div>
     </section>
   );

@@ -22,6 +22,7 @@ from proveryalka.mcp.service import MCPService
 from proveryalka.services import ServiceError
 from proveryalka.sources.repositories.publish import FileChange, Publisher, PullRequestSpec
 from proveryalka.specs import CONFORMANCE_PROTOCOL, ConformanceService, SpecBundleService
+from proveryalka.specs.conformance import compare_conformance_results, scenario_examples
 from proveryalka.storage.sqlite import SQLiteStore
 from test_auth import login, register
 from test_codegen_api import HOLDS, MODELS, ORDER_BUG_TRACE, FakeChecker, add_version, complete_check
@@ -159,6 +160,16 @@ def test_conformance_challenge_strict_types_and_single_use(tmp_path):
     assert run["trust_level"] == "external_challenge_verified"
     assert run["counts"]["regressions_passed"] == 1
 
+    # Правильные конечные состояния не компенсируют подмену действия и лишние шаги.
+    trace = traces[0]
+    steps = trace["steps"]
+    for observed in ([{**steps[0], "transition": "wrong"}, *steps[1:]], [*steps, steps[-1]]):
+        verdict, counts, _ = compare_conformance_results(
+            bundle, expected_initial=initial_state(bm), observed_initial=None, expected_cases=[], observed_outcomes={},
+            expected_traces=[{**trace, "expected_steps": steps}], observed_traces={trace["trace_id"]: {**trace, "steps": observed}},
+        )
+        assert verdict == "mismatch" and counts["failed_cases"] == 2
+
     # Повторная отправка того же challenge запрещена.
     with pytest.raises(ServiceError) as err:
         conformance.submit_challenge(
@@ -285,6 +296,20 @@ for line in sys.stdin:
     assert run["trust_level"] == "host_driven_sandbox"
     assert run["counts"]["regressions_passed"] == 1
     assert run["counts"]["dynamic_passed"] >= 15
+    saved = conformance.get_run(run["conformance_run_id"])
+    examples = scenario_examples(bundle, saved, {"unknown": "Не проверялось"})
+    assert {case["actual"]["status"] for case in examples} == {"applied", "rejected"}
+    for case in examples:
+        assert not case["title"]
+        assert all(case["expected"][k] == v for k, v in case["actual"].items())
+
+    limited = asyncio.run(conformance.run_host_driven_stdio(
+        bundle, sb, [sys.executable, "driver.py"], max_static_cases=1, include_dynamic_cases=0,
+    ))
+    first, second = bundle.conformance["rows"][:2]
+    titles = {second["id"]: "Этот переход не запускали", first["id"]: "Проверенный переход"}
+    assert [s["title"] for s in scenario_examples(bundle, limited, titles)] == ["Проверенный переход"]
+    assert not scenario_examples(bundle, {**limited, "conformance_sha256": "stale"}, titles)
 
 
 def test_mcp_v2_tools_and_ergonomic_auth_scopes(tmp_path):

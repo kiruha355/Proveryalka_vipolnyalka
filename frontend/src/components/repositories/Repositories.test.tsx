@@ -83,7 +83,7 @@ it("imports a private repository into a new chat once, reuses the key after a lo
   fireEvent.click(await screen.findByRole("button", { name: "Подключить репозиторий" }));
   const dialog = screen.getByRole("dialog", { name: "Подключить репозиторий" });
   fireEvent.change(within(dialog).getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
-  fireEvent.change(within(dialog).getByLabelText("Ветка или commit"), { target: { value: "develop" } });
+  fireEvent.change(within(dialog).getByLabelText("Ветка или коммит"), { target: { value: "develop" } });
   await within(dialog).findByRole("option", { name: REMOTE });
   fireEvent.change(within(dialog).getByLabelText("Приватное подключение"), { target: { value: connection.id } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Загрузить снимок" }));
@@ -117,7 +117,7 @@ it("gives the corrected repository its own chat after a failed import", async ()
   fireEvent.click(screen.getByRole("button", { name: "Загрузить снимок" }));
   expect(await screen.findByText(/скачайте его архив ZIP/)).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("URL репозитория *"), { target: { value: REMOTE } });
-  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+  fireEvent.click(screen.getByRole("button", { name: "Загрузить снимок" }));
   await waitFor(() => expect(onImported).toHaveBeenCalledWith(session, snapshot.id));
   expect(api.createSession).toHaveBeenCalledTimes(2);
   expect(api.deleteSession).toHaveBeenCalledExactlyOnceWith(failed.id);
@@ -156,7 +156,7 @@ it("uses the server selection, shows context coverage and refreshes to a new sel
   expect(await within(dialog).findByText(COMMIT)).toBeInTheDocument();
   expect(await screen.findByText("Сохранённый контекст · 157 Б")).toBeInTheDocument();
   expect(screen.getByLabelText(`Начало диапазона ${PATH}`)).toHaveValue(2);
-  expect(screen.getByText("Исключено · 2")).toBeInTheDocument();
+  expect(screen.getByText("Пропущенные файлы · 2")).toBeInTheDocument();
   api.plan.mockResolvedValueOnce({
     selection: { ...selection, query: "Резервирование заказа" }, indexed_file_count: 1, selected_line_count: 1, coverage: "partial",
   });

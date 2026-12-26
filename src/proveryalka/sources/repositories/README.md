@@ -1,7 +1,7 @@
 # Репозитории как источники анализа
 
 Модуль issue [#46](https://github.com/kiruha355/Proveryalka_vipolnyalka/issues/46):
-read-only импорт GitHub-репозитория, immutable снимок commit SHA, индекс и выбранные
+импорт из GitHub и GitLab в режиме чтения, неизменяемый снимок коммита, индекс и выбранные
 фрагменты для существующего аналитика. Production transport не вызывает `git`,
 shell или инструменты из репозитория. Архив разбирается в памяти без filesystem extraction.
 
@@ -24,12 +24,19 @@ snapshot = service.import_snapshot(session_id, {
 next_snapshot = service.refresh(session_id, snapshot["id"], {"ref": "HEAD"}, "repo-refresh-2")
 ```
 
-Сначала HTTPS API разрешает ref в полный commit SHA; архив запрашивается только по SHA.
+`POST /api/repositories/branches` принимает `remote_url`, необязательные `credential_ref` и `page` с 1.
+Запрос возвращает имена веток с SHA и признак `has_more`, не создавая чат и не загружая архив.
+На первой странице основная ветка указана в `default_branch` и вынесена в начало списка.
+При импорте и обновлении передайте имя выбранной ветки в `ref`, а показанный SHA в
+`expected_commit_sha`. Если ветка сдвинулась, сервер вернёт `409 REPOSITORY_BRANCH_CHANGED`
+без нового снимка. При ручном вводе ревизии поле `expected_commit_sha` можно опустить.
+
+HTTPS API разрешает ref в полный SHA коммита. Архив запрашивается только по SHA.
 Refresh всегда создаёт новый snapshot ID с `parent_snapshot_id`, даже если commit
 не изменился. Старый снимок остаётся доступен после обновления и перезапуска.
 Повтор того же idempotency key возвращает прежний результат без нового fetch;
 изменённое тело с прежним ключом даёт `409 IDEMPOTENCY_CONFLICT`.
-Snapshot содержит `remote_url`, `commit_sha`, `manifest_sha256`, `policy_version`,
+Snapshot содержит `remote_url`, `commit_sha`, `branch` (при выборе из списка), `manifest_sha256`, `policy_version`,
 `files[{path,sha256,size_bytes,lines,provenance_url}]`, счётчики исключений.
 Manifest хеширует отсортированный индекс, commit, remote, policy и счётчики исключений.
 Hash файла считается от исходных UTF-8 bytes; CRLF сохраняется, строки считаются по LF.

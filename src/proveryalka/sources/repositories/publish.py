@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from urllib.parse import quote
 
-from pydantic import Field, SecretStr, StrictBool, StrictStr, field_validator, model_validator
+from pydantic import Field, StrictBool, StrictStr, model_validator
 
 from ...contracts import Contract
 from ...services import ServiceError
@@ -39,37 +39,6 @@ class PullRequestSpec(Contract):
     title: StrictStr = Field(min_length=1, max_length=256)
     body: StrictStr = Field(min_length=1, max_length=64_000)
     draft: StrictBool = False
-    labels: list[StrictStr] = Field(default_factory=list, max_length=10)
-
-
-class ChangeSetPublishRequest(Contract):
-    remote_url: StrictStr = Field(min_length=1, max_length=500)
-    token: SecretStr = Field(min_length=10, max_length=4096)
-    base_branch: StrictStr | None = Field(default=None, max_length=100)
-    expected_base_sha: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
-    branch: StrictStr = Field(
-        min_length=1,
-        max_length=100,
-        pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$",
-    )
-    update_existing_branch: StrictBool = False
-    commit_message: StrictStr = Field(min_length=1, max_length=4000)
-    changes: list[FileChange] = Field(min_length=1, max_length=500)
-    pull_request: PullRequestSpec | None = None
-
-    @field_validator("token")
-    @classmethod
-    def printable(cls, value):
-        if any(ord(char) < 33 or ord(char) > 126 for char in value.get_secret_value()):
-            raise ValueError("Token must be printable ASCII without whitespace")
-        return value
-
-    @field_validator("branch")
-    @classmethod
-    def git_name(cls, value):
-        if ".." in value or any(part.endswith((".", ".lock")) for part in value.split("/")):
-            raise ValueError("Branch name is not allowed by Git")
-        return value
 
 
 def refuse(status, code, message):
@@ -83,7 +52,7 @@ def validate_changes_preflight(changes: list[FileChange]) -> list[FileChange]:
         path = safe_path(change.path)
         parts = path.split("/")
         lower_parts = [p.lower() for p in parts]
-        if lower_parts[0] == ".git" or any(p == ".git" for p in lower_parts):
+        if ".git" in lower_parts:
             refuse(422, "UNSAFE_CHANGE_PATH", f"Нельзя изменять путь внутри .git: {path}")
         if any(p.startswith(".env") for p in lower_parts) or lower_parts[-1].endswith(FORBIDDEN_SUFFIXES):
             refuse(422, "SECRET_DETECTED_IN_CHANGES", f"Запрещена публикация потенциально секретного файла: {path}")
@@ -223,43 +192,27 @@ class Publisher:
     ) -> dict[str, Any]:
         """PR Publisher v2: create/update/delete, допуш в существующую ветку, создание/обновление PR/MR."""
         validated = validate_changes_preflight(changes)
-        if self.policy.provider == "gitlab":
-            return self._gitlab_changeset(
-                validated, branch, message,
-                base_branch=base_branch,
-                expected_base_sha=expected_base_sha,
-                update_existing_branch=update_existing_branch,
-                pull_request=pull_request,
-            )
-        return self._github_changeset(
-            validated, branch, message,
-            base_branch=base_branch,
-            expected_base_sha=expected_base_sha,
-            update_existing_branch=update_existing_branch,
-            pull_request=pull_request,
-        )
+        publish = self._gitlab_changeset if self.policy.provider == "gitlab" else self._github_changeset
+        return publish(validated, branch, message, base_branch=base_branch, expected_base_sha=expected_base_sha,
+                       update_existing_branch=update_existing_branch, pull_request=pull_request)
+
+    @staticmethod
+    def _check_head(branch, exists, head, update, expected, base_sha):
+        if update:
+            if not head or not expected or head != expected:
+                refuse(409, "BRANCH_MOVED", f"Ветка {branch} изменилась после публикации. Проверьте изменения.")
+        elif exists:
+            Publisher.taken(branch)
+        elif expected and expected != base_sha:
+            refuse(409, "BASE_COMMIT_MOVED", "Базовая ветка уже сдвинулась. Обновите снимок.")
 
     def github(self, files, branch, message):
-        api = f"/repos/{self.owner}/{self.name}"
-        base = self.call("GET", api)[1].get("default_branch")
-        empty = "В репозитории нет ни одного коммита. Создайте в нём файл README и повторите."
-        status, ref = self.call("GET", f"{api}/git/ref/heads/{quote(str(base), safe='/')}", expected=(404, 409))
-        if status in (404, 409):
-            refuse(422, "REPOSITORY_EMPTY", empty)
-        parent = ref["object"]["sha"]
-        # Занятое имя проверяется до создания объектов, чтобы не оставлять в репозитории лишний коммит.
-        if self.call("GET", f"{api}/git/ref/heads/{quote(branch, safe='/')}", expected=(404,))[0] != 404:
-            self.taken(branch)
-        denied = "У токена нет права записи в этот репозиторий."
-        root = self.call("GET", f"{api}/git/commits/{parent}")[1]["tree"]["sha"]
-        tree = self.call("POST", f"{api}/git/trees", {"base_tree": root, "tree": [
-            {"path": path, "mode": "100644", "type": "blob", "content": content} for path, content in files]}, missing=denied)[1]["sha"]
-        commit = self.call("POST", f"{api}/git/commits", {"message": message, "tree": tree, "parents": [parent]}, missing=denied)[1]["sha"]
-        if self.call("POST", f"{api}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit}, expected=(422,), missing=denied)[0] == 422:
-            self.taken(branch)
-        path = quote(branch, safe="/")
-        return {"branch": branch, "commit_sha": commit, "branch_url": f"{self.remote}/tree/{path}",
-                "review_url": f"{self.remote}/compare/{quote(str(base), safe='/')}...{path}?expand=1"}
+        result = self._github_changeset(
+            [FileChange(action="create", path=path, content=content) for path, content in files],
+            branch, message, base_branch=None, expected_base_sha=None,
+            update_existing_branch=False, pull_request=None,
+        )
+        return {key: result[key] for key in ("branch", "commit_sha", "branch_url", "review_url")}
 
     def _github_changeset(
         self,
@@ -282,12 +235,9 @@ class Publisher:
 
         branch_status, branch_ref = self.call("GET", f"{api}/git/ref/heads/{quote(branch, safe='/')}", expected=(404,))
         branch_exists = branch_status != 404
-        if branch_exists and not update_existing_branch:
-            self.taken(branch)
-        if not branch_exists and expected_base_sha and expected_base_sha != base_sha:
-            refuse(409, "BASE_COMMIT_MOVED", f"Базовая ветка {base} уже сдвинулась ({base_sha[:12]} != {expected_base_sha[:12]}).")
-
-        parent = branch_ref["object"]["sha"] if branch_exists else base_sha
+        head = branch_ref.get("object", {}).get("sha") if branch_exists else None
+        self._check_head(branch, branch_exists, head, update_existing_branch, expected_base_sha, base_sha)
+        parent = head or base_sha
         denied = "У токена нет права записи в этот репозиторий."
         root = self.call("GET", f"{api}/git/commits/{parent}")[1]["tree"]["sha"]
 
@@ -331,69 +281,7 @@ class Publisher:
 
         q_branch = quote(branch, safe="/")
         compare_url = f"{self.remote}/compare/{quote(str(base), safe='/')}...{q_branch}?expand=1"
-        pr_created = False
-        pr_number: int | None = None
-        pr_url: str | None = None
-        pr_error_code: str | None = None
-
-        if pull_request and pull_request.create_pr:
-            st_list, existing_prs = self.call(
-                "GET",
-                f"{api}/pulls?head={quote(self.owner + ':' + branch, safe='')}&state=open",
-                expected=(403, 404),
-            )
-            if st_list == 403:
-                pr_error_code = "PULL_REQUEST_PERMISSION_DENIED"
-            elif st_list == 200 and isinstance(existing_prs, list) and existing_prs:
-                pr_number = existing_prs[0]["number"]
-                st_upd, updated = self.call(
-                    "PATCH",
-                    f"{api}/pulls/{pr_number}",
-                    {"title": pull_request.title, "body": pull_request.body},
-                    expected=(403, 422),
-                )
-                if st_upd == 403:
-                    pr_error_code = "PULL_REQUEST_PERMISSION_DENIED"
-                    pr_url = existing_prs[0].get("html_url")
-                elif 200 <= st_upd < 300 and isinstance(updated, dict):
-                    pr_created = True
-                    pr_url = updated.get("html_url")
-            else:
-                st_create, created = self.call(
-                    "POST",
-                    f"{api}/pulls",
-                    {
-                        "title": pull_request.title,
-                        "head": branch,
-                        "base": base,
-                        "body": pull_request.body,
-                        "draft": pull_request.draft,
-                    },
-                    expected=(403, 422),
-                )
-                if st_create == 403:
-                    pr_error_code = "PULL_REQUEST_PERMISSION_DENIED"
-                elif st_create == 422:
-                    pr_error_code = "PULL_REQUEST_REJECTED"
-                elif 200 <= st_create < 300 and isinstance(created, dict):
-                    pr_created = True
-                    pr_number = created.get("number")
-                    pr_url = created.get("html_url")
-
-        return {
-            "provider": "github",
-            "base_branch": base,
-            "base_sha": base_sha,
-            "branch": branch,
-            "commit_sha": commit,
-            "branch_url": f"{self.remote}/tree/{q_branch}",
-            "review_url": pr_url or compare_url,
-            "pr_created": pr_created,
-            "pr_number": pr_number,
-            "pr_url": pr_url,
-            "pr_error_code": pr_error_code,
-            "summary": summary,
-        }
+        return self._result(api, base, base_sha, branch, commit, compare_url, summary, pull_request)
 
     def _gitlab_existing_paths(self, api: str, ref: str, paths: list[str]) -> set[str]:
         """Собирает существующие пути по всем затронутым верхнеуровневым директориям и корню (фикс бага одной директории)."""
@@ -422,6 +310,8 @@ class Publisher:
                 if status == 404 or not items:
                     break
                 existing.update(item["path"] for item in items if isinstance(item, dict) and "path" in item)
+                if len(items) < 100:
+                    break
         return existing
 
     def gitlab(self, files, branch, message):
@@ -458,14 +348,12 @@ class Publisher:
             refuse(422, "REPOSITORY_EMPTY", f"Базовая ветка {base} не найдена.")
         base_sha = (base_info.get("commit") or {}).get("id", "")
 
-        branch_status, _ = self.call("GET", f"{api}/repository/branches/{quote(branch, safe='')}", expected=(404,))
+        branch_status, branch_ref = self.call("GET", f"{api}/repository/branches/{quote(branch, safe='')}", expected=(404,))
         branch_exists = branch_status != 404
-        if branch_exists and not update_existing_branch:
-            self.taken(branch)
-        if not branch_exists and expected_base_sha and base_sha and expected_base_sha != base_sha:
-            refuse(409, "BASE_COMMIT_MOVED", f"Базовая ветка {base} уже сдвинулась.")
+        head = branch_ref.get("commit", {}).get("id") if branch_exists else None
+        self._check_head(branch, branch_exists, head, update_existing_branch, expected_base_sha, base_sha)
 
-        target_ref = branch if branch_exists else base
+        target_ref = head or base_sha
         existing = self._gitlab_existing_paths(api, target_ref, [c.path for c in changes])
 
         actions = []
@@ -497,73 +385,59 @@ class Publisher:
             "actions": actions,
         }
         if not branch_exists:
-            commit_payload["start_branch"] = base
+            commit_payload["start_sha"] = base_sha
+        else:
+            # Чтение дерева может занять несколько запросов. Перед записью сверяем HEAD снова.
+            status, latest = self.call("GET", f"{api}/repository/branches/{quote(branch, safe='')}", expected=(404,))
+            self._check_head(branch, status != 404, (latest or {}).get("commit", {}).get("id"), True, head, base_sha)
         commit = self.call("POST", f"{api}/repository/commits", commit_payload)[1]["id"]
 
         compare_url = f"{self.remote}/-/merge_requests/new?merge_request%5Bsource_branch%5D={quote(branch, safe='')}"
-        pr_created = False
-        pr_number: int | None = None
-        pr_url: str | None = None
-        pr_error_code: str | None = None
+        return self._result(api, base, base_sha, branch, commit, compare_url, summary, pull_request)
 
-        if pull_request and pull_request.create_pr:
-            title = f"Draft: {pull_request.title}" if pull_request.draft and not pull_request.title.startswith("Draft:") else pull_request.title
-            st_list, existing_mrs = self.call(
-                "GET",
-                f"{api}/merge_requests?source_branch={quote(branch, safe='')}&state=opened",
-                expected=(403, 404),
-            )
-            if st_list == 403:
-                pr_error_code = "PULL_REQUEST_PERMISSION_DENIED"
-            elif st_list == 200 and isinstance(existing_mrs, list) and existing_mrs:
-                pr_number = existing_mrs[0].get("iid")
-                st_upd, updated = self.call(
-                    "PUT",
-                    f"{api}/merge_requests/{pr_number}",
-                    {"title": title, "description": pull_request.body},
-                    expected=(403, 422),
-                )
-                if st_upd == 403:
-                    pr_error_code = "PULL_REQUEST_PERMISSION_DENIED"
-                    pr_url = existing_mrs[0].get("web_url")
-                elif 200 <= st_upd < 300 and isinstance(updated, dict):
-                    pr_created = True
-                    pr_url = updated.get("web_url")
-            else:
-                st_create, created = self.call(
-                    "POST",
-                    f"{api}/merge_requests",
-                    {
-                        "source_branch": branch,
-                        "target_branch": base,
-                        "title": title,
-                        "description": pull_request.body,
-                    },
-                    expected=(403, 409, 422),
-                )
-                if st_create == 403:
-                    pr_error_code = "PULL_REQUEST_PERMISSION_DENIED"
-                elif st_create in (409, 422):
-                    pr_error_code = "PULL_REQUEST_REJECTED"
-                elif 200 <= st_create < 300 and isinstance(created, dict):
-                    pr_created = True
-                    pr_number = created.get("iid")
-                    pr_url = created.get("web_url")
-
-        return {
-            "provider": "gitlab",
-            "base_branch": base,
-            "base_sha": base_sha,
-            "branch": branch,
-            "commit_sha": commit,
-            "branch_url": f"{self.remote}/-/tree/{quote(branch, safe='/')}",
-            "review_url": pr_url or compare_url,
-            "pr_created": pr_created,
-            "pr_number": pr_number,
-            "pr_url": pr_url,
-            "pr_error_code": pr_error_code,
-            "summary": summary,
+    def _result(self, api, base, base_sha, branch, commit, compare_url, summary, spec):
+        # Коммит уже записан. Даже при сбое создания PR клиенту нужен SHA для следующей публикации.
+        gitlab = self.policy.provider == "gitlab"
+        tree = "/-/tree/" if gitlab else "/tree/"
+        result = {
+            "provider": self.policy.provider, "base_branch": base, "base_sha": base_sha,
+            "branch": branch, "commit_sha": commit, "summary": summary,
+            "branch_url": self.remote + tree + quote(branch, safe="/"), "review_url": compare_url,
+            "pr_created": False, "pr_number": None, "pr_url": None, "pr_error_code": None,
         }
+        if not spec or not spec.create_pr:
+            return result
+        if gitlab:
+            endpoint = f"{api}/merge_requests"
+            query = f"source_branch={quote(branch, safe='')}&state=opened"
+            title = f"Draft: {spec.title}" if spec.draft and not spec.title.startswith("Draft:") else spec.title
+            fields = {"title": title, "description": spec.body}
+            create = {"source_branch": branch, "target_branch": base}
+            number, url, method = "iid", "web_url", "PUT"
+        else:
+            endpoint = f"{api}/pulls"
+            query = f"head={quote(self.owner + ':' + branch, safe='')}&state=open"
+            fields = {"title": spec.title, "body": spec.body}
+            create = {"head": branch, "base": base, "draft": spec.draft}
+            number, url, method = "number", "html_url", "PATCH"
+        try:
+            _, existing = self.call("GET", f"{endpoint}?{query}")
+            if existing:
+                current = existing[0]
+                result.update(pr_number=current[number], pr_url=current.get(url), review_url=current.get(url) or compare_url)
+                status, review = self.call(method, f"{endpoint}/{current[number]}", fields, expected=(409, 422))
+            else:
+                status, review = self.call("POST", endpoint, {**fields, **create}, expected=(409, 422))
+            if status in (409, 422):
+                result["pr_error_code"] = "PULL_REQUEST_REJECTED"
+            else:
+                result.update(pr_created=True, pr_number=review[number], pr_url=review[url],
+                              review_url=review[url], draft=review.get("draft", spec.draft))
+                if result["draft"] != spec.draft:
+                    result["pr_error_code"] = "DRAFT_STATE_UNCHANGED"
+        except ServiceError as err:
+            result["pr_error_code"] = ("PULL_REQUEST_PERMISSION_DENIED" if err.status == 403 else err.code)
+        return result
 
     @staticmethod
     def taken(branch):

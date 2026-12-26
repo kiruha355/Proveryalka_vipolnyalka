@@ -13,6 +13,7 @@ export function FileTree({
   onToggle,
   selectedPath,
   onOpen,
+  changes,
 }: {
   root: TreeFolder;
   rootLabel: string;
@@ -20,6 +21,7 @@ export function FileTree({
   onToggle: (path: string, open?: boolean) => void;
   selectedPath: string | null;
   onOpen: (path: string) => void;
+  changes?: ReadonlyMap<string, string>;
 }) {
   const rows = useMemo(() => visibleItems(root, expanded), [root, expanded]);
   const [active, setActive] = useState<string | null>(
@@ -101,6 +103,7 @@ export function FileTree({
         {rows.map(({ item, depth }) => {
           const isFolder = item.kind === "folder";
           const open = isFolder && expanded.has(item.path);
+          const change = changes?.get(item.path);
           return (
             <li
               key={item.path}
@@ -109,6 +112,8 @@ export function FileTree({
                 else refs.current.delete(item.path);
               }}
               role="treeitem"
+              title={change ? `${item.path} · ${change}` : item.path}
+              aria-description={change}
               aria-level={depth + 1}
               aria-expanded={isFolder ? open : undefined}
               aria-selected={
@@ -117,6 +122,7 @@ export function FileTree({
               tabIndex={item.path === activePath ? 0 : -1}
               className={cx(
                 "pv-tree__item",
+                change && "is-changed",
                 item.path === selectedPath && "is-selected",
               )}
               style={{ paddingLeft: 10 + depth * 16 }}

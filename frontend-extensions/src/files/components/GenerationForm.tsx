@@ -27,7 +27,7 @@ const unproven: Record<Exclude<VerificationState, "holds">, string> = {
   not_checked: "Правила этой версии ещё не проверялись.",
 };
 const propertyStatuses: Record<string, string> = {
-  PROPERTY_HOLDS: "выполняется",
+  PROPERTY_HOLDS: "подтверждено",
   PROPERTY_VIOLATED: "нарушено",
   MODEL_INVALID: "ошибка модели",
   TIMEOUT: "не хватило времени",
@@ -36,7 +36,7 @@ const propertyStatuses: Record<string, string> = {
 };
 const conditionNames: Record<string, string> = {
   python: "Python", fastapi: "FastAPI",
-  memory: "В памяти, до перезапуска", sqlite: "В файле SQLite", "": "Без префикса",
+  memory: "В памяти", sqlite: "SQLite", "": "Без префикса",
 };
 const conditionLabel = (value: string) => conditionNames[value] ?? value;
 
@@ -53,6 +53,7 @@ export function GenerationForm({
   onBusy,
   onCreated,
   onVerificationState,
+  onOpenCoding,
 }: {
   provider: CodegenProvider;
   version: VersionRef;
@@ -65,6 +66,7 @@ export function GenerationForm({
   onBusy: (busy: boolean) => void;
   onCreated: (generation: Generation) => void;
   onVerificationState: (state: VerificationState) => void;
+  onOpenCoding?: () => void;
 }) {
   const [draft, setDraft] = useState<Partial<TechnicalConditions>>({});
   const [mode, setMode] = useState<ApplicationMode>("template");
@@ -129,6 +131,7 @@ export function GenerationForm({
   const choices = scalarFields.filter((field) => (supported?.[field]?.length ?? 0) > 1);
   const integrations = supported?.integrations ?? [];
   const storage = supported?.storage ?? [];
+  const stack = [conditions.language, conditions.platform].filter(Boolean).map(conditionLabel).join(" · ");
 
   return (
     <form
@@ -139,9 +142,10 @@ export function GenerationForm({
         if (!cannotSubmit && !gate) void submit(false);
       }}
     >
-      <p>
-        Сервис на Python выполняет те же действия и условия, что записаны в TLA+: если условие
-        не выполнено, действие отклоняется.
+      <p>Шаблон создаст отдельный сервис по правилам модели.{" "}
+        {onOpenCoding && <button type="button" className="pv-link-button" disabled={busy} onClick={onOpenCoding}>
+          Изменить свой проект с агентом
+        </button>}
       </p>
       {verificationState && verificationState !== "holds" && !gate && <p>{unproven[verificationState]}</p>}
       {!version.approved && (
@@ -155,12 +159,15 @@ export function GenerationForm({
         <legend className="pv-visually-hidden">Настройки кода</legend>
         {storage.length > 1 && (
           <label>
-            Где хранить данные
+            Шаблон
             <select value={conditions.storage} onChange={(event) => edit({ storage: event.target.value })}>
-              {storage.map((value) => <option key={value} value={value}>{conditionLabel(value)}</option>)}
+              {storage.map((value) => <option key={value} value={value}>{stack} · {conditionLabel(value)}</option>)}
             </select>
           </label>
         )}
+        {storage.length === 1 && <strong>{stack} · {conditionLabel(conditions.storage)}</strong>}
+        {conditions.storage === "memory" && <span className="pv-note">При перезапуске сервиса данные сбросятся.</span>}
+        {conditions.storage === "sqlite" && <span className="pv-note">Данные сохранятся в файле SQLite между запусками.</span>}
         {supported && (
           <details>
             <summary>Другие настройки</summary>

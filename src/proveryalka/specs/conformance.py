@@ -1,9 +1,6 @@
 """Языконезависимый Conformance Oracle (proveryalka-conformance/1.0).
 
-Поддерживает три транспорта с единой семантикой:
-1. stdio-jsonl-v1 (host-driven в песочнице: эталоны и динамические кейсы не попадают в контейнер)
-2. http-evaluate-v1 (обратная совместимость с POST /evaluate)
-3. external-challenge-v1 (challenge-response для внешних MCP-агентов: Cursor, Codex, Claude, OpenCode)
+Сверяет ответы драйвера в Docker или результаты внешнего MCP-клиента.
 """
 from __future__ import annotations
 
@@ -199,6 +196,49 @@ def _req_ids_for_transition(bundle: SpecBundle, transition_id: str | None) -> li
     return []
 
 
+def _scenario_rows(bundle: SpecBundle, size: int) -> list[dict[str, Any]]:
+    return [r for r in bundle.conformance["rows"][:min(size, 48)] if r["origin"] == "reachable"]
+
+
+def matched_transitions(bundle: SpecBundle, run: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Only the fixed prefix actually compared by the server, never dynamic or untested rows."""
+    if (not run or run["verdict"] != "matches" or run["trust_level"] != "host_driven_sandbox"
+            or run["conformance_sha256"] != bundle.conformance_sha256 or run["model_ref"] != bundle.model_ref):
+        return []
+    counts = run["counts"]
+    size = counts.get("static_total", 0)
+    if not size or counts.get("static_passed") != size or size > len(bundle.conformance["rows"]):
+        return []
+    # _build_test_suite takes this prefix before shuffling. A match means identical
+    # next state (strict types) or identical rejection code, even for older reports.
+    return _scenario_rows(bundle, size)
+
+
+def scenario_examples(bundle: SpecBundle, run: dict[str, Any], titles: dict[str, str]) -> list[dict[str, Any]]:
+    rows = {r["id"]: r for r in matched_transitions(bundle, run)}
+    chosen = [key for key in titles if key in rows][:4]
+    # Older judges have no captions. Mix successful actions with expected refusals.
+    for outcome in ("applied", "not_enabled", "applied", "not_enabled"):
+        if len(chosen) == 4:
+            break
+        candidates = [r for key, r in rows.items() if key not in chosen]
+        if not candidates:
+            break
+        used = {rows[key]["transition"] for key in chosen}
+        row = min(candidates, key=lambda r: (r["outcome"] != outcome, r["transition"] in used))
+        chosen.append(row["id"])
+    examples = []
+    for key, row in rows.items():
+        actual = run.get("observations", {}).get(key)
+        if not actual and key not in chosen:
+            continue
+        status, following, code = _expected_outcome_for_case(row)
+        examples.append({"case_id": key, "title": titles.get(key), "featured": key in chosen,
+                         "state": row["state"], "transition": row["transition"], "actual": actual,
+                         "expected": {"status": status, "next": following, "code": code}})
+    return examples
+
+
 def compare_conformance_results(
     bundle: SpecBundle,
     *,
@@ -220,7 +260,9 @@ def compare_conformance_results(
         "total_cases": 0, "passed_cases": 0, "failed_cases": 0,
     }
 
-    if observed_initial is not None and not _strict_json_equal(observed_initial, expected_initial):
+    initial_ok = _strict_json_equal(observed_initial, expected_initial)
+    counts.update(total_cases=1, passed_cases=int(initial_ok), failed_cases=int(not initial_ok))
+    if not initial_ok:
         differences.append({
             "kind": "initial_state",
             "case_id": "initial_state",
@@ -303,8 +345,11 @@ def compare_conformance_results(
         trace_ok = _strict_json_equal(obs.get("initial_state"), trace["initial_state"])
         obs_steps = obs.get("steps") or []
         exp_steps = trace["expected_steps"]
-        if trace_ok and len(obs_steps) >= len(exp_steps):
+        if trace_ok and isinstance(obs_steps, list) and len(obs_steps) == len(exp_steps):
             for exp_s, obs_s in zip(exp_steps, obs_steps):
+                if not isinstance(obs_s, dict) or obs_s.get("transition") != exp_s["transition"]:
+                    trace_ok = False
+                    break
                 if exp_s["status"] == "applied":
                     if obs_s.get("status") != "applied" or not _strict_json_equal(obs_s.get("next"), exp_s["next"]):
                         trace_ok = False
@@ -379,7 +424,7 @@ class ConformanceService:
                 expected_traces.append({
                     "trace_id": reg["id"],
                     "origin": "regression",
-                    "steps": reg["steps"],
+                    "steps": [item["transition"] for item in reg["expected_steps"]],
                     "initial_state": reg["initial_state"],
                     "expected_steps": reg["expected_steps"],
                 })
@@ -524,9 +569,10 @@ class ConformanceService:
         max_static_cases: int = 500,
         include_regressions: bool = True,
         timeout_seconds: float = 120.0,
+        seed: str | None = None,
     ) -> dict[str, Any]:
         """Запускает драйвер внутри песочницы по NDJSON stdin/stdout (эталон остаётся строго на хосте)."""
-        seed = uuid4().hex
+        seed = seed or uuid4().hex
         expected_cases, expected_traces = self._build_test_suite(
             bundle,
             max_static_cases=max_static_cases,
@@ -572,7 +618,7 @@ class ConformanceService:
                 workspace_tree_hash=workspace_tree_hash,
                 repo_commit_sha=repo_commit_sha,
                 verdict="execution_error",
-                counts={"total_cases": len(expected_cases) + len(expected_traces), "passed_cases": 0, "failed_cases": 0},
+                counts={"total_cases": 1 + len(expected_cases) + len(expected_traces), "passed_cases": 0, "failed_cases": 0},
                 differences=[{
                     "kind": "execution_error",
                     "case_id": "driver",
@@ -593,7 +639,7 @@ class ConformanceService:
             if isinstance(obj, dict):
                 parsed_lines.append(obj)
 
-        if not parsed_lines or not parsed_lines[0].get("ok") or parsed_lines[0].get("protocol") != CONFORMANCE_PROTOCOL:
+        if not parsed_lines or parsed_lines[0].get("ok") is not True or parsed_lines[0].get("protocol") != CONFORMANCE_PROTOCOL:
             return self._save_run(
                 bundle=bundle,
                 trust_level="host_driven_sandbox",
@@ -603,7 +649,7 @@ class ConformanceService:
                 workspace_tree_hash=workspace_tree_hash,
                 repo_commit_sha=repo_commit_sha,
                 verdict="incompatible_driver",
-                counts={"total_cases": len(expected_cases) + len(expected_traces), "passed_cases": 0, "failed_cases": 0},
+                counts={"total_cases": 1 + len(expected_cases) + len(expected_traces), "passed_cases": 0, "failed_cases": 0},
                 differences=[{
                     "kind": "incompatible_driver",
                     "case_id": "probe",
@@ -636,9 +682,23 @@ class ConformanceService:
             expected_traces=expected_traces,
             observed_traces=observed_traces,
         )
+        # Retain only the compared fields from the actual driver, within a fixed budget.
+        # For mismatches the differences already contain both sides.
+        observations = {}
+        if verdict == "matches":
+            budget = 12000
+            for row in _scenario_rows(bundle, counts["static_total"]):
+                result = observed_outcomes[row["id"]]
+                field = "next" if result["status"] == "applied" else "code"
+                item = {"status": result["status"], field: result[field]}
+                budget -= len(encode(item))
+                if budget < 0:
+                    break
+                observations[row["id"]] = item
         return self._save_run(
             bundle=bundle,
             trust_level="host_driven_sandbox",
+            observations=observations,
             transport="stdio-jsonl-v1",
             driver_language=driver_language,
             driver_entry=driver_entry,
@@ -662,6 +722,7 @@ class ConformanceService:
         verdict: str,
         counts: dict[str, Any],
         differences: list[dict[str, Any]],
+        observations: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         run_id = "crun_" + uuid4().hex
         created_at = now()
@@ -672,15 +733,15 @@ class ConformanceService:
                     conformance_run_id, session_id, model_id, version_id, version_number,
                     spec_hash, conformance_sha256, trust_level, transport, driver_language,
                     driver_entry, workspace_tree_hash, repo_commit_sha, verdict,
-                    counts_json, differences_json, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    counts_json, differences_json, observations_json, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     run_id, bundle.version["session_id"], bundle.model_ref["model_id"],
                     bundle.model_ref["version_id"], bundle.model_ref["version_number"],
                     bundle.model_ref["spec_hash"], bundle.conformance_sha256,
                     trust_level, transport, driver_language, driver_entry,
                     workspace_tree_hash, repo_commit_sha, verdict,
-                    encode(counts), encode(capped_diffs), created_at,
+                    encode(counts), encode(capped_diffs), encode(observations or {}), created_at,
                 ),
             )
         return self.get_run(run_id)
@@ -729,6 +790,7 @@ class ConformanceService:
             "verdict": row["verdict"],
             "counts": json.loads(row["counts_json"]),
             "differences": json.loads(row["differences_json"]),
+            "observations": json.loads(row["observations_json"]),
             "created_at": row["created_at"],
             "run_path": f"/api/conformance-runs/{row['conformance_run_id']}",
         }

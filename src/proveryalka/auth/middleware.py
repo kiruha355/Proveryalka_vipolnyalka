@@ -76,6 +76,7 @@ async def authorize_resource(request: Request):
             require_owner(auth.store,'image_id' if kind == 'source_id' and '/images/' in request.url.path else kind,value)
             checked=True
     if not checked and request.url.path not in (
-        '/api/sessions', '/api/sessions/from-document', '/api/codegen/status', '/api/coding/sandbox-status'
+        '/api/sessions', '/api/sessions/from-document', '/api/codegen/status', '/api/coding/sandbox-status',
+        '/api/repositories/branches',
     ) and not request.url.path.startswith('/api/connections'):
         raise ServiceError(404,'NOT_FOUND','Resource not found')

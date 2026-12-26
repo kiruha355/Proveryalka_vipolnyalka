@@ -40,14 +40,6 @@ async def run_analyst(store, session_id, body):
                                     base=base, attachment=source, impact=impact)
     previous = await load_dialogue(session)
     if previous is None and base is None:
-        # Если в сессию уже загружен документ (например, через from-document), а пользователь
-        # отправил текстовую команду («сделай», «проверь файл») без явного source_id,
-        # документ автоматически прикладывается к первому ходу и не теряется.
-        docs = store.get_session(session_id).get("documents") or []
-        if docs:
-            latest_doc = Source.model_validate(store.get_source(session_id, docs[-1]["source_id"]))
-            return await reply_dialogue(session, body["text"], body.get("question_id"), run_id=run_id,
-                                        base=base, attachment=latest_doc)
         source = store.create_source(session_id, {"text": body["text"]}, body["source_key"])
         return await start_dialogue(Source.model_validate(source), session, run_id=run_id)
     return await reply_dialogue(session, body["text"], body.get("question_id"), run_id=run_id, base=base)

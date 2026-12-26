@@ -5,7 +5,7 @@ import type { FileContextRef } from "../api/types";
 // The glob resolves to nothing when the directory is absent, so the core app
 // builds and runs without them.
 interface ConfigurableModule extends ExtensionModule {
-  setProjectFocus?: (focus: {path: string; generationId: string; versionId: string; sha256: string}) => void;
+  setProjectFocus?: (focus: {path: string; generationId: string; versionId: string; sha256: string} | null) => void;
   configureProjectFiles?: (options: {provider: unknown} | null) => void;
   createCodegenProvider?: (options?: {baseUrl?: string; fetch?: typeof fetch}) => unknown;
 }
@@ -32,4 +32,8 @@ export function focusGeneratedFile(ref: Pick<FileContextRef, "path" | "generatio
   for (const module of Object.values(modules)) module.setProjectFocus?.({
     path: ref.path, generationId: ref.generation_id, versionId: ref.version_id, sha256: ref.sha256,
   });
+}
+
+export function clearGeneratedFileFocus(): void {
+  for (const module of Object.values(modules)) module.setProjectFocus?.(null);
 }

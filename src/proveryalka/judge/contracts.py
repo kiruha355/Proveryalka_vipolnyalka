@@ -42,5 +42,6 @@ class JudgeFinding(Contract):
 class JudgeLLMOutput(Contract):
     verdict: Literal["PASS", "PASS_WITH_LIMITATIONS", "CHANGES_REQUESTED", "REJECTED_CHEATING"]
     summary: StrictStr = Field(min_length=1, max_length=3000)
+    scenario_titles: dict[str, str] = Field(default_factory=dict)
     anti_cheat_checks: AntiCheatAudit
     findings: list[JudgeFinding] = Field(default_factory=list, max_length=50)

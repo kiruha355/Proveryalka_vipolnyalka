@@ -1,0 +1,139 @@
+.pv-files .pv-files__language {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.pv-files .pv-files__language button {
+  padding: 5px clamp(7px, 1vw, 14px);
+}
+.pv-files .pv-agent-bar,
+.pv-files .pv-agent-stats {
+  justify-content: space-between;
+  column-gap: 12px;
+  font-size: 13px;
+}
+.pv-agent-stats {
+  color: var(--pv-muted);
+}
+.pv-agent-bar select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.pv-agent-empty {
+  max-width: 44ch;
+  margin: 3em auto;
+  text-align: center;
+  color: var(--pv-muted);
+}
+.pv-agent-empty strong {
+  color: var(--pv-text);
+  font-size: 16px;
+}
+.pv-files .pv-viewer__head,
+.pv-files .pv-viewer__head .pv-button,
+.pv-files .pv-file-explanation {
+  white-space: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.pv-agent-source .pv-viewer__head span {
+  color: var(--pv-accent-strong);
+}
+.pv-agent-source .pv-tree__item {
+  gap: 5px;
+  padding-right: 5px;
+}
+.pv-agent-source .pv-tree__name {
+  font-size: 13px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pv-agent-source .pv-tree__spacer {
+  display: none;
+}
+.pv-agent-source .pv-tree__item.is-changed svg {
+  color: var(--pv-accent-strong);
+}
+
+/* В каждой ссылке две цели — строки кода и соответствующее правило модели. */
+.pv-files .pv-code__refs {
+  flex: none;
+  max-height: min(45%, 14rem);
+  overflow: auto;
+  background: transparent;
+}
+.pv-files .pv-rule {
+  min-width: 0;
+  max-width: 100%;
+  align-items: stretch;
+  border-color: color-mix(in srgb, var(--pv-border-strong) 48%, transparent);
+  border-radius: 16px;
+  background: var(--control, var(--pv-surface));
+  box-shadow: var(--glass-light, none);
+}
+.pv-files .pv-rule__lines {
+  min-width: 0;
+  min-height: 28px;
+  padding: 5px 10px 5px 12px;
+  border-radius: 15px 0 0 15px;
+  line-height: 1.35;
+  text-align: start;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.pv-files .pv-rule__lines:only-child {
+  border-radius: inherit;
+}
+.pv-files .pv-rule__go {
+  flex: 0 0 30px;
+  height: auto;
+  border-inline-start-color: var(--pv-border);
+  border-radius: 0 15px 15px 0;
+  color: var(--pv-muted);
+}
+.pv-files .pv-rule button {
+  transition: background-color 140ms, color 140ms;
+}
+.pv-files .pv-rule button:is(:hover, :focus-visible) {
+  background: var(--pv-hover);
+  color: var(--pv-accent-strong);
+}
+.pv-files .pv-rule button:focus-visible,
+.pv-files summary:focus-visible {
+  outline-offset: -2px;
+}
+.pv-files .pv-rule button:is([aria-current], :active) {
+  background: var(--pv-accent-soft);
+  color: var(--pv-accent-strong);
+}
+
+.pv-files summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: var(--pv-radius-small);
+  overflow-wrap: anywhere;
+  list-style: none;
+  cursor: pointer;
+}
+.pv-files summary::-webkit-details-marker {
+  display: none;
+}
+.pv-files summary::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms;
+}
+.pv-files details[open] > summary::before {
+  transform: rotate(45deg);
+}
+.pv-files summary:is(:hover, :focus-visible) {
+  color: var(--pv-accent-strong);
+  background: var(--pv-hover);
+}

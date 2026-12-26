@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
+from ..behavior.contracts import Property, Transition, Variable
 from ..codegen.dto import SnapshotCandidate
 from ..verification.contracts import CheckLimits
 
@@ -54,6 +55,20 @@ class CompareWithCode(GetTests):
 
 
 # ---- MCP v2 DTO ----
+
+class CreateModelV2(Contract):
+    contract_version: Literal["2.0"] = "2.0"
+    request_id: StrictStr = Field(min_length=1, max_length=128, description="Unique key. Reuse only on retry.")
+    parent: ModelRef | None = Field(default=None, description="Latest version to revise. Omit for a new model.")
+    name: StrictStr = Field(min_length=1, max_length=200)
+    source_text: StrictStr = Field(min_length=1, max_length=100_000)
+    requirements: dict[StrictStr, StrictStr] = Field(
+        min_length=1, max_length=1000, description="Map requirement IDs to exact nonempty quotes from source_text."
+    )
+    variables: list[Variable] = Field(min_length=1)
+    transitions: list[Transition] = Field(min_length=1)
+    properties: list[Property] = Field(min_length=1)
+
 
 class ListModelsV2(Contract):
     contract_version: Literal["2.0"] = "2.0"

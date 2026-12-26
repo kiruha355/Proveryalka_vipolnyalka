@@ -3,6 +3,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 from ..behavior import BehavioralModel
+from ..contracts import SessionCreate
 from ..verification import spec_hash
 from ..services import ServiceError
 
@@ -54,20 +55,67 @@ class VersionStore:
                 row = connection.execute("SELECT text FROM sources WHERE id=? AND session_id=?", (source.id, model["session_id"])).fetchone()
                 if source.session_id != model["session_id"] or row is None or row["text"] != source.text:
                     raise ServiceError(404, "SOURCE_NOT_FOUND", "Model source does not match the session source")
-            def action():
-                last = connection.execute("SELECT id,number FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1", (model_id,)).fetchone()
-                number = last["number"] + 1 if last else 1
-                parent = body.get("parent_id")
-                if parent is not None:
-                    if connection.execute("SELECT 1 FROM model_versions WHERE id=? AND model_id=?", (parent, model_id)).fetchone() is None:
-                        raise ServiceError(404, "NOT_FOUND", "Parent version not found in model")
-                elif last:
-                    parent = last["id"]
-                connection.execute("INSERT INTO model_versions(id,model_id,number,parent_id,spec,spec_hash) VALUES (?,?,?,?,?,?)", (
-                    "v_" + uuid4().hex, model_id, number, parent, spec.model_dump_json(), spec_hash(spec),
-                ))
-                return self._version(connection, model_id, number)
-            return self._idempotent(connection, f"version:create:{model_id}", key, body, action)
+            return self._idempotent(connection, f"version:create:{model_id}", key, body,
+                                    lambda: self._insert_version(connection, model_id, spec, body.get("parent_id")))
+
+    def _insert_version(self, connection, model_id, spec, parent):
+        last = connection.execute("SELECT id,number FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1", (model_id,)).fetchone()
+        number = last["number"] + 1 if last else 1
+        if parent is not None:
+            if connection.execute("SELECT 1 FROM model_versions WHERE id=? AND model_id=?", (parent, model_id)).fetchone() is None:
+                raise ServiceError(404, "NOT_FOUND", "Parent version not found in model")
+        elif last:
+            parent = last["id"]
+        connection.execute("INSERT INTO model_versions(id,model_id,number,parent_id,spec,spec_hash) VALUES (?,?,?,?,?,?)", (
+            "v_" + uuid4().hex, model_id, number, parent, spec.model_dump_json(), spec_hash(spec),
+        ))
+        return self._version(connection, model_id, number)
+
+    def save_model_draft(self, body, key, *, owner_id=None, session_id=None):
+        """Create a draft and its quoted source atomically, including on retries."""
+        parent = body.get("parent")
+        scope = f"draft:{owner_id}:{session_id}:{parent['model_id'] if parent else 'new'}"
+        with self.transaction(write=True) as conn:
+            def save():
+                sid = session_id
+                if parent:
+                    mid = parent["model_id"]
+                    latest = conn.execute(
+                        "SELECT id,number,spec_hash FROM model_versions WHERE model_id=? ORDER BY number DESC LIMIT 1",
+                        (mid,),
+                    ).fetchone()
+                    if not latest or tuple(latest) != (parent["version_id"], parent["version_number"], parent["spec_hash"]):
+                        raise ServiceError(409, "MODEL_REF_MISMATCH", "Fetch the latest version before revising")
+                    sid = self._model(conn, mid)["session_id"]
+                    if session_id and sid != session_id:
+                        raise ServiceError(403, "ACCESS_DENIED", "Model outside session")
+                if sid:
+                    self._session(conn, sid)
+                else:
+                    session = SessionCreate(title=body["name"]).model_dump()
+                    sid = self._insert_session(conn, session, owner_id)["id"]
+                if not parent:
+                    mid = "m_" + uuid4().hex
+                    conn.execute("INSERT INTO models VALUES (?,?,?)", (mid, sid, body["name"]))
+                quotes = body["requirements"]
+                text = body["source_text"]
+                if any(not quote.strip() or quote not in text for quote in quotes.values()):
+                    raise ServiceError(422, "QUOTE_INVALID", "Each requirement must be an exact quote from source_text")
+                source = self._insert_source(conn, sid, {"text": text, "requirements": list(quotes.values())})
+                requirements = []
+                for rid, quote in quotes.items():
+                    start = text.index(quote)
+                    ref = {"source_id": source["id"], "quote": quote, "start": start, "end": start + len(quote)}
+                    requirements.append({"id": rid, "text": quote, "source_refs": [ref]})
+                spec = BehavioralModel(
+                    schema_version="1.0", name=body["name"], sources=[source], requirements=requirements,
+                    variables=body["variables"], transitions=body["transitions"], properties=body["properties"],
+                )
+                version = self._insert_version(conn, mid, spec, parent["version_id"] if parent else None)
+                return {"session_id": sid, "model_id": mid, "version_id": version["id"],
+                        "version_number": version["number"], "spec_hash": version["spec_hash"]}
+
+            return self._idempotent(conn, scope, key, body, save)
 
     def latest_version(self, model_id):
         with self.transaction() as connection:

@@ -1,0 +1,29 @@
+.review__actions, .review__origin {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.review__actions .input {
+  flex: 1 1 210px;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.review__origin {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+  margin-bottom: 10px;
+  font-size: .9rem;
+}
+
+.review__hint { margin: 8px 0; }
+.review__origin time, .review__location { color: var(--ink-3); }
+.review__subject, .review__location { display: block; margin: 3px 0 0 1.15rem; }
+.review__location { white-space: normal; font-size: .85rem; }
+.review-view summary { cursor: pointer; }
+.review-view summary + * { margin-top: 8px; }
+.review-view summary::marker, .review__summary summary, .review__impact summary { color: var(--accent-ink); }
+.review-view .review .button { white-space: normal; }

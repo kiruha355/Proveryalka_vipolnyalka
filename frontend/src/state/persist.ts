@@ -55,6 +55,8 @@ export interface SessionLocal {
   draftQuestionId?: string | null;
   draftFileContext?: FileContextRef | null;
   draftImageAttachment?: DraftImageAttachment | null;
+  /** null explicitly detaches every document, undefined keeps the initial upload selected. */
+  draftDocumentId?: string | null;
   agentRuns: AgentRunRecord[];
   checkRuns: CheckRunRecord[];
   draft: string;
@@ -102,6 +104,8 @@ export function loadLocal(scope: StorageScope, sessionId: string): SessionLocal 
       draftFileContext: value.draftFileContext ?? null,
       draftImageAttachment: value.draftImageAttachment && typeof value.draftImageAttachment.sourceId === "string"
         && typeof value.draftImageAttachment.analysisId === "string" ? value.draftImageAttachment : null,
+      draftDocumentId: typeof value.draftDocumentId === "string" || value.draftDocumentId === null
+        ? value.draftDocumentId : undefined,
       openImageId: typeof value.openImageId === "string" ? value.openImageId : null,
       draftQuestionId: typeof value.draftQuestionId === "string" ? value.draftQuestionId : null,
       draft: typeof value.draft === "string" ? value.draft : "",

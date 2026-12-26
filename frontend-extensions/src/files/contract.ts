@@ -17,6 +17,28 @@ export type TechnicalConditions = {
   integrations: string[];
 };
 
+export type AgentProject = {
+  coding_session_id: string;
+  model_id: string;
+  version_number: number;
+  status: string;
+  sandbox_profile: string;
+  target_stack: string;
+  total_changed: number;
+};
+
+export type AgentFiles = {
+  workspace_tree_hash: string;
+  files: { path: string; size: number; sha256: string; change: "created" | "updated" | null }[];
+};
+
+export interface AgentFilesApi {
+  listProjects(sessionId: string, signal?: AbortSignal): Promise<AgentProject[]>;
+  listFiles(id: string, signal?: AbortSignal): Promise<AgentFiles>;
+  getFile(id: string, path: string, signal?: AbortSignal): Promise<{ path: string; content: string | null; sha256: string }>;
+  projectZipUrl(id: string, expectedTree?: string): string;
+}
+
 export type GenerationOptions = {
   allowUnverified: boolean;
   target?: string;

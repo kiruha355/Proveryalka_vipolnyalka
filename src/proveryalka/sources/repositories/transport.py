@@ -12,6 +12,7 @@ from typing import Protocol
 from urllib.parse import quote, urljoin, urlsplit
 
 from ...services import ServiceError
+from .dto import RepositoryBranch, RepositoryBranches
 from .policy import RepositoryHost, public_address, remote_parts
 
 
@@ -39,6 +40,7 @@ class RepositoryArchive:
 
 
 class RepositoryTransport(Protocol):
+    def branches(self, remote_url, credential_ref, page, deadline) -> RepositoryBranches: ...
     def fetch(self, remote_url, ref, credential_ref, limits, deadline) -> RepositoryArchive: ...
 
 
@@ -215,6 +217,37 @@ class ArchiveTransport:
         if self.host_policy.provider == 'gitlab':
             return canonical, f"https://{self.host_policy.api_host}/api/v4/projects/{quote(owner+'/'+name,safe='')}/repository"
         return canonical, f"https://{self.host_policy.api_host}/repos/{owner}/{name}"
+
+    def branches(self, remote_url, credential_ref, page, deadline):
+        canonical, api = self.api(remote_url)
+        gitlab = self.host_policy.provider == "gitlab"
+
+        def read(url):
+            auth = self.authorization(credential_ref, canonical)
+            return json.loads(self.http.get(url, deadline, 2 * 1024 * 1024, auth))
+
+        try:
+            default = None
+            if page == 1:
+                # GitLab exposes project metadata above /repository. GitHub also
+                # allows a project literally named "repository".
+                metadata = read(api.removesuffix("/repository") if gitlab else api)
+                default = metadata["default_branch"]
+                if default is not None and not isinstance(default, str):
+                    raise ValueError()
+            rows = read(f"{api}/branches?per_page=100&page={page}")
+            if not isinstance(rows, list) or len(rows) > 100:
+                raise ValueError()
+            has_more = len(rows) == 100
+            # The default branch may sort beyond the first page.
+            if has_more and default and all(row["name"] != default for row in rows):
+                rows.insert(0, read(f"{api}/branches/{quote(default, safe='')}"))
+            branches = [RepositoryBranch(name=row["name"], commit_sha=row["commit"]["id" if gitlab else "sha"])
+                        for row in rows]
+            branches.sort(key=lambda branch: branch.name != default)
+            return RepositoryBranches(default_branch=default, branches=branches, has_more=has_more)
+        except (ValueError, KeyError, TypeError):
+            raise ServiceError(502, "REPOSITORY_INVALID_BRANCHES", "Provider returned invalid branch metadata") from None
 
     def resolve_commit(self, remote_url, ref, credential_ref, deadline):
         canonical, api = self.api(remote_url)

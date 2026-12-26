@@ -11,9 +11,9 @@ import { RepositoryTree } from "./RepositoryTree";
 import { useRepositoryLoad } from "./useRepositoryLoad";
 
 const EXCLUDED: Record<string, string> = {
-  sensitive_or_service_path: "Служебные и чувствительные пути",
-  unsupported_type: "Неподдерживаемый тип",
-  binary_or_non_utf8: "Двоичные файлы или другая кодировка",
+  sensitive_or_service_path: "Служебные файлы или возможные секреты в пути",
+  unsupported_type: "Формат файла не поддерживается",
+  binary_or_non_utf8: "Двоичные файлы или текст не в UTF-8",
   link_or_special: "Ссылки и специальные файлы",
   secret_pattern: "Обнаружены признаки секретов",
   lfs_pointer: "Указатели Git LFS",
@@ -115,20 +115,22 @@ function SnapshotDetails({ snapshot, api, capabilities, sessionId, blocked, runs
   return <>
     <div className="repository-snapshot__meta">
       <strong>{snapshot.remote_url}</strong>
+      {snapshot.branch && <span>Ветка <code>{snapshot.branch}</code></span>}
       <code>{snapshot.commit_sha}</code>
       <button type="button" className="button button--small" disabled={!!busy} onClick={onRefresh}>Обновить репозиторий</button>
     </div>
     <div className="repository-snapshot__columns">
       <section aria-label="Файлы снимка">
         <h3>Файлы · {number(snapshot.files.length)}</h3>
+        {Object.keys(snapshot.excluded).length > 0 && <details className="repository-exclusions">
+          <summary>Пропущенные файлы · {number(Object.values(snapshot.excluded).reduce((sum, value) => sum + value, 0))}</summary>
+          <p className="muted small">Эти файлы остались в репозитории и не попали в снимок.</p>
+          <ul>{Object.entries(snapshot.excluded).map(([reason, count]) => <li key={reason}>{EXCLUDED[reason] ?? reason} · {number(count)}</li>)}</ul>
+        </details>}
         <RepositoryTree files={snapshot.files} ranges={ranges} onToggle={selectFile}
           onOpen={capabilities.repositoryContent ? item => setFile({
             snapshot_id: snapshot.id, commit_sha: snapshot.commit_sha, path: item.path, sha256: item.sha256, total_lines: item.lines,
           }) : undefined} />
-        {Object.keys(snapshot.excluded).length > 0 && <details className="repository-exclusions">
-          <summary>Исключено · {number(Object.values(snapshot.excluded).reduce((sum, value) => sum + value, 0))}</summary>
-          <ul>{Object.entries(snapshot.excluded).map(([reason, count]) => <li key={reason}>{EXCLUDED[reason] ?? reason} · {number(count)}</li>)}</ul>
-        </details>}
       </section>
       <section aria-label="Контекст анализа" className="repository-context">
         <h3>Контекст анализа</h3>
@@ -222,13 +224,14 @@ export function RepositorySnapshots({ snapshotId, onSelect, connections, onClose
 
   return <RepositoryDialog variant={form ? undefined : "snapshots"} busy={busy}
     title={refreshing ? "Обновить репозиторий" : form ? "Подключить репозиторий" : "Репозитории"} onClose={form ? () => setForm(null) : onClose}>
-    {form ? <RepositoryImport connections={connections} refreshUrl={refreshing?.remote_url} submit={submit} onBusy={setBusy} /> : <>
+    {form ? <RepositoryImport branches={api.branches} connections={connections} refreshUrl={refreshing?.remote_url}
+      previousBranch={refreshing?.branch} submit={submit} onBusy={setBusy} /> : <>
       <div className="repository-actions">
         <button type="button" className="button" disabled={busy} onClick={() => setForm("import")}>Подключить репозиторий</button>
         {snapshots.length > 0 && <label>Снимок <select className="input" disabled={busy} value={selected} onChange={event => onSelect(event.target.value)}>
           {!snapshots.some(item => item.id === selected) && <option value={selected}>{selected}</option>}
           {[...snapshots].reverse().map(snapshot => <option key={snapshot.id} value={snapshot.id}>
-            {snapshot.remote_url.split("/").at(-1)} · {snapshot.commit_sha.slice(0, 12)} · {new Date(snapshot.created_at).toLocaleString("ru-RU")}
+            {snapshot.remote_url.split("/").at(-1)} · {snapshot.branch && snapshot.branch + " · "}{snapshot.commit_sha.slice(0, 12)} · {new Date(snapshot.created_at).toLocaleString("ru-RU")}
           </option>)}
         </select></label>}
       </div>

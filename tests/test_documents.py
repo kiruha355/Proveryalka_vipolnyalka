@@ -201,8 +201,8 @@ def test_first_document_write_failure_rolls_back_the_session_and_key(client, mon
     assert create(b"recovered").status_code == 201
 
 
-def test_first_text_message_after_document_upload_attaches_the_document(tmp_path, monkeypatch):
-    """Если пользователь загрузил документ и написал «сделай» без source_id, документ не теряется."""
+def test_first_message_uses_only_explicit_attachments(tmp_path, monkeypatch):
+    """Откреплённый документ не попадает в контекст первого сообщения."""
     script = Script()
     monkeypatch.setattr(dialogue, "generate_state", script)
     settings = Settings(database_path=tmp_path / "db", artifacts_path=tmp_path / "artifacts")
@@ -217,15 +217,15 @@ def test_first_text_message_after_document_upload_attaches_the_document(tmp_path
         doc_source = uploaded["source"]
         run = client.post(
             f"/api/sessions/{sid}/messages",
-            json={"text": "сделай"},
+            json={"text": TEXT},
             headers={"Idempotency-Key": "m-sdelay"},
         ).json()
         assert wait_run(client, run["run_id"])["state"] == "completed"
         payload = script.payloads[0]
-        assert payload["attached_source_id"] == doc_source["id"]
-        assert payload["sources"][0] == doc_source
-        assert payload["sources"][1]["text"] == "сделай"
+        assert not payload.get("attached_source_id")
+        assert [x["text"] for x in payload["sources"]] == [TEXT]
+        assert payload["sources"][0]["id"] != doc_source["id"]
         entries = client.get(f"/api/sessions/{sid}/dialogue").json()["entries"]
         user_entry = next(entry for entry in entries if entry["kind"] == "user")
-        assert user_entry["text"] == "сделай"
-        assert user_entry["attachment_source_id"] == doc_source["id"]
+        assert user_entry["text"] == TEXT
+        assert not user_entry.get("attachment_source_id")

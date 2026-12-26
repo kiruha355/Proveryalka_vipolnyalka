@@ -16,11 +16,36 @@ class RepositoryStore:
             for statement in migration.read_text().split(";"):
                 if statement.strip():
                     connection.execute(statement)
+            if not any(row["name"] == "branch" for row in connection.execute("PRAGMA table_info(repository_snapshots)")):
+                connection.execute("ALTER TABLE repository_snapshots ADD COLUMN branch TEXT")
 
     def get(self, session_id, snapshot_id):
         with self.store.transaction() as connection:
             self.store._session(connection, session_id)
             return self._get(connection, session_id, snapshot_id)
+
+    def code_findings(self, session_id, version_id, snapshot_id):
+        """Only cited code issues from the latest review of this exact model and snapshot."""
+        if not snapshot_id:
+            return []
+        with self.store.transaction() as db:
+            row = db.execute("""
+                SELECT r.record_json FROM version_reviews r
+                JOIN repository_source_contexts c
+                    ON c.session_id=r.session_id AND c.source_id=json_extract(r.record_json, '$.source_id')
+                WHERE r.session_id=? AND r.version_id=? AND c.snapshot_id=?
+                    AND json_extract(r.record_json, '$.mode')='review'
+                ORDER BY r.created_at DESC, r.id DESC LIMIT 1
+            """, (session_id, version_id, snapshot_id)).fetchone()
+        if not row:
+            return []
+        issues = []
+        for item in json.loads(row[0])["findings"]:
+            loc = item.get("location")
+            if loc and loc["snapshot_id"] == snapshot_id and item["kind"] not in ("preserved", "impact"):
+                issues.append({"file": loc["path"], "line": loc["start_line"], "element": item.get("element_id"),
+                               "finding": item["text"][:800]})
+        return issues
 
     @staticmethod
     def _get(connection, session_id, snapshot_id):
@@ -49,9 +74,13 @@ class RepositoryStore:
                 if result["parent_snapshot_id"]:
                     self._get(connection, session_id, result["parent_snapshot_id"])
                 connection.execute(
-                    "INSERT INTO repository_snapshots VALUES (:id,:session_id,:remote_url,:commit_sha,:manifest_sha256,"
+                    "INSERT INTO repository_snapshots (id,session_id,remote_url,commit_sha,manifest_sha256,"
+                    "parent_snapshot_id,created_at,files_json,excluded_json,policy_version) "
+                    "VALUES (:id,:session_id,:remote_url,:commit_sha,:manifest_sha256,"
                     ":parent_snapshot_id,:created_at,:files_json,:excluded_json,:policy_version)",
                     {**result, "files_json": encode(result["files"]), "excluded_json": encode(result["excluded"])})
+                if result.get("branch"):
+                    connection.execute("UPDATE repository_snapshots SET branch=:branch WHERE id=:id", result)
                 connection.executemany("INSERT INTO repository_files VALUES (?,?,?)",
                                        [(result["id"], path, text) for path, text in contents.items()])
                 return result

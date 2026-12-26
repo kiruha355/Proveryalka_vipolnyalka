@@ -1,566 +1,396 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type {
-  BYKModelConfigInput,
-  CodingSandboxStatus,
-  CodingSessionView,
-  CodingTurnEvent,
-} from "../../api/coding";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import type { CodingApi, CodingSessionView, CodingTurnView } from "../../api/coding";
 import type { RepositorySnapshot } from "../../api/repositories";
 import type { WorkspaceViewProps } from "../../app/extensions";
+import { projectTests, advanceCoding, STARTING } from "../../domain/codingProgress";
+import { clearGeneratedFileFocus } from "../../extensions/load";
 import { ErrorNotice, QuietStatus } from "../Notice";
+import { Branch, Chevron, Download, Paperclip, Plus } from "../icons";
+import { describeCode } from "../../api/errors";
+import { CodingComposer } from "../chat/CodingComposer";
+import { AgentBlock, UserBubble, clock } from "../chat/entries";
+import { SourceMessage } from "../chat/SourceMessage";
+import { MessageText } from "../chat/MessageText";
+import { SkippedFiles } from "../SkippedFiles";
+import { CodingChecks, fileCount } from "./CodingChecks";
+import { PublishPr } from "./PublishPr";
+import "./coding.css";
 
 const STACK_PRESETS = [
-  { value: "", label: "Автоопределение (по репозиторию или Python)" },
-  { value: "python", label: "Python (FastAPI / pytest)" },
-  { value: "typescript node", label: "TypeScript / Node.js" },
-  { value: "go", label: "Go" },
-  { value: "java", label: "Java (Maven / Gradle)" },
-  { value: "rust", label: "Rust (Cargo)" },
+  ["python", "Python"], ["typescript node", "TypeScript / Node.js"], ["go", "Go"],
+  ["java", "Java"], ["rust", "Rust"], ["custom", "Другой стек…"],
 ];
 
-const VERDICT_LABEL: Record<string, string> = {
-  PASS: "PASS — подтверждено",
-  PASS_WITH_LIMITATIONS: "PASS WITH LIMITATIONS — с честными ограничениями",
-  CHANGES_REQUESTED: "CHANGES REQUESTED — нужны исправления",
-  REJECTED_CHEATING: "REJECTED CHEATING — выявлено нарушение проверок",
-};
+const forms = new Intl.PluralRules("ru-RU");
 
-function buildByk(
-  enabled: boolean,
-  baseUrl: string,
-  model: string,
-  apiKey: string,
-  apiMode: "responses" | "chat_completions",
-): BYKModelConfigInput | undefined {
-  if (!enabled) return undefined;
-  const out: BYKModelConfigInput = {
-    provider: "openai_compatible",
-    api_mode: apiMode,
-  };
-  if (baseUrl.trim()) out.base_url = baseUrl.trim();
-  if (model.trim()) out.model = model.trim();
-  if (apiKey.trim()) out.api_key = apiKey.trim();
-  return out;
+function sessionLabel(session: CodingSessionView, number: number) {
+  const { passed, failed, skipped, runs } = projectTests(session);
+  const total = passed + failed + skipped;
+  const form = forms.select(total);
+  const tests = total && runs.length === 1 ? ` · ${total} ${form === "one" ? "тест" : form === "few" ? "теста" : "тестов"}` : "";
+  const stack = session.sandbox_capabilities?.stack || session.target_stack;
+  const title = stack === "node" ? "Node.js" : STACK_PRESETS.find(([id]) => id === stack)?.[1] ?? stack;
+  const last = session.turns.at(-1);
+  if (last?.status === "queued" || last?.status === "running") return `Сессия ${number} · ${title} · В работе`;
+  return `Сессия ${number} · ${title} · ${fileCount(session.diff_stat.total_changed)}${tests}`;
+}
+
+function modelLabel(model: string | null | undefined) {
+  const name = model?.split(":").at(-1);
+  return name === "deepseek-v4.1-flash" ? "DeepSeek V4.1 Flash" : name;
+}
+
+function SpecificationZip({ context }: WorkspaceViewProps) {
+  const { model_id, number } = context.version!;
+  return <a className="button button--small button--ghost" download
+    href={context.api.coding!.specBundleZipUrl(model_id, number)}
+    aria-label="Скачать спецификацию в ZIP"><Download size={16}/>Спецификация ZIP</a>;
 }
 
 export function CodingAgentView({ context }: WorkspaceViewProps) {
-  const api = context.api.coding;
-  const version = context.version;
+  if (!context.api.coding || !context.version) return <p className="muted">Сначала создайте модель.</p>;
+  return <CodingWorkspace key={context.version.id} context={context} api={context.api.coding} />;
+}
+
+function CodingWorkspace({ context, api }: WorkspaceViewProps & { api: CodingApi }) {
+  const version = context.version!;
   const sessionId = context.session.id;
-
+  const repositories = context.api.repositories;
   const [sessions, setSessions] = useState<CodingSessionView[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [snapshots, setSnapshots] = useState<RepositorySnapshot[]>([]);
-  const [sandboxStatus, setSandboxStatus] = useState<CodingSandboxStatus | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-
-  // Create session form
-  const [snapshotId, setSnapshotId] = useState<string>("");
-  const [stackPreset, setStackPreset] = useState<string>("");
-  const [customStack, setCustomStack] = useState<string>("");
+  const [loadingProjects, setLoadingProjects] = useState(Boolean(repositories));
+  const [projectError, setProjectError] = useState<unknown>(null);
+  const [retry, setRetry] = useState(0);
+  const [projectRetry, setProjectRetry] = useState(0);
+  const [showSetup, setShowSetup] = useState(false);
+  const [snapshotId, setSnapshotId] = useState<string>();
+  const [stackPreset, setStackPreset] = useState("");
+  const [customStack, setCustomStack] = useState("");
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<unknown>(null);
+  const [localId, setLocalId] = useState<string>();
+  const selectedId = context.codingSessionId ?? localId;
+  const selected = selectedId ? sessions.find(s => s.coding_session_id === selectedId)
+    : context.snapshotId ? sessions.find(s => s.snapshot_id === context.snapshotId) : sessions[0];
+  const setup = showSetup || !sessions.length || (!selectedId && !selected);
+  const project = snapshotId ?? context.snapshotId ?? (projectError || snapshots.length > 1 ? undefined : snapshots[0]?.id ?? "");
+  const available = project === "" || snapshots.some(s => s.id === project);
+  const lastSnapshot = useRef(context.snapshotId);
+  const { selectCodingSession } = context;
 
-  // Interactive turn chat
-  const [prompt, setPrompt] = useState("Реализуй модель строго по Spec Bundle, добавь тонкий драйвер proveryalka-conformance/1.0 (stdio-jsonl-v1), напиши тесты и прогони проверки.");
-  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
-  const [liveEvents, setLiveEvents] = useState<CodingTurnEvent[]>([]);
-  const streamAbort = useRef<AbortController | null>(null);
-
-  // Optional BYK overrides (in-memory only, never persisted)
-  const [showByk, setShowByk] = useState(false);
-  const [coderBykEnabled, setCoderBykEnabled] = useState(false);
-  const [coderBaseUrl, setCoderBaseUrl] = useState("");
-  const [coderModel, setCoderModel] = useState("");
-  const [coderApiKey, setCoderApiKey] = useState("");
-  const [coderApiMode, setCoderApiMode] = useState<"responses" | "chat_completions">("responses");
-
-  const [judgeBykEnabled, setJudgeBykEnabled] = useState(false);
-  const [judgeBaseUrl, setJudgeBaseUrl] = useState("");
-  const [judgeModel, setJudgeModel] = useState("");
-  const [judgeApiKey, setJudgeApiKey] = useState("");
-  const [judgeApiMode, setJudgeApiMode] = useState<"responses" | "chat_completions">("responses");
-
-  // Diff + Judge + PR
-  const [diffText, setDiffText] = useState<string | null>(null);
-  const [judging, setJudging] = useState(false);
-  const [showPrForm, setShowPrForm] = useState(false);
-  const [prRemoteUrl, setPrRemoteUrl] = useState("");
-  const [prToken, setPrToken] = useState("");
-  const [prBranch, setPrBranch] = useState("");
-  const [prTitle, setPrTitle] = useState("");
-  const [prDraft, setPrDraft] = useState(true);
-  const [publishing, setPublishing] = useState(false);
-  const [prResult, setPrResult] = useState<string | null>(null);
-
-  const selected = sessions.find((s) => s.coding_session_id === selectedId) ?? sessions[0] ?? null;
-
-  const reload = useCallback(async () => {
-    if (!api) return;
+  useEffect(() => {
+    const ac = new AbortController();
     setLoading(true);
     setError(null);
-    try {
-      const [list, sb] = await Promise.all([
-        api.listSessions(sessionId),
-        api.sandboxStatus("python").catch(() => null),
-      ]);
-      setSessions(list);
-      if (sb) setSandboxStatus(sb);
-      setSelectedId((prev) => (prev && list.some((x) => x.coding_session_id === prev) ? prev : list[0]?.coding_session_id ?? null));
-      if (context.api.repositories) {
-        const snaps = await context.api.repositories.list(sessionId).catch(() => []);
-        setSnapshots(snaps);
-      }
-    } catch (err) {
-      setError(err);
-    } finally {
-      setLoading(false);
+    api.listSessions(sessionId, ac.signal).then(list => {
+      if (!ac.signal.aborted) setSessions(list.filter(s => s.model_ref.version_id === version.id));
+    }).catch(err => {
+      if (!ac.signal.aborted) setError(err);
+    }).finally(() => {
+      if (!ac.signal.aborted) setLoading(false);
+    });
+    return () => ac.abort();
+  }, [api, sessionId, version.id, retry]);
+
+  useEffect(() => {
+    if (!repositories) return;
+    const ac = new AbortController();
+    setLoadingProjects(true);
+    setProjectError(null);
+    repositories.list(sessionId, ac.signal).then(snaps => {
+      if (!ac.signal.aborted) setSnapshots(snaps);
+    }).catch(err => {
+      if (!ac.signal.aborted) setProjectError(err);
+    }).finally(() => {
+      if (!ac.signal.aborted) setLoadingProjects(false);
+    });
+    return () => ac.abort();
+  }, [repositories, sessionId, context.snapshotId, projectRetry]);
+
+  useEffect(() => {
+    if (!context.codingSessionId && selected) selectCodingSession?.(selected.coding_session_id);
+  }, [selected, context.codingSessionId, selectCodingSession]);
+
+  useEffect(() => {
+    if (context.snapshotId && lastSnapshot.current !== context.snapshotId) {
+      setSnapshotId(context.snapshotId);
+      setShowSetup(true);
     }
-  }, [api, context.api.repositories, sessionId]);
+    lastSnapshot.current = context.snapshotId;
+  }, [context.snapshotId]);
 
-  useEffect(() => {
-    void reload();
-    return () => {
-      streamAbort.current?.abort();
-    };
-  }, [reload]);
-
-  useEffect(() => {
-    if (!selected) return;
-    if (selected.remote_url && !prRemoteUrl) setPrRemoteUrl(selected.remote_url);
-    if (!prBranch) setPrBranch(`proveryalka/v${selected.model_ref.version_number}-${selected.coding_session_id.slice(3, 9)}`);
-    setPrDraft(selected.verification_summary.recommended_pr_draft);
-  }, [selected?.coding_session_id]);
-
-  if (!api || !version) {
-    return (
-      <div className="view">
-        <p className="muted">Сначала постройте версию модели, чтобы запустить кодинг-агента и Judge.</p>
-      </div>
-    );
+  function select(id: string) {
+    setLocalId(id);
+    selectCodingSession?.(id);
+    setShowSetup(false);
+    setCreateError(null);
   }
 
-  const onCreateSession = async () => {
+  const updateSession = useCallback((fresh: CodingSessionView) => {
+    setSessions(prev => prev.map(s => s.coding_session_id === fresh.coding_session_id ? fresh : s));
+  }, []);
+
+  const canCreate = available && !loadingProjects && !creating && (stackPreset !== "custom" || customStack.trim() !== "");
+  async function create() {
+    if (!canCreate) return;
     setCreating(true);
-    setError(null);
+    setCreateError(null);
     try {
-      const targetStack = (customStack.trim() || stackPreset.trim()) || undefined;
       const created = await api.createSession(sessionId, {
-        model_id: version.model_id,
-        version_number: version.number,
-        snapshot_id: snapshotId || undefined,
-        target_stack: targetStack,
+        model_id: version.model_id, version_number: version.number,
+        snapshot_id: project || undefined,
+        target_stack: stackPreset === "custom" ? customStack.trim() : stackPreset || undefined,
       });
-      setSessions((prev) => [created, ...prev]);
-      setSelectedId(created.coding_session_id);
-      setDiffText(null);
-      setPrResult(null);
+      setSessions(prev => [created, ...prev]);
+      select(created.coding_session_id);
+      context.openCodingChat?.();
     } catch (err) {
-      setError(err);
+      setCreateError(err);
     } finally {
       setCreating(false);
     }
-  };
+  }
 
-  const onSendTurn = async () => {
-    if (!selected || !prompt.trim()) return;
-    setError(null);
-    setLiveEvents([]);
-    streamAbort.current?.abort();
+  function openRepository() {
+    setShowSetup(true);
+    context.openView("coding");
+    context.openRepository?.();
+  }
+
+  const status = loading ? <QuietStatus busy>Загрузка сессий</QuietStatus> : error != null &&
+    <ErrorNotice error={error} title="Сессии не загружены"
+      action={<button className="text-link" onClick={() => setRetry(n => n + 1)}>Повторить</button>} />;
+  if (status) return <>{status}{context.codingChatHost && createPortal(<div className="chat__body">{status}</div>, context.codingChatHost)}</>;
+  return <div className="view coding-view">
+    {sessions.length > 0 && <div className="coding-session-bar">
+      <div className="coding-session-picker">
+      <select aria-label="Сессия кодинг-агента" value={selected?.coding_session_id ?? ""} disabled={creating}
+        onChange={e => select(e.target.value)}>
+        {!selected && <option value="" disabled>Выберите сессию</option>}
+        {sessions.map((s, i) => <option key={s.coding_session_id} value={s.coding_session_id}>
+          {sessionLabel(s, sessions.length - i)}
+        </option>)}
+      </select>
+      <Chevron size={17}/>
+      </div>
+      <button type="button" className="button button--small button--ghost" disabled={creating} aria-expanded={showSetup}
+        aria-label={showSetup ? "Закрыть настройки новой сессии" : "Новая сессия"} onClick={() => setShowSetup(!showSetup)}>
+        {showSetup ? "Отмена" : <><Plus size={16}/>Новая</>}
+      </button>
+    </div>}
+    {selectedId && !selected && <ErrorNotice title="Сессия из ссылки недоступна для этой версии" />}
+    {context.codingChatHost && (setup || !selected) && createPortal(
+      <div className="chat__body"><div className="empty empty--chat">
+        <h2 className="empty__title">{setup ? "Новая задача" : "Сессия недоступна"}</h2>
+        <p className="empty__text">{setup ? "Выберите проект и стек для модели v" + version.number + "." : "Выберите другую сессию для этой версии модели."}</p>
+        <button type="button" className="button" onClick={() => context.openView("coding")}>К настройкам проекта</button>
+      </div></div>, context.codingChatHost)}
+    {setup && <section className="card coding-setup">
+      <div className="coding-step__pair">
+        <strong>Новая сессия · модель v{version.number}</strong>
+        {context.openRepository && <button className="text-link" type="button" disabled={creating} onClick={openRepository}>
+          <Branch size={16} /> Подключить репозиторий
+        </button>}
+      </div>
+      {loadingProjects && <QuietStatus busy>Загрузка проектов</QuietStatus>}
+      {projectError != null && <ErrorNotice error={projectError} title="Не удалось загрузить проекты" action={
+        <button type="button" className="text-link" onClick={() => setProjectRetry(n => n + 1)}>Повторить</button>
+      }/>}
+      {createError != null && <ErrorNotice error={createError} title="Не удалось создать сессию" />}
+      <form className="coding-setup__form" onSubmit={event => {event.preventDefault(); void create();}}>
+        <label>Проект
+          <select value={available ? project : "?"} disabled={creating || loadingProjects}
+            onChange={e => setSnapshotId(e.target.value)}>
+            {!available && <option disabled value="?">{project ? "Снимок недоступен" : "Выберите проект"}</option>}
+            {snapshots.map(s => <option key={s.id} value={s.id}>
+              {s.remote_url.replace(/^https?:\/\/[^/]+\//, "")} · {s.branch && s.branch + " · "}{s.commit_sha.slice(0, 7)}
+            </option>)}
+            <option value="">С нуля</option>
+          </select>
+        </label>
+        <label>Стек
+          <select value={stackPreset} disabled={creating} onChange={e => setStackPreset(e.target.value)}>
+            <option value="">{project === "" ? "Python по умолчанию" : "По файлам проекта"}</option>
+            {STACK_PRESETS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+        </label>
+        {stackPreset === "custom" && <label>Свой стек
+          <input required maxLength={120} disabled={creating} placeholder="Kotlin + Spring" value={customStack}
+            onChange={e => setCustomStack(e.target.value)} />
+        </label>}
+        <button type="submit" className="button button--primary" disabled={!canCreate}>
+          {creating ? "Создаю…" : "Создать сессию"}
+        </button>
+      </form>
+    </section>}
+    {setup && <div className="coding-actions"><SpecificationZip context={context}/></div>}
+    {selected && !setup && <CodingSession key={selected.coding_session_id} api={api} session={selected}
+      baseBranch={snapshots.find(s => s.id === selected.snapshot_id)?.branch}
+      context={context} onUpdate={updateSession} number={sessions.length - sessions.indexOf(selected)} />}
+  </div>;
+}
+
+function CodingHistory({ turns }: { turns: CodingTurnView[] }) {
+  const scroll = useRef<HTMLDivElement>(null);
+  const last = turns.at(-1);
+  useLayoutEffect(() => {
+    const list = scroll.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [last?.turn_id, last?.status]);
+  return <div className="chat__body" ref={scroll}>
+    {!last && <div className="empty empty--chat">
+      <h2 className="empty__title">Проект готов к работе</h2>
+      <p className="empty__text">Опишите задачу. Агент внесёт изменения и проверит код.</p>
+    </div>}
+    <ol className="timeline" aria-label="История кодинг-агента">
+      {turns.map(turn => <Fragment key={turn.turn_id}>
+        <UserBubble time={clock(turn.created_at)} text={<SourceMessage text={turn.user_message}/>}>
+          {turn.attachments?.map((file, i) => <div className="msg__note" key={i}>
+            <Paperclip size={15}/> {file.filename}
+            <SkippedFiles files={file.skipped}/>
+          </div>)}
+        </UserBubble>
+        {(turn.assistant_reply || turn.error_message || turn.status === "cancelled") &&
+          <AgentBlock time={clock(turn.finished_at)} author="Кодинг-агент">
+            {turn.assistant_reply && (turn.assistant_reply.length > 360 ? <>
+              <p className="coding-excerpt">{turn.assistant_reply.slice(0, 164).replace(/\s+\S*$/, "")}…</p>
+              <details className="conversation-disclosure"><summary>Весь ответ</summary>
+                <MessageText text={turn.assistant_reply}/>
+              </details>
+            </> : <MessageText text={turn.assistant_reply}/>)}
+            {turn.error_message && <p className="warn-text">{describeCode(turn.error_code) ?? turn.error_message}</p>}
+            {turn.status === "cancelled" && <p>Остановлено</p>}
+          </AgentBlock>}
+      </Fragment>)}
+    </ol>
+  </div>;
+}
+
+interface SessionProps {
+  number: number;
+  api: CodingApi;
+  session: CodingSessionView;
+  onUpdate: (fresh: CodingSessionView) => void;
+  baseBranch?: string | null;
+}
+
+function CodingSession({ context, api, session, onUpdate, number, baseBranch }: SessionProps & WorkspaceViewProps) {
+  const id = session.coding_session_id;
+  const latest = session.turns.at(-1);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [showPr, setShowPr] = useState(false);
+  const [progress, setProgress] = useState(STARTING);
+  const [retry, setRetry] = useState(0);
+  const active = latest?.status === "queued" || latest?.status === "running" ? latest.turn_id : null;
+  const busy = pending || !!active;
+
+  // Reopening this tab replays the running turn, including any automatic repairs.
+  useEffect(() => {
+    if (!active) return;
     const ac = new AbortController();
-    streamAbort.current = ac;
-    try {
-      const started = await api.startTurn(selected.coding_session_id, {
-        message: prompt.trim(),
-        llm_config: buildByk(coderBykEnabled, coderBaseUrl, coderModel, coderApiKey, coderApiMode),
-      });
-      setActiveTurnId(started.turn_id);
-      setPrompt("");
-      for await (const ev of api.streamTurnEvents(selected.coding_session_id, started.turn_id, 0, ac.signal)) {
-        setLiveEvents((prev) => [...prev.slice(-40), ev]);
-        if (ev.type === "turn_finished") break;
+    async function watch(turnId: string) {
+      setProgress(STARTING);
+      try {
+        for await (const event of api.streamTurnEvents(id, turnId, 0, ac.signal)) {
+          if (ac.signal.aborted) return;
+          setProgress(prev => advanceCoding(prev, event));
+          if (event.type === "turn_finished") break;
+        }
+        if (ac.signal.aborted) return;
+        const fresh = await api.getSession(id, ac.signal);
+        if (ac.signal.aborted) return;
+        onUpdate(fresh);
+        if (fresh.turns.some(t => t.turn_id === turnId && (t.status === "running" || t.status === "queued"))) {
+          setError(new Error("Поток событий прервался."));
+        }
+      } catch (err) {
+        if (!ac.signal.aborted) setError(err);
       }
-      const fresh = await api.getSession(selected.coding_session_id);
-      setSessions((prev) => prev.map((s) => (s.coding_session_id === fresh.coding_session_id ? fresh : s)));
-      const diff = await api.getDiff(selected.coding_session_id).catch(() => null);
-      if (diff) setDiffText(diff.diff);
-    } catch (err) {
-      if (!ac.signal.aborted) setError(err);
-    } finally {
-      setActiveTurnId(null);
     }
-  };
+    void watch(active);
+    return () => ac.abort();
+  }, [api, id, active, onUpdate, retry]);
 
-  const onCancelTurn = async () => {
-    if (!selected || !activeTurnId) return;
-    try {
-      await api.cancelTurn(selected.coding_session_id, activeTurnId);
-    } catch (err) {
-      setError(err);
-    }
-  };
-
-  const onLoadDiff = async () => {
-    if (!selected) return;
+  async function send(body: Parameters<CodingApi["startTurn"]>[1]) {
+    if (busy || !body.message.trim()) return false;
     setError(null);
+    setPending(true);
+    setShowPr(false);
+    setProgress(STARTING);
     try {
-      const res = await api.getDiff(selected.coding_session_id);
-      setDiffText(res.diff || "(нет изменений)");
+      const turn = await api.startTurn(id, body);
+      onUpdate({ ...session, turns: [...session.turns, {
+        ...turn, user_message: body.message, assistant_reply: null, error_code: null, error_message: null, finished_at: null,
+      }] });
+      return true;
     } catch (err) {
       setError(err);
-    }
-  };
-
-  const onRunJudge = async () => {
-    if (!selected) return;
-    setJudging(true);
-    setError(null);
-    try {
-      await api.runJudge(selected.coding_session_id, {
-        llm_config: buildByk(judgeBykEnabled, judgeBaseUrl, judgeModel, judgeApiKey, judgeApiMode),
-      });
-      const fresh = await api.getSession(selected.coding_session_id);
-      setSessions((prev) => prev.map((s) => (s.coding_session_id === fresh.coding_session_id ? fresh : s)));
-    } catch (err) {
-      setError(err);
+      return false;
     } finally {
-      setJudging(false);
+      setPending(false);
     }
-  };
+  }
 
-  const onPublishPr = async () => {
-    if (!selected || !prRemoteUrl.trim() || !prToken.trim() || !prBranch.trim()) return;
-    setPublishing(true);
-    setError(null);
-    setPrResult(null);
-    try {
-      const res = await api.publishPr(selected.coding_session_id, {
-        remote_url: prRemoteUrl.trim(),
-        token: prToken.trim(),
-        branch: prBranch.trim(),
-        pr_title: prTitle.trim() || undefined,
-        create_pr: true,
-        draft: prDraft,
-      });
-      setPrToken(""); // токен не удерживаем в состоянии
-      setPrResult(res.pr_url || res.review_url);
-      const fresh = await api.getSession(selected.coding_session_id);
-      setSessions((prev) => prev.map((s) => (s.coding_session_id === fresh.coding_session_id ? fresh : s)));
-    } catch (err) {
-      setError(err);
-    } finally {
-      setPublishing(false);
-    }
-  };
+  const model = modelLabel(session.model_label);
+  const ready = !busy && session.status === "ready";
+  const hasFiles = session.workspace_file_count != null
+    ? session.workspace_file_count > 0 : Boolean(session.snapshot_id || session.diff_stat.created.length);
+  const changed = session.has_unpublished_changes ?? session.diff_stat.total_changed > 0;
+  const dock = context.codingChatHost;
+  const activity = busy && <QuietStatus busy>{progress.repair && progress.repair !== progress.activity && progress.repair + " · "}{progress.activity}</QuietStatus>;
+  const issue = error != null && <ErrorNotice error={error} title="Ошибка кодинг-агента"
+    action={active && <button className="text-link" type="button" onClick={() => {
+      setError(null);
+      setRetry(v => v + 1);
+    }}>Обновить</button>} />;
+  const composer = <CodingComposer key={id} session={session} number={number} openProject={() => context.openView("coding")} api={context.api} busy={busy} onSend={send}
+    onStop={active ? () => { void api.cancelTurn(id, active).catch(setError); } : undefined} />;
 
-  return (
-    <div className="view coding-view">
-      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "1rem", flexWrap: "wrap" }}>
-        <div>
-          <h2 style={{ margin: 0 }}>Кодинг-агент + независимый CodeJudge</h2>
-          <p className="muted small" style={{ margin: "0.25rem 0 0" }}>
-            Реализация в любой стек или прикреплённый репозиторий по неизменяемому Spec Bundle (v{version.number}).
-            Детерминированный шаблон Python остаётся во вкладке «Код».
-          </p>
-        </div>
-        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
-          <a
-            className="button button--small button--ghost"
-            href={api.specBundleZipUrl(version.model_id, version.number)}
-            download
-          >
-            Скачать Spec Bundle (.zip)
-          </a>
-          <button type="button" className="button button--small button--ghost" onClick={() => setShowByk((v) => !v)}>
-            {showByk ? "Скрыть BYK" : "Настройки BYK"}
-          </button>
-        </div>
-      </header>
-
-      {sandboxStatus && (
-        <div className="notice" style={{ padding: "0.6rem 0.85rem", fontSize: "0.875rem" }}>
-          <strong>Песочница ({sandboxStatus.provider}):</strong>{" "}
-          {sandboxStatus.capabilities.available
-            ? `доступна (${sandboxStatus.capabilities.tier}, образ ${sandboxStatus.capabilities.image})`
-            : `${sandboxStatus.capabilities.tier} — ${sandboxStatus.capabilities.reason ?? "недоступна (код на хосте не запускается, TLC работает)"}`}
-        </div>
-      )}
-
-      {error !== null && <ErrorNotice error={error} title="Ошибка кодинг-агента" />}
-
-      {showByk && (
-        <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.75rem", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))" }}>
-          <fieldset style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.75rem" }}>
-            <legend className="small">BYK для Кодинг-агента (не сохраняется на сервере)</legend>
-            <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
-              <input type="checkbox" checked={coderBykEnabled} onChange={(e) => setCoderBykEnabled(e.target.checked)} />
-              Использовать свой ключ/модель
-            </label>
-            {coderBykEnabled && (
-              <div style={{ display: "grid", gap: "0.4rem" }}>
-                <input placeholder="Base URL (https://...)" value={coderBaseUrl} onChange={(e) => setCoderBaseUrl(e.target.value)} />
-                <input placeholder="Model ID" value={coderModel} onChange={(e) => setCoderModel(e.target.value)} />
-                <input type="password" placeholder="API Key (в памяти запроса)" value={coderApiKey} onChange={(e) => setCoderApiKey(e.target.value)} />
-                <select value={coderApiMode} onChange={(e) => setCoderApiMode(e.target.value as "responses" | "chat_completions")}>
-                  <option value="responses">OpenAI Responses API</option>
-                  <option value="chat_completions">OpenAI Chat Completions API</option>
-                </select>
-              </div>
-            )}
-          </fieldset>
-
-          <fieldset style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.75rem" }}>
-            <legend className="small">BYK для независимого Judge (отдельная модель)</legend>
-            <label style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.5rem" }}>
-              <input type="checkbox" checked={judgeBykEnabled} onChange={(e) => setJudgeBykEnabled(e.target.checked)} />
-              Отдельная модель/ключ для Judge
-            </label>
-            {judgeBykEnabled && (
-              <div style={{ display: "grid", gap: "0.4rem" }}>
-                <input placeholder="Base URL (https://...)" value={judgeBaseUrl} onChange={(e) => setJudgeBaseUrl(e.target.value)} />
-                <input placeholder="Judge Model ID" value={judgeModel} onChange={(e) => setJudgeModel(e.target.value)} />
-                <input type="password" placeholder="Judge API Key" value={judgeApiKey} onChange={(e) => setJudgeApiKey(e.target.value)} />
-                <select value={judgeApiMode} onChange={(e) => setJudgeApiMode(e.target.value as "responses" | "chat_completions")}>
-                  <option value="responses">OpenAI Responses API</option>
-                  <option value="chat_completions">OpenAI Chat Completions API</option>
-                </select>
-              </div>
-            )}
-          </fieldset>
-        </section>
-      )}
-
-      {/* New coding session */}
-      <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.6rem" }}>
-        <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", alignItems: "center" }}>
-          <select value={snapshotId} onChange={(e) => setSnapshotId(e.target.value)} aria-label="Репозиторий-основа">
-            <option value="">С нуля (on-demand проект)</option>
-            {snapshots.map((snap) => (
-              <option key={snap.id} value={snap.id}>
-                Репо: {snap.remote_url} ({snap.commit_sha.slice(0, 7)})
-              </option>
-            ))}
-          </select>
-          <select value={stackPreset} onChange={(e) => setStackPreset(e.target.value)} aria-label="Целевой стек">
-            {STACK_PRESETS.map((p) => (
-              <option key={p.value} value={p.value}>{p.label}</option>
-            ))}
-          </select>
-          <input
-            placeholder="Или свободный стек (напр. Kotlin + Spring)"
-            value={customStack}
-            onChange={(e) => setCustomStack(e.target.value)}
-            style={{ flex: "1 1 220px" }}
-          />
-          <button type="button" className="button button--primary" disabled={creating} onClick={() => void onCreateSession()}>
-            {creating ? "Создаю сессию…" : "Новая кодинг-сессия"}
-          </button>
-        </div>
-
-        {sessions.length > 0 && (
-          <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap", alignItems: "center" }}>
-            <span className="muted small">Сессии:</span>
-            {sessions.map((s) => (
-              <button
-                key={s.coding_session_id}
-                type="button"
-                className={`button button--small ${selected?.coding_session_id === s.coding_session_id ? "button--primary" : "button--ghost"}`}
-                onClick={() => { setSelectedId(s.coding_session_id); setDiffText(null); }}
-              >
-                v{s.model_ref.version_number} · {s.target_stack} · {s.diff_stat.total_changed} файл.
-              </button>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {loading && !selected && <QuietStatus busy>Загрузка кодинг-сессий</QuietStatus>}
-
-      {selected && (
-        <>
-          {/* Verification Ledger summary */}
-          <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.5rem" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
-              <strong>Матрица верификации ({selected.verification_summary.capability_tier})</strong>
-              <span className="muted small">
-                tree: <code>{selected.workspace_tree_hash.slice(0, 12)}</code> · stack: <code>{selected.target_stack}</code>
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", fontSize: "0.875rem" }}>
-              <span>TLC: <strong>{selected.verification_summary.verified_formally ? "verified_formally" : selected.verification_summary.tlc_state}</strong></span>
-              <span>·</span>
-              <span>Оракул: <strong>{selected.verification_summary.conformance_verdict}</strong></span>
-              <span>·</span>
-              <span>
-                Эмпирически: <strong>{selected.verification_summary.empirical_passed_count} ok / {selected.verification_summary.empirical_failed_count} fail</strong>
-                {selected.verification_summary.stale_receipts_count > 0 && ` (${selected.verification_summary.stale_receipts_count} stale)`}
-              </span>
-              <span>·</span>
-              <span>Ограничения среды: <strong>{selected.limitations.length}</strong></span>
-            </div>
-
-            {selected.limitations.length > 0 && (
-              <ul className="small" style={{ margin: "0.25rem 0 0", paddingLeft: "1.2rem" }}>
-                {selected.limitations.map((lim) => (
-                  <li key={lim.limitation_id}>
-                    <code>{lim.category}</code> ({lim.scope}): {lim.reason}
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.25rem" }}>
-              <button type="button" className="button button--small" onClick={() => void onLoadDiff()}>
-                Показать diff ({selected.diff_stat.total_changed})
-              </button>
-              <button
-                type="button"
-                className="button button--small button--primary"
-                disabled={judging || selected.diff_stat.total_changed === 0}
-                onClick={() => void onRunJudge()}
-              >
-                {judging ? "Judge проверяет…" : "Запустить независимый CodeJudge"}
-              </button>
-              <button
-                type="button"
-                className="button button--small button--ghost"
-                disabled={selected.diff_stat.total_changed === 0}
-                onClick={() => setShowPrForm((v) => !v)}
-              >
-                {selected.pr_url ? "Обновить PR/MR" : "Создать PR/MR"}
-              </button>
-              {selected.pr_url && (
-                <a className="button button--small button--ghost" href={selected.pr_url} target="_blank" rel="noreferrer">
-                  Открыть PR/MR ↗
-                </a>
-              )}
-            </div>
-          </section>
-
-          {/* Interactive correction chat */}
-          <section className="card" style={{ padding: "0.85rem", display: "flex", flexDirection: "column", gap: "0.6rem" }}>
-            <strong>Интерактивный чат реализации и корректировок</strong>
-            {selected.turns.length === 0 && (
-              <p className="muted small" style={{ margin: 0 }}>
-                Отправьте задачу агенту: он прочитает Spec Bundle, реализует код под выбранный стек/репозиторий, прогонит оракул и тесты.
-              </p>
-            )}
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", maxHeight: 340, overflowY: "auto" }}>
-              {selected.turns.map((t) => (
-                <div key={t.turn_id} style={{ borderLeft: "2px solid var(--border)", paddingLeft: "0.75rem" }}>
-                  <div className="small"><strong>Вы:</strong> {t.user_message}</div>
-                  {t.assistant_reply && (
-                    <div className="small" style={{ marginTop: "0.25rem", whiteSpace: "pre-wrap" }}>
-                      <strong>Агент ({t.status}):</strong> {t.assistant_reply}
-                    </div>
-                  )}
-                  {t.error_message && (
-                    <div className="small" style={{ color: "var(--danger, #c43)", marginTop: "0.25rem" }}>
-                      Ошибка ({t.error_code}): {t.error_message}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-
-            {liveEvents.length > 0 && (
-              <div className="small muted" style={{ fontFamily: "monospace", maxHeight: 120, overflowY: "auto", background: "var(--surface-2, rgba(0,0,0,0.04))", padding: "0.5rem", borderRadius: 6 }}>
-                {liveEvents.map((ev) => (
-                  <div key={ev.id}>
-                    [{ev.type}] {JSON.stringify(ev.data).slice(0, 160)}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <textarea
-                rows={2}
-                style={{ flex: 1 }}
-                placeholder="Попросите реализовать фичу, поправить замечание Judge или адаптировать под паттерн репо…"
-                value={prompt}
-                disabled={Boolean(activeTurnId)}
-                onChange={(e) => setPrompt(e.target.value)}
-              />
-              {activeTurnId ? (
-                <button type="button" className="button" onClick={() => void onCancelTurn()}>Остановить</button>
-              ) : (
-                <button type="button" className="button button--primary" disabled={!prompt.trim()} onClick={() => void onSendTurn()}>
-                  Отправить
-                </button>
-              )}
-            </div>
-          </section>
-
-          {/* CodeJudge verdict */}
-          {selected.latest_judge && (
-            <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.5rem" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
-                <strong>Вердикт CodeJudge: {VERDICT_LABEL[selected.latest_judge.verdict] ?? selected.latest_judge.verdict}</strong>
-                <span className="muted small">
-                  {selected.latest_judge.model_label} · trust: <code>{selected.latest_judge.receipt_trust}</code>
-                </span>
-              </div>
-              <p className="small" style={{ margin: 0 }}>{selected.latest_judge.summary}</p>
-              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }} className="small">
-                {Object.entries(selected.latest_judge.anti_cheat_checks).map(([k, v]) => (
-                  <span key={k} style={{ padding: "0.15rem 0.45rem", borderRadius: 4, border: "1px solid var(--border)" }}>
-                    {k}: <strong>{v.status}</strong>
-                  </span>
-                ))}
-              </div>
-              {selected.latest_judge.findings.length > 0 && (
-                <ul className="small" style={{ margin: 0, paddingLeft: "1.2rem" }}>
-                  {selected.latest_judge.findings.map((f, idx) => (
-                    <li key={idx}>
-                      <strong>[{f.severity}]</strong> <code>{f.file}:{f.start_line}</code> ({f.category}): {f.mechanism}{" "}
-                      <span className="muted">→ {f.recommendation}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          )}
-
-          {/* Publish PR/MR */}
-          {showPrForm && (
-            <section className="card" style={{ padding: "0.85rem", display: "grid", gap: "0.5rem" }}>
-              <strong>Публикация PR / MR (GitHub / GitLab)</strong>
-              <input placeholder="URL репозитория (https://github.com/org/repo)" value={prRemoteUrl} onChange={(e) => setPrRemoteUrl(e.target.value)} />
-              <input type="password" placeholder="Персональный токен (не сохраняется)" value={prToken} onChange={(e) => setPrToken(e.target.value)} />
-              <input placeholder="Ветка (напр. proveryalka/order-v1)" value={prBranch} onChange={(e) => setPrBranch(e.target.value)} />
-              <input placeholder="Заголовок PR (опционально)" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
-              <label className="small" style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
-                <input type="checkbox" checked={prDraft} onChange={(e) => setPrDraft(e.target.checked)} />
-                Создать как Draft PR (рекомендуется при ограничениях песочницы/TLC)
-              </label>
-              <div>
-                <button
-                  type="button"
-                  className="button button--primary"
-                  disabled={publishing || !prRemoteUrl.trim() || !prToken.trim() || !prBranch.trim()}
-                  onClick={() => void onPublishPr()}
-                >
-                  {publishing ? "Публикую PR…" : "Опубликовать изменения и PR"}
-                </button>
-              </div>
-              {prResult && (
-                <p className="small" style={{ margin: 0 }}>
-                  Готово: <a href={prResult} target="_blank" rel="noreferrer">{prResult}</a>
-                </p>
-              )}
-            </section>
-          )}
-
-          {/* Diff preview */}
-          {diffText !== null && (
-            <section className="card" style={{ padding: "0.85rem" }}>
-              <strong>Diff ({selected.diff_stat.changed_files.join(", ") || "без изменений"})</strong>
-              <pre style={{ maxHeight: 360, overflow: "auto", fontSize: "0.78rem", marginTop: "0.5rem" }}>{diffText}</pre>
-            </section>
-          )}
-        </>
-      )}
+  return <>
+    <div className="coding-meta">
+      <span>{model && <strong>{model} · </strong>}Модель v{session.model_ref.version_number}</span>
+      {context.openCodingChat && <button type="button" className={dock ? "text-link coding-jump" : "button button--small button--soft"}
+        onClick={context.openCodingChat}>В чат кода</button>}
+      {activity}
     </div>
-  );
+    {!dock && issue}
+    {!busy && latest?.status === "cancelled" && <QuietStatus>
+      Остановлено{session.diff_stat.total_changed > 0 && " · частичные изменения сохранены"}
+    </QuietStatus>}
+    {!busy && latest?.status === "failed" && <ErrorNotice title="Не удалось закончить работу"
+      detail={describeCode(latest.error_code) ?? latest.error_message ?? undefined} />}
+    <CodingChecks api={api} session={session} context={context} live={busy ? progress : undefined} />
+
+    <div className="coding-actions coding-delivery">
+      {ready && hasFiles && <a className="button button--small button--soft" download
+        href={api.projectZipUrl(id, session.workspace_tree_hash)} aria-label="Скачать проект в ZIP">
+        <Download size={16}/>Проект ZIP
+      </a>}
+      <SpecificationZip context={context}/>
+      {ready && hasFiles && <button className="text-link" type="button" onClick={() => {
+        clearGeneratedFileFocus();
+        context.openView("files");
+      }}>Файлы</button>}
+      {ready && changed && <button type="button" className="button button--small button--ghost" aria-expanded={showPr}
+        onClick={() => setShowPr(v => !v)}>{session.pr_url ? "Обновить PR/MR" : "Создать PR/MR"}</button>}
+      {session.pr_url && !showPr && <a className="text-link" href={session.pr_url} target="_blank" rel="noreferrer">Открыть PR/MR ↗</a>}
+    </div>
+    {!showPr && session.branch && !session.pr_url && <p className="muted">
+      Изменения отправлены в ветку <code>{session.branch}</code> · PR/MR не создан
+    </p>}
+    {showPr && ready && <PublishPr api={api} session={session} onUpdate={onUpdate} baseBranch={baseBranch}/>}
+
+    {dock && createPortal(<>
+      <CodingHistory turns={session.turns}/>
+      <div className="chat__footer">
+        {activity}
+        {issue}
+        {composer}
+      </div>
+    </>, dock)}
+  </>;
 }

@@ -221,13 +221,14 @@ export interface UploadState {
   error: unknown | null;
   retry: (() => void) | null;
   documents: DocumentSource[];
+  selectedId?: string | null;
 }
 
 export interface SessionWorkspace {
   detail: Loadable<SessionDetail>;
   dialogue: DialogueView | null;
   discardPending(): Promise<void>;
-  analyzeDocument(document: DocumentSource): Promise<boolean>;
+  analyzeDocument(document: DocumentSource, baseVersionId?: string): Promise<boolean>;
   registerAgentRun(run: Run, text: string): void;
   useImageAnalysis(sourceId: string, analysisId: string, label: string, options?: { text?: string; questionId?: string | null; baseVersionId?: string | null; draftRevision?: number }): Promise<boolean>;
   retryExplanation(runId: string): Promise<void>;
@@ -262,6 +263,7 @@ export interface SessionWorkspace {
   reloadModels(): Promise<void>;
   loadArtifacts(runId: string): void;
   upload: UploadState;
+  selectDocument(id: string | null): void;
   uploadDocument(file: File): Promise<DocumentSource | null>;
 }
 
@@ -284,7 +286,13 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
   const [send, setSend] = useState<SendState>(() => ({ sending: false, outbox: loadLocal(api, sessionId).outbox, error: null }));
   const [checkStart, setCheckStart] = useState<CheckStartState>({ starting: false, error: null, retry: null });
   const [checkLists, setCheckLists] = useState<SessionWorkspace["checkLists"]>({});
-  const [upload, setUpload] = useState<UploadState>({ uploading: null, error: null, retry: null, documents: [] });
+  const [upload, setUpload] = useState<UploadState>(() => ({
+    uploading: null, error: null, retry: null, documents: [], selectedId: loadLocal(api, sessionId).draftDocumentId,
+  }));
+  const selectDocument = useCallback((id: string | null) => {
+    updateLocal(api, sessionId, local => ({ ...local, draftDocumentId: id }));
+    setUpload(previous => ({ ...previous, selectedId: id }));
+  }, [api, sessionId]);
 
   const root = useRef<AbortController>(new AbortController());
   const trackers = useRef(new Map<string, RunTracker>());
@@ -599,9 +607,9 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       if (outbox.imageAnalysis) {
         if (!api.useImageAnalysisInDialogue) throw new ApiError("unsupported", "Сервер не поддерживает разбор изображений в диалоге.");
         const { sourceId, analysisId, withText } = outbox.imageAnalysis;
-        run = withText
+        run = withText || outbox.baseVersionId
           ? await api.useImageAnalysisInDialogue(sessionId, sourceId, analysisId, outbox.key, signal, {
-              text: outbox.text,
+              text: withText ? outbox.text : undefined,
               questionId: outbox.questionId,
               baseVersionId: outbox.baseVersionId ?? null,
             })
@@ -623,6 +631,8 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       }
       if (root.current.signal.aborted) return false;
       registerAgentRun(run, outbox.text, outbox.questionId, true);
+      // Move the accepted attachment from the draft to its pending message immediately.
+      if (outbox.sourceId || outbox.imageAnalysis) reloadDetail();
       setSend({ sending: false, outbox: null, error: null });
       return true;
     } catch (error) {
@@ -635,7 +645,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     } finally {
       sendingRef.current = false;
     }
-  }, [api, registerAgentRun, sessionId]);
+  }, [api, registerAgentRun, reloadDetail, sessionId]);
 
   const sendMessage = useCallback((text: string, questionId: string | null, fileContext: FileContextRef | null = null, draftRevision?: number, baseVersionId?: string, sourceId?: string) => {
     const current = send.outbox;
@@ -679,8 +689,9 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     try { setDialogue(await api.discardPending(sessionId, root.current.signal)); reloadDetail(); }
     catch (error) { if (!isAbort(error)) setSend(s => ({...s, error})); }
   }, [api, sessionId, reloadDetail]);
-  const analyzeDocument = useCallback((document: DocumentSource) => dispatchSend({text: document.text ?? document.filename,
-    questionId: null, sourceId: document.id, sourceOnly: true, key: newKey()}), [dispatchSend]);
+  const analyzeDocument = useCallback((document: DocumentSource, baseVersionId?: string) =>
+    dispatchSend({text: document.text ?? document.filename,
+      questionId: null, sourceId: document.id, sourceOnly: true, baseVersionId, key: newKey()}), [dispatchSend]);
   const useImageAnalysis = useCallback((
     sourceId: string,
     analysisId: string,
@@ -806,7 +817,9 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     setUpload((u) => ({ ...u, uploading: file.name, error: null, retry: null }));
     try {
       const document = await api.uploadDocument(sessionId, file, key, root.current.signal);
-      setUpload((u) => ({ uploading: null, error: null, retry: null, documents: [...u.documents.filter((d) => d.id !== document.id), document] }));
+      if (root.current.signal.aborted) return null;
+      selectDocument(document.id);
+      setUpload((u) => ({ ...u, uploading: null, error: null, retry: null, documents: [...u.documents.filter((d) => d.id !== document.id), document] }));
       reloadDetail();
       return document;
     } catch (error) {
@@ -819,7 +832,7 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
       return null;
     }
     finally { uploadingRef.current = false; }
-  }, [api, capabilities.documents, reloadDetail, sessionId]);
+  }, [api, capabilities.documents, reloadDetail, sessionId, selectDocument]);
 
   const versions = useMemo(() => (models.data ?? []).flatMap((g) => g.versions), [models.data]);
   const checks = runs.checkOrder.map((id) => runs.checks[id]).filter((v): v is CheckRunView => Boolean(v)).reverse();
@@ -828,6 +841,6 @@ export function useSessionWorkspace({ api, capabilities, sessionId, resume = 0, 
     detail, dialogue, discardPending, analyzeDocument, useImageAnalysis, retryExplanation, history, models, versions, agentRuns, agentTraceHistory, loadOlderAgentRuns, reloadAgentRuns, activeAgentRun, lastAgentRun, checks, checkLists, discoverChecks,
     send, sendMessage, retryOutbox, discardOutbox, retryPending, cancelAgent, registerAgentRun,
     checkStart, startCheck, cancelCheck, fetchCheck, ensureCheck, reconnect, approve,
-    reloadDetail, reloadModels, loadArtifacts, upload, uploadDocument,
+    reloadDetail, reloadModels, loadArtifacts, upload, uploadDocument, selectDocument,
   };
 }

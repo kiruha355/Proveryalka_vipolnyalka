@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, describeApiError } from "../../api/http";
 import type {
+  AgentFilesApi,
   CodegenStatus,
   Generation,
   GeneratedFileRole,
@@ -17,12 +18,14 @@ import { allFolderPaths, buildFileTree } from "../tree";
 import { sha256Hex } from "../../util/sha256";
 import { archiveBlockers, downloadProjectArchive, saveBytes, specificationArchive } from "../zip";
 import { GenerationForm } from "./GenerationForm";
+import { AgentProjectFiles, useAgentProjects } from "./AgentProjectFiles";
 import { ProjectSourcePane } from "./ProjectSourcePane";
 import { CodeViewer } from "./CodeViewer";
 import { FileTree } from "./FileTree";
 import { RepositoryForm } from "./RepositoryForm";
 import { SandboxPanel } from "./SandboxPanel";
 import { SpecificationFiles } from "./SpecificationFiles";
+import "./project-files.css";
 
 const SHOWN_ROLES = new Set<GeneratedFileRole>(["source", "config", "doc"]);
 const createdWith: Record<Exclude<VerificationState, "holds">, string> = {
@@ -43,6 +46,10 @@ export type ProjectFilesViewProps = {
   provider: CodegenProvider;
   currentVersion: VersionRef | null;
   sessionId?: string | null;
+  coding?: AgentFilesApi;
+  codingSessionId?: string;
+  onSelectSession?: (id: string) => void;
+  onOpenCoding?: () => void;
   /** Согласует модель перед созданием кода; без него код создаётся только для согласованной версии. */
   onApprove?: (() => Promise<void>) | undefined;
   /** Названия правил и коды требований выбранной версии. */
@@ -68,11 +75,16 @@ export function ProjectFilesView(props: ProjectFilesViewProps) {
 }
 
 type Loaded<T> = { phase: "loading" } | { phase: "ready"; value: T } | { phase: "error"; message: string };
+type Source = "agent" | "tla" | "template";
 
 function VersionProjects({
   provider,
   currentVersion,
   sessionId = null,
+  coding,
+  codingSessionId,
+  onSelectSession,
+  onOpenCoding,
   onApprove,
   propertyName = (id) => id,
   requirementCode = (id) => id,
@@ -86,9 +98,11 @@ function VersionProjects({
   const [dismissedFocus, setDismissedFocus] = useState<ProjectFocus | null>(null);
   const activeFocus = focus !== dismissedFocus && (!focus?.versionId || focus.versionId === currentVersion.id)
     ? focus ?? null : null;
-  const [language, setLanguage] = useState<"tla" | "python">(
-    provider.getSpecification && !activeFocus ? "tla" : "python",
-  );
+  const agent = coding && sessionId ? coding : undefined;
+  const agentProjects = useAgentProjects(agent, sessionId, currentVersion);
+  const [choice, setChoice] = useState<Source | null>(activeFocus ? "template" : null);
+  const source = choice ?? (agent && (codingSessionId || !agentProjects.list || agentProjects.list.length)
+    ? "agent" : provider.getSpecification ? "tla" : "template");
   const [specification, setSpecification] = useState<Loaded<Specification>>({ phase: "loading" });
   const [projects, setProjects] = useState<Generation[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
@@ -103,7 +117,7 @@ function VersionProjects({
 
   // Ссылка из чата или инспектора ведёт в код на Python.
   useEffect(() => {
-    if (activeFocus) setLanguage("python");
+    if (activeFocus) setChoice("template");
   }, [activeFocus]);
 
   useEffect(() => {
@@ -162,23 +176,30 @@ function VersionProjects({
     setDismissedFocus(focus ?? null);
     if (activeFocus) onFocusChange?.(null, activeFocus);
   };
-  const specificationShown = language === "tla" && specification.phase === "ready";
-  const generationShown = language === "python" && generation && !showForm;
+  const selectSource = (next: Source) => {
+    if (next === source) return;
+    if (activeFocus) leaveLink();
+    setSaving(false);
+    setChoice(next);
+  };
+  const specificationShown = source === "tla" && specification.phase === "ready";
+  const generationShown = source === "template" && generation && !showForm;
   const retry = <button type="button" className="pv-button" onClick={() => setAttempt((value) => value + 1)}>Повторить</button>;
 
   return (
     <div className={`pv-root pv-files ${className ?? ""}`}>
       <div className="pv-files__bar pv-files__actions">
-        {provider.getSpecification && (
-          <div className="pv-segmented pv-files__language" role="group" aria-label="Язык">
-            <button type="button" aria-pressed={language === "tla"} onClick={() => setLanguage("tla")}>TLA+</button>
-            <button type="button" aria-pressed={language === "python"} onClick={() => setLanguage("python")}>Python</button>
+        {(provider.getSpecification || agent) && (
+          <div className="pv-segmented pv-files__language" role="group" aria-label="Источник файлов">
+            {agent && <button type="button" disabled={busy} aria-pressed={source === "agent"} onClick={() => selectSource("agent")}>Проект агента</button>}
+            {provider.getSpecification && <button type="button" disabled={busy} aria-pressed={source === "tla"} onClick={() => selectSource("tla")}>TLA+</button>}
+            <button type="button" disabled={busy} aria-pressed={source === "template"} onClick={() => selectSource("template")}>Из шаблона</button>
           </div>
         )}
         {specificationShown && (
           <button type="button" className="pv-button" onClick={() =>
             saveBytes(specificationArchive(specification.value), `${specification.value.name}-tla-v${currentVersion.number}.zip`)}>
-            Скачать
+            Скачать TLA+ ZIP
           </button>
         )}
         {generationShown && (
@@ -196,7 +217,10 @@ function VersionProjects({
           generationId={generation?.generation_id ?? null} onClose={() => setSaving(false)} />
       )}
       {provider.label && <p className="pv-note">{provider.label}</p>}
-      {language === "tla" ? (
+      {source === "agent" && agent ? (
+        <AgentProjectFiles api={agent} state={agentProjects} selectedId={codingSessionId}
+          onSelect={onSelectSession} onOpen={onOpenCoding} />
+      ) : source === "tla" ? (
         <>
           {specification.phase === "loading" && <p role="status">Загрузка спецификации…</p>}
           {specification.phase === "error" && <p role="alert">{specification.message} {retry}</p>}
@@ -222,6 +246,7 @@ function VersionProjects({
           {phase === "ready" && !unavailable && status && (!requestedId || generation) && (!latest || showForm) && (
             <GenerationForm
               provider={provider}
+              onOpenCoding={agent ? onOpenCoding : undefined}
               version={currentVersion}
               status={status}
               verificationState={verificationState}
@@ -293,7 +318,7 @@ function DownloadProject({ provider, generation, currentVersion }: {
   return (
     <>
       <button type="button" className="pv-button" disabled={!allowed || busy} onClick={() => void download()}>
-        {busy ? "Подготовка…" : "Скачать"}
+        {busy ? "Подготовка…" : "Скачать код ZIP"}
       </button>
       {error && <p role="alert">{error}</p>}
     </>
@@ -452,7 +477,7 @@ function GenerationFiles({
             <div key="code" className="pv-viewer">
               <header className="pv-viewer__head">
                 {entry?.path ?? "Выберите файл"}
-                {onAskFile && valid && !linkHashMismatch && entry && file?.path === entry.path && !file.error && file.text != null && <button type="button" className="pv-button" disabled={entry.size>65536} title={entry.size>65536 ? "Объяснение доступно для файлов до 64 КиБ" : undefined} onClick={()=>onAskFile(generation,entry)}>Спросить агента о файле</button>}
+                {onAskFile && valid && !linkHashMismatch && entry && file?.path === entry.path && !file.error && file.text != null && <button type="button" className="pv-button" disabled={entry.size>65536} title={entry.size>65536 ? "Объяснение доступно для файлов до 64 КиБ" : undefined} onClick={()=>onAskFile(generation,entry)}>Спросить аналитика о файле</button>}
               </header>
               {!valid ? null : linkHashMismatch ? (
                 <p role="alert">Файл {path} отличается от того, на который ссылается чат.</p>

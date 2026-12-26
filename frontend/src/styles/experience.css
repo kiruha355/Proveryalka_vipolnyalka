@@ -1,0 +1,44 @@
+.workspace__header { container: workspace-nav / inline-size; }
+@container workspace-nav (max-width: 785px) {
+  .tabs-wrap .tabs { gap: 1px; }
+  .tabs-wrap .tabs .tab { gap: 4px; padding: 7px; font-size: .865rem; }
+}
+@container workspace-nav (max-width: 675px) {
+  .workspace__header:not(:has(.workspace-sections)) .tabs .tab svg { display: none; }
+}
+.workspace-sections { display: flex; padding: 3px; border-radius: 22px; background: var(--control); border: 1px solid var(--line); }
+.workspace-sections button, .chat-switch button {
+  display: inline-flex; gap: 7px; align-items: center; justify-content: center;
+  font-size: .92rem; color: var(--ink-2); cursor: pointer; background: none;
+  border: 0; padding: 8px 13px; border-radius: 20px; font-weight: 500;
+}
+.workspace-sections button { flex: 1; }
+.workspace-sections button:hover, .chat-switch button:hover { background: var(--hover-bg); }
+.workspace-sections button[aria-pressed=true], .chat-switch button[aria-pressed=true] {
+  background: var(--accent-tint); color: var(--accent-ink); box-shadow: var(--glass-light);
+}
+.workspace__header:has(.workspace-sections) .tabs-wrap { background: none; box-shadow: none; border: 0; backdrop-filter: none; border-radius: 0; }
+.workspace__header:has(.workspace-sections) .tabs { gap: 12px; padding: 0 4px; }
+.workspace__header:has(.workspace-sections) .tab {
+  flex: none; border-radius: 0; padding: 5px 4px; background: none;
+  border-bottom: 2px solid transparent; font-size: .885rem; box-shadow: none;
+}
+.workspace__header:has(.workspace-sections) .tab[aria-selected=true] { border-color: var(--accent); }
+
+.chat__thread:not([hidden]) { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.chat-switch {
+  display: flex; flex: none; margin: 11px 12px 0; gap: 2px; padding: 3px; border-radius: 22px;
+  background: var(--control); border: 1px solid var(--line); container-type: inline-size;
+}
+.chat-switch button { flex: 1 1 auto; padding: 7px 5px; font-size: .88rem; min-height: 34px; }
+.chat-switch button:hover { color: var(--accent-ink); }
+.chat__code .empty .button { margin-top: 12px; }
+@container (max-width: 262px) {
+  .chat-switch button svg { display: none; }
+  .chat-switch button { font-size: .81rem; }
+}
+.project-backups { display: grid; gap: 7px; max-height: 28dvh; overflow-y: auto; }
+@media (max-width: 560px) {
+  .workspace-sections button { padding: 7px; }
+  .workspace__header:has(.workspace-sections) .tabs { gap: 7px; }
+}

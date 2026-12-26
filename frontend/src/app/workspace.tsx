@@ -55,6 +55,13 @@ export interface WorkspaceContextValue {
   api: ProveryalkaApi;
   capabilities: ApiCapabilities;
   session: Session;
+  snapshotId?: string;
+  codingSessionId?: string;
+  selectCodingSession?(id: string): void;
+  openCodingProject?(snapshotId: string): Promise<void>;
+  openRepository?(): void;
+  codingChatHost?: HTMLElement | null;
+  openCodingChat?(): void;
   /** All versions of all models of the session, ordered by model then number. */
   versions: ModelVersion[];
   version: ModelVersion | null;

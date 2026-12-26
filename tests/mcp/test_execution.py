@@ -9,6 +9,7 @@ import pytest
 from mcp_helpers import running
 from test_check_api import FakeChecker
 from test_codegen_api import FakeSandbox
+from test_codegen_comparison import save_snapshot
 
 
 @pytest.mark.anyio
@@ -119,8 +120,6 @@ async def test_sdk_cancel_compare_requests_existing_executor_stop(tmp_path):
 
 @pytest.mark.anyio
 async def test_real_tlc_and_docker_through_official_http_client(tmp_path):
-    from test_codegen_comparison import save_snapshot
-
     jar = Path(os.getenv("PROVERYALKA_TLA_JAR", "tools/tla2tools.jar"))
     if not jar.is_file():
         if os.getenv("PROVERYALKA_REQUIRE_TLC") == "1":

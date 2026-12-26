@@ -1,5 +1,6 @@
-import { useRef, type KeyboardEvent, type ReactNode } from "react";
+import { useRef, useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useCore } from "../../app/core";
+import { Chevron } from "../icons";
 import { workspaceViews, type WorkspaceViewDefinition } from "../../app/extensions";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import type { ModelVersion } from "../../api/types";
@@ -51,11 +52,20 @@ function VersionPicker({ context }: { context: WorkspaceContextValue }) {
           return multiple ? <optgroup key={group.model.id} label={group.model.name}>{options}</optgroup> : options;
         })}
       </select>
+      <Chevron size={17} />
     </label>
   );
 }
 
 export function WorkspacePanel({ context, viewId, versionState, fallbackVersion, onOpenFallback, onReturnToChats, fileOpenNotice }: Props) {
+  const [phone, setPhone] = useState(() => window.matchMedia?.("(max-width: 560px)").matches ?? false);
+  useEffect(() => {
+    const query = window.matchMedia?.("(max-width: 560px)");
+    if (!query) return;
+    const update = () => setPhone(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
   const core = useCore();
   const { workspace } = core;
   const isMissingVersion = versionState.status === "missing";
@@ -67,14 +77,22 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
     ? "Версия не найдена"
     : context.version?.spec.name ?? core.history?.dialogue?.analysis.subject ?? "Рабочая область";
   const dialogue = core.history?.dialogue;
+  const sections = [
+    { label: "ТЗ", ids: ["requirements", "review"] },
+    { label: "Правила", ids: ["model", "check", "diagram"] },
+    { label: "Код", ids: ["coding", "files"] },
+  ].filter(section => views.some(view => section.ids.includes(view.id)));
+  const group = sections.find(section => section.ids.includes(active?.id ?? ""));
+  const compact = phone && group && sections.length > 1;
+  const tabs = compact ? views.filter(view => group.ids.includes(view.id)) : views;
 
   const onTabKey = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    const index = views.findIndex((v) => v.id === active?.id);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? views.length - 1
-      : (index + (event.key === "ArrowRight" ? 1 : -1) + views.length) % views.length;
-    const target = views[next];
+    const index = tabs.findIndex((v) => v.id === active?.id);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+      : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    const target = tabs[next];
     if (target) {
       context.openView(target.id);
       requestAnimationFrame(() => document.getElementById(`tab-${target.id}`)?.focus());
@@ -82,9 +100,11 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
   };
 
   const ActiveView = active?.component;
+  const CodingView = views.find(view => view.id === "coding")?.component;
+  const codingSelected = active?.id === "coding";
   const nothing = !context.version && !dialogue && !context.selection.trace;
   const tabsRef = useRef<HTMLDivElement>(null);
-  const tabsScroll = useHorizontalScrollCue(tabsRef, isReady && !nothing ? views.map((v) => v.id).join("|") : "", active?.id);
+  const tabsScroll = useHorizontalScrollCue(tabsRef, isReady && !nothing ? tabs.map((v) => v.id).join("|") : "", active?.id);
   const scrollTabsBy = (delta: number) => {
     const el = tabsRef.current;
     if (!el) return;
@@ -113,6 +133,16 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
               ? <button type="button" className="button button--small" onClick={workspace.checkStart.retry}>Повторить запуск</button>
               : undefined} />
         )}
+        {isReady && !nothing && compact && (
+          <div className="workspace-sections" role="group" aria-label="Область задачи">
+            {sections.map(section => (
+              <button type="button" key={section.label} aria-pressed={section === group} onClick={() => {
+                const id = section.ids.find(id => views.some(view => view.id === id));
+                if (id && section !== group) context.openView(id);
+              }}>{section.label}</button>
+            ))}
+          </div>
+        )}
         {isReady && views.length > 0 && !nothing && (
           <div className={`tabs-wrap${tabsScroll.canLeft ? " is-scroll-left" : ""}${tabsScroll.canRight ? " is-scroll-right" : ""}`}>
             {tabsScroll.canLeft && (
@@ -121,14 +151,14 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
               </button>
             )}
             <div ref={tabsRef} className="tabs" role="tablist" aria-label="Разделы рабочей области" onKeyDown={onTabKey}>
-              {views.map((view) => {
+              {tabs.map((view) => {
                 const Icon = view.icon;
                 const selected = view.id === active?.id;
                 return (
                   <button key={view.id} id={`tab-${view.id}`} type="button" role="tab" aria-selected={selected}
                     aria-controls={`panel-${view.id}`} tabIndex={selected ? 0 : -1} className="tab"
                     onClick={() => context.openView(view.id)}>
-                    {Icon && <Icon size={16} />} {view.label}
+                    {Icon && <Icon size={16} />} {view.id === "coding" && !compact ? "Код" : view.label}
                   </button>
                 );
               })}
@@ -181,9 +211,15 @@ export function WorkspacePanel({ context, viewId, versionState, fallbackVersion,
           <ModelIssues issues={dialogue.analysis.model_issues} missing={dialogue.analysis.missing_information}
             names={[...(dialogue.analysis.variables ?? []), ...(dialogue.analysis.events ?? []), ...dialogue.analysis.properties]} />
         )}
-        {isReady && ActiveView && !nothing && !(fileOpenNotice && active?.id === "files") && (
+        {isReady && ActiveView && !codingSelected && !nothing && !(fileOpenNotice && active?.id === "files") && (
           <div role="tabpanel" id={`panel-${active!.id}`} aria-labelledby={`tab-${active!.id}`} className={`workspace__view${active!.id === "files" ? " workspace__view--files" : active!.id === "diagram" ? " workspace__view--diagram" : ""}`}>
             <ActiveView context={context} />
+          </div>
+        )}
+        {/* Keep the selected task alive when reading a file or a check next to its chat. */}
+        {isReady && CodingView && (codingSelected || context.codingChatHost) && (
+          <div role="tabpanel" hidden={!codingSelected} id="panel-coding" aria-labelledby="tab-coding" className="workspace__view">
+            <CodingView context={context} />
           </div>
         )}
       </div>

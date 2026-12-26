@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import os
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -11,6 +12,7 @@ from uuid import uuid4
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from ..contracts import Contract
+from ..services import ServiceError
 from ..sources.repositories.publish import FileChange
 from ..storage.sqlite import now
 
@@ -58,7 +60,7 @@ class CommandReceipt(Contract):
     stale: StrictBool = False
     parsed_tests: dict[str, int | None] | None = None
     verification_status: Literal[
-        "verified_empirically",
+        "verified_empirically", "inspected", "unconfirmed",
         "zero_tests_executed",
         "failed",
         "stale",
@@ -76,29 +78,55 @@ class EnvLimitation(Contract):
     created_at: StrictStr
 
 
-def _iter_workspace_files(workspace_dir: Path) -> dict[str, bytes]:
+def workspace_files(workspace_dir: Path, *, strict: bool = False) -> dict[str, bytes]:
     root = Path(workspace_dir)
-    if not root.exists():
-        return {}
     result: dict[str, bytes] = {}
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(root).as_posix()
-        if any(part in SKIP_TREE_DIRS for part in rel.split("/")):
-            continue
-        try:
-            result[rel] = path.read_bytes()
-        except OSError:
-            continue
+
+    def on_error(error):
+        if strict:
+            raise ServiceError(409, "WORKSPACE_UNREADABLE", "Не удалось прочитать все файлы проекта.") from error
+
+    for directory, dirs, names in os.walk(root, onerror=on_error):
+        dirs[:] = [name for name in dirs if name not in SKIP_TREE_DIRS]
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                result[path.relative_to(root).as_posix()] = path.read_bytes()
+            except OSError as error:
+                on_error(error)
     return result
 
 
 def compute_tree_hash(workspace_dir: Path) -> str:
     """Детерминированный SHA-256 дерева рабочего каталога."""
-    files = _iter_workspace_files(workspace_dir)
-    parts = [f"{rel}:{hashlib.sha256(content).hexdigest()}" for rel, content in sorted(files.items())]
+    return tree_hash(file_hashes(workspace_files(workspace_dir)))
+
+
+def file_hashes(files: dict[str, bytes]) -> dict[str, str]:
+    return {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}
+
+
+def tree_hash(hashes: dict[str, str]) -> str:
+    parts = [f"{rel}:{digest}" for rel, digest in sorted(hashes.items())]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def file_change(path: str, data: bytes, *, create: bool) -> FileChange:
+    action = "create" if create else "update"
+    try:
+        return FileChange(action=action, path=path, content=data.decode())
+    except UnicodeDecodeError:
+        from base64 import b64encode
+        return FileChange(action=action, path=path, content=b64encode(data).decode("ascii"), encoding="base64")
+
+
+def publication_changes(previous: dict[str, str], files: dict[str, bytes], hashes: dict[str, str]) -> list[FileChange]:
+    changes = [FileChange(action="delete", path=path) for path in sorted(previous.keys() - files.keys())]
+    changes.extend(file_change(path, files[path], create=path not in previous)
+                   for path in sorted(files) if previous.get(path) != hashes[path])
+    return changes
 
 
 def compute_workspace_diff(
@@ -108,58 +136,34 @@ def compute_workspace_diff(
     max_diff_chars: int = 350_000,
 ) -> tuple[str, dict[str, Any], list[FileChange]]:
     """Строит unified diff, статистику и список FileChange для PR Publisher v2."""
-    current = _iter_workspace_files(workspace_dir)
+    current = workspace_files(workspace_dir)
+    text, stat = diff_files(base_files, current, max_diff_chars=max_diff_chars)
+    return text, stat, publication_changes(file_hashes(base_files), current, file_hashes(current))
+
+
+def diff_files(base_files: dict[str, bytes], current: dict[str, bytes], *, max_diff_chars: int = 350_000):
     all_paths = sorted(set(base_files) | set(current))
     diff_chunks: list[str] = []
-    changes: list[FileChange] = []
     created, updated, deleted = [], [], []
 
     for rel in all_paths:
-        old_bytes = base_files.get(rel)
-        new_bytes = current.get(rel)
-        if old_bytes == new_bytes:
+        old = base_files.get(rel)
+        new = current.get(rel)
+        if old == new:
             continue
-        if old_bytes is None and new_bytes is not None:
-            created.append(rel)
-            try:
-                new_text = new_bytes.decode("utf-8")
-                changes.append(FileChange(action="create", path=rel, content=new_text, encoding="utf-8"))
-                diff_chunks.extend(difflib.unified_diff(
-                    [], new_text.splitlines(keepends=True), fromfile="/dev/null", tofile=f"b/{rel}"
-                ))
-            except UnicodeDecodeError:
-                import base64
-                changes.append(FileChange(
-                    action="create", path=rel, content=base64.b64encode(new_bytes).decode("ascii"), encoding="base64"
-                ))
-                diff_chunks.append(f"Binary file b/{rel} added ({len(new_bytes)} bytes)\n")
-        elif old_bytes is not None and new_bytes is None:
+        if new is None:
             deleted.append(rel)
-            changes.append(FileChange(action="delete", path=rel))
-            try:
-                old_text = old_bytes.decode("utf-8")
-                diff_chunks.extend(difflib.unified_diff(
-                    old_text.splitlines(keepends=True), [], fromfile=f"a/{rel}", tofile="/dev/null"
-                ))
-            except UnicodeDecodeError:
-                diff_chunks.append(f"Binary file a/{rel} deleted\n")
         else:
-            assert old_bytes is not None and new_bytes is not None
-            updated.append(rel)
-            try:
-                old_text = old_bytes.decode("utf-8")
-                new_text = new_bytes.decode("utf-8")
-                changes.append(FileChange(action="update", path=rel, content=new_text, encoding="utf-8"))
-                diff_chunks.extend(difflib.unified_diff(
-                    old_text.splitlines(keepends=True), new_text.splitlines(keepends=True),
-                    fromfile=f"a/{rel}", tofile=f"b/{rel}",
-                ))
-            except UnicodeDecodeError:
-                import base64
-                changes.append(FileChange(
-                    action="update", path=rel, content=base64.b64encode(new_bytes).decode("ascii"), encoding="base64"
-                ))
-                diff_chunks.append(f"Binary file a/{rel} -> b/{rel} updated\n")
+            (created if old is None else updated).append(rel)
+        try:
+            diff_chunks.extend(difflib.unified_diff(
+                (old or b"").decode().splitlines(keepends=True),
+                (new or b"").decode().splitlines(keepends=True),
+                fromfile=f"a/{rel}" if old is not None else "/dev/null",
+                tofile=f"b/{rel}" if new is not None else "/dev/null",
+            ))
+        except UnicodeDecodeError:
+            diff_chunks.append(f"Binary file {rel} changed\n")
 
     diff_text = "".join(diff_chunks)
     truncated = len(diff_text) > max_diff_chars
@@ -174,12 +178,39 @@ def compute_workspace_diff(
         "diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
         "truncated": truncated,
     }
-    return diff_text, stat, changes
+    return diff_text, stat
 
 
 def parse_test_counts(stdout: str, stderr: str) -> dict[str, int | None] | None:
-    """Извлекает число пройденных/проваленных тестов из вывода pytest, vitest/jest, go test, cargo test, junit."""
+    """Извлекает итог из отчётов поддерживаемых тестовых фреймворков."""
     combined = f"{stdout}\n{stderr}"
+
+    # unittest writes its summary to stderr, even on success. A bare OK proves nothing.
+    unittest = re.findall(
+        r"^Ran ([0-9]{1,9}) tests? in [0-9.]+s\s+"
+        r"(OK|FAILED)(?: \(([^()\r\n]+)\))?\s*$", combined, re.M,
+    )
+    if unittest:
+        if len(unittest) != 1:
+            return None
+        total, result, detail = unittest[0]
+        fields = {}
+        for item in detail.split(", ") if detail else ():
+            name, _, value = item.partition("=")
+            if name not in ("failures", "errors", "unexpected successes", "skipped", "expected failures") or not re.fullmatch(r"[0-9]{1,9}", value):
+                return None
+            fields[name] = int(value)
+        failed = fields.get("errors", 0) + fields.get("failures", 0) + fields.get("unexpected successes", 0)
+        skipped = fields.get("skipped", 0) + fields.get("expected failures", 0)
+        if (result == "FAILED") != bool(failed) or failed + skipped > int(total):
+            return None
+        return {"passed": int(total) - failed - skipped, "failed": failed, "skipped": skipped}
+
+    # node:test, TAP и spec reporter
+    node = dict(re.findall(r"^(?:#|ℹ)\s+(tests|pass|fail|skipped)\s+(\d+)\s*$", combined, re.M))
+    if "tests" in node and "pass" in node:
+        return {key: int(node.get(label, 0)) for key, label in
+                (("passed", "pass"), ("failed", "fail"), ("skipped", "skipped"))}
 
     # pytest: "5 passed", "3 passed, 1 failed", "no tests ran"
     if re.search(r"\bno tests ran\b|\bcollected 0 items\b", combined, re.I):
@@ -197,13 +228,13 @@ def parse_test_counts(stdout: str, stderr: str) -> dict[str, int | None] | None:
                 counts["skipped"] += n
         return counts
 
-    # cargo test: "test result: ok. 4 passed; 0 failed; 0 ignored"
-    m_rust = re.search(r"test result:.*?(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", combined)
+    # cargo test может выводить по строке на каждый бинарник и doctest.
+    m_rust = re.findall(r"test result:.*?(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", combined)
     if m_rust:
-        return {"passed": int(m_rust.group(1)), "failed": int(m_rust.group(2)), "skipped": int(m_rust.group(3))}
+        return dict(zip(("passed", "failed", "skipped"), (sum(map(int, col)) for col in zip(*m_rust))))
 
     # go test: "ok  pkg" or "--- PASS:" / "--- FAIL:" / "[no test files]"
-    if "[no test files]" in combined and "--- PASS:" not in combined:
+    if ("[no test files]" in combined or "[no tests to run]" in combined) and not re.search(r"^ok\s+\S+\s+\S+\s*$|^--- PASS:", combined, re.M):
         return {"passed": 0, "failed": 0, "skipped": 0}
     go_pass = len(re.findall(r"^--- PASS:", combined, re.M))
     go_fail = len(re.findall(r"^--- FAIL:", combined, re.M))
@@ -262,13 +293,16 @@ class VerificationLedger:
         parsed = parse_test_counts(stdout, stderr) if purpose in ("unit_test", "integration_test") else None
         if sandbox_unavailable:
             status = "sandbox_unavailable"
-        elif exit_code == 0:
-            if purpose in ("unit_test", "integration_test") and parsed is not None and (parsed.get("passed") or 0) == 0:
-                status = "zero_tests_executed"
-            else:
-                status = "verified_empirically"
-        else:
+        elif purpose == "inspect":
+            status = "inspected"
+        elif exit_code or (parsed and parsed["failed"]):
             status = "failed"
+        elif purpose in ("unit_test", "integration_test") and parsed is None:
+            status = "unconfirmed"
+        elif parsed and not parsed["passed"]:
+            status = "zero_tests_executed"
+        else:
+            status = "verified_empirically"
 
         receipt = CommandReceipt(
             receipt_id="rcpt_" + uuid4().hex[:16],
@@ -316,24 +350,31 @@ class VerificationLedger:
     def fresh_receipts(self) -> list[CommandReceipt]:
         return [r for r in self.receipts if not r.stale and r.workspace_tree_hash == self.current_tree_hash]
 
+    def latest_checks(self) -> list[CommandReceipt]:
+        return list({(r.purpose, r.command): r for r in self.fresh_receipts() if r.purpose != "inspect"}.values())
+
     def summary(
         self,
         *,
         tlc_summary: dict[str, Any],
         conformance_run: dict[str, Any] | None,
-        sandbox_available: bool,
+        sandbox_available: bool | None,
+        sandbox_tier: str | None = None,
+        require_smoke: bool = False,
     ) -> dict[str, Any]:
         tlc_holds = tlc_summary.get("state") == "holds"
-        conformance_fresh = (
-            conformance_run is not None
-            and conformance_run.get("verdict") == "matches"
-            and (
-                conformance_run.get("workspace_tree_hash") in (None, self.current_tree_hash)
-            )
-        )
-        fresh = self.fresh_receipts()
-        empirical_passed = [r for r in fresh if r.verification_status == "verified_empirically"]
+        verdict = "not_run"
+        if conformance_run:
+            verdict = (conformance_run["verdict"]
+                       if conformance_run.get("workspace_tree_hash") == self.current_tree_hash else "stale")
+        conformance_fresh = verdict == "matches"
+        # Повтор той же команды заменяет её прошлый результат на том же дереве.
+        fresh = self.latest_checks()
+        empirical_passed = [r for r in fresh if r.verification_status == "verified_empirically"
+                            and (r.purpose not in ("unit_test", "integration_test")
+                                 or (r.parsed_tests or {}).get("passed"))]
         empirical_failed = [r for r in fresh if r.verification_status in ("failed", "zero_tests_executed")]
+        unconfirmed = any(r.verification_status == "unconfirmed" for r in fresh)
 
         # Автоматически отделяем устаревшие транзиентные SANDBOX_UNAVAILABLE ограничения,
         # если песочница восстановилась и на финальном дереве уже прошли свежие проверки.
@@ -353,8 +394,10 @@ class VerificationLedger:
                 active_limitations.append(lim)
 
         lim_cats = {lim.category for lim in active_limitations}
-        if not sandbox_available or "SANDBOX_UNAVAILABLE" in lim_cats:
-            tier = "Tier 4"
+        if sandbox_available is None:
+            tier = "unknown"
+        elif not sandbox_available or "SANDBOX_UNAVAILABLE" in lim_cats:
+            tier = sandbox_tier if not sandbox_available and sandbox_tier else "Tier 4"
         elif "MISSING_TOOLCHAIN" in lim_cats or "UNSUPPORTED_OS_OR_ARCH" in lim_cats:
             tier = "Tier 3"
         elif "NO_NETWORK" in lim_cats or "BUILD_DEPENDENCY_UNAVAILABLE" in lim_cats:
@@ -362,10 +405,13 @@ class VerificationLedger:
         elif "MISSING_CREDENTIAL" in lim_cats or "MISSING_EXTERNAL_SERVICE" in lim_cats:
             tier = "Tier 2"
         else:
-            tier = "Tier 0"
+            tier = sandbox_tier or "Tier 0"
 
-        runtime_verified = bool(sandbox_available and (conformance_fresh or empirical_passed))
-        recommended_pr_draft = (not tlc_holds) or (not runtime_verified) or bool(empirical_failed)
+        tests_passed = any(r.purpose in ("unit_test", "integration_test", "smoke") for r in empirical_passed)
+        smoke_passed = any(r.purpose == "smoke" for r in empirical_passed)
+        runtime_verified = bool(sandbox_available and not empirical_failed and (not require_smoke or smoke_passed) and
+                                (conformance_fresh or (verdict == "not_run" and tests_passed)))
+        recommended_pr_draft = not (tlc_holds and conformance_fresh and runtime_verified) or bool(active_limitations) or unconfirmed
 
         return {
             "workspace_tree_hash": self.current_tree_hash,
@@ -373,8 +419,11 @@ class VerificationLedger:
             "verified_formally": tlc_holds,
             "tlc_state": tlc_summary.get("state", "not_checked"),
             "verified_by_conformance_oracle": conformance_fresh,
-            "conformance_verdict": conformance_run.get("verdict") if conformance_run else "not_run",
-            "verified_empirically": bool(empirical_passed) and not empirical_failed,
+            "tests_passed": any(r.purpose in ("unit_test", "integration_test") for r in empirical_passed)
+                            and not empirical_failed and not unconfirmed,
+            "conformance_verdict": verdict,
+            "verified_empirically": bool(empirical_passed) and not empirical_failed and not unconfirmed,
+            "unconfirmed_tests": unconfirmed,
             "empirical_passed_count": len(empirical_passed),
             "empirical_failed_count": len(empirical_failed),
             "stale_receipts_count": sum(1 for r in self.receipts if r.stale),

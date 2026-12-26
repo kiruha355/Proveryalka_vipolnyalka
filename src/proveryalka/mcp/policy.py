@@ -6,7 +6,7 @@ from typing import Literal
 
 
 V1_TOOLS = frozenset({"get_model", "check_behavior", "get_tests", "compare_with_code"})
-V2_TOOLS = frozenset({"list_models", "get_spec_bundle", "verify_conformance", "judge_diff"})
+V2_TOOLS = frozenset({"list_models", "create_model", "get_spec_bundle", "verify_conformance", "judge_diff"})
 TOOLS = V1_TOOLS | V2_TOOLS
 READ_ONLY_TOOLS = frozenset({"get_model", "get_tests", "list_models", "get_spec_bundle"})
 

@@ -1,11 +1,11 @@
-"""Pluggable SandboxProvider: локальный Docker (профильные slim-образы + 2-фазная сеть) и облачный интерфейс (Daytona/Modal)."""
+"""Docker-профили для изолированных проверок. Во время выполнения сеть отключена."""
 from __future__ import annotations
 
 import asyncio
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Protocol
 from uuid import uuid4
@@ -15,94 +15,31 @@ from ..processes import process_options, terminate
 
 CODING_LABEL = "proveryalka.coding.sandbox"
 SANDBOX_USER = "10001:10001"
-ALLOWED_BOOTSTRAP_HOSTS = (
-    "pypi.org",
-    "files.pythonhosted.org",
-    "registry.npmjs.org",
-    "proxy.golang.org",
-    "sum.golang.org",
-    "crates.io",
-    "static.crates.io",
-    "repo.maven.apache.org",
-)
 
 
 @dataclass(frozen=True)
 class StackProfile:
     stack: str
-    default_image: str
-    env_image_var: str
-    memory_mb: int
-    cpus: float
-    pids_limit: int
-    tmpfs_mb: int
-    test_hint: str
+    memory_mb: int = 1536
+    cpus: float = 1.5
+    pids_limit: int = 256
+    tmpfs_mb: int = 256
+
+    @property
+    def default_image(self) -> str:
+        return f"proveryalka-coding-{self.stack}:latest" if self.stack != "generic" else ""
 
     def image(self) -> str:
-        return os.getenv(self.env_image_var, "").strip() or self.default_image
+        return os.getenv(f"PROVERYALKA_SANDBOX_IMAGE_{self.stack.upper()}", "").strip() or self.default_image
 
 
-STACK_PROFILES: dict[str, StackProfile] = {
-    "python": StackProfile(
-        stack="python",
-        default_image="proveryalka-coding-python:latest",
-        env_image_var="PROVERYALKA_SANDBOX_IMAGE_PYTHON",
-        memory_mb=1536,
-        cpus=1.5,
-        pids_limit=256,
-        tmpfs_mb=256,
-        test_hint="pytest",
-    ),
-    "node": StackProfile(
-        stack="node",
-        default_image="proveryalka-coding-node:latest",
-        env_image_var="PROVERYALKA_SANDBOX_IMAGE_NODE",
-        memory_mb=2048,
-        cpus=1.5,
-        pids_limit=256,
-        tmpfs_mb=256,
-        test_hint="npm test",
-    ),
-    "go": StackProfile(
-        stack="go",
-        default_image="proveryalka-coding-go:latest",
-        env_image_var="PROVERYALKA_SANDBOX_IMAGE_GO",
-        memory_mb=2048,
-        cpus=2.0,
-        pids_limit=384,
-        tmpfs_mb=512,
-        test_hint="go test ./...",
-    ),
-    "java": StackProfile(
-        stack="java",
-        default_image="proveryalka-coding-java:latest",
-        env_image_var="PROVERYALKA_SANDBOX_IMAGE_JAVA",
-        memory_mb=3072,
-        cpus=2.0,
-        pids_limit=512,
-        tmpfs_mb=512,
-        test_hint="mvn test / ./gradlew test",
-    ),
-    "rust": StackProfile(
-        stack="rust",
-        default_image="proveryalka-coding-rust:latest",
-        env_image_var="PROVERYALKA_SANDBOX_IMAGE_RUST",
-        memory_mb=3072,
-        cpus=2.0,
-        pids_limit=512,
-        tmpfs_mb=512,
-        test_hint="cargo test",
-    ),
-    "generic": StackProfile(
-        stack="generic",
-        default_image="proveryalka-coding-python:latest",
-        env_image_var="PROVERYALKA_SANDBOX_IMAGE_GENERIC",
-        memory_mb=1536,
-        cpus=1.5,
-        pids_limit=256,
-        tmpfs_mb=256,
-        test_hint="pytest / sh",
-    ),
+STACK_PROFILES = {
+    "python": StackProfile("python"),
+    "node": StackProfile("node", memory_mb=2048),
+    "go": StackProfile("go", memory_mb=2048, cpus=2, pids_limit=384, tmpfs_mb=512),
+    "java": StackProfile("java", memory_mb=3072, cpus=2, pids_limit=512, tmpfs_mb=512),
+    "rust": StackProfile("rust", memory_mb=3072, cpus=2, pids_limit=512, tmpfs_mb=512),
+    "generic": StackProfile("generic"),
 }
 
 FALLBACK_OFFICIAL_IMAGES: dict[str, tuple[str, ...]] = {
@@ -111,24 +48,22 @@ FALLBACK_OFFICIAL_IMAGES: dict[str, tuple[str, ...]] = {
     "go": ("golang:1.23-alpine", "golang:1.22-alpine"),
     "java": ("eclipse-temurin:21-jdk-alpine", "maven:3.9-eclipse-temurin-21-alpine"),
     "rust": ("rust:1.83-slim", "rust:1.82-slim"),
-    "generic": ("python:3.12-slim", "python:3.14-slim"),
 }
 
 
 def detect_stack(files: Iterable[str], hint: str | None = None) -> str:
     """Определяет стек по явному hint пользователя или файлам репозитория."""
-    if hint:
-        low = hint.lower()
-        if any(k in low for k in ("python", "fastapi", "django", "flask", "pytest", "py")):
-            return "python"
-        if any(k in low for k in ("typescript", "javascript", "node", "react", "next", "express", "nestjs", "ts", "js")):
-            return "node"
-        if re.search(r"\bgo\b|golang|gin|fiber|echo", low):
-            return "go"
-        if any(k in low for k in ("java", "kotlin", "spring", "maven", "gradle")):
-            return "java"
-        if any(k in low for k in ("rust", "cargo", "axum", "actix")):
-            return "rust"
+    if hint and hint.strip():
+        for stack, names in (
+            ("python", "python|py|fastapi|django|flask|pytest"),
+            ("node", "typescript|javascript|node|react|next|express|nestjs|ts|js"),
+            ("go", "go|golang|gin|fiber|echo"),
+            ("java", "java|kotlin|spring|maven|gradle"),
+            ("rust", "rust|cargo|axum|actix"),
+        ):
+            if re.search(rf"\b(?:{names})\b", hint, re.I):
+                return stack
+        return "generic"
 
     names = [p.lower() for p in files]
     basenames = {p.rsplit("/", 1)[-1] for p in names}
@@ -136,13 +71,13 @@ def detect_stack(files: Iterable[str], hint: str | None = None) -> str:
         return "rust"
     if "go.mod" in basenames or any(p.endswith(".go") for p in names):
         return "go"
-    if "pom.xml" in basenames or "build.gradle" in basenames or "build.gradle.kts" in basenames or any(p.endswith(".java") for p in names):
+    if "pom.xml" in basenames or "build.gradle" in basenames or "build.gradle.kts" in basenames or any(p.endswith((".java", ".kt")) for p in names):
         return "java"
-    if "package.json" in basenames or any(p.endswith((".ts", ".tsx", ".mjs")) for p in names):
+    if "package.json" in basenames or any(p.endswith((".ts", ".tsx", ".mjs", ".js", ".cjs", ".mts", ".cts", ".jsx")) for p in names):
         return "node"
     if any(f in basenames for f in ("pyproject.toml", "requirements.txt", "setup.py")) or any(p.endswith(".py") for p in names):
         return "python"
-    return "python"
+    return "generic" if basenames else "python"
 
 
 @dataclass(frozen=True)
@@ -157,16 +92,7 @@ class SandboxCapabilities:
     reason: str | None = None
 
     def to_dict(self) -> dict:
-        return {
-            "backend": self.backend,
-            "available": self.available,
-            "tier": self.tier,
-            "stack": self.stack,
-            "image": self.image,
-            "network_mode": self.network_mode,
-            "bootstrap_allowed": self.bootstrap_allowed,
-            "reason": self.reason,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -188,8 +114,6 @@ class WorkspaceSandbox(Protocol):
     async def exec_command(self, command: str | list[str], *, timeout_seconds: float = 120.0) -> ExecResult: ...
 
     async def exec_stdio(self, command: list[str], *, stdin_data: bytes, timeout_seconds: float = 120.0) -> ExecResult: ...
-
-    async def bootstrap_dependencies(self, command: str, *, timeout_seconds: float = 180.0) -> ExecResult: ...
 
     async def close(self) -> None: ...
 
@@ -229,9 +153,6 @@ class UnavailableWorkspaceSandbox:
     async def exec_stdio(self, command: list[str], *, stdin_data: bytes, timeout_seconds: float = 120.0) -> ExecResult:
         return await self.exec_command(command, timeout_seconds=timeout_seconds)
 
-    async def bootstrap_dependencies(self, command: str, *, timeout_seconds: float = 180.0) -> ExecResult:
-        return await self.exec_command(command, timeout_seconds=timeout_seconds)
-
     async def close(self) -> None:
         return None
 
@@ -249,7 +170,6 @@ class LocalDockerWorkspace:
         workspace_dir: Path,
         spec_dir: Path | None,
         session_id: str,
-        allow_install: bool,
         output_limit: int = 512 * 1024,
     ):
         self.docker = docker_bin
@@ -259,7 +179,6 @@ class LocalDockerWorkspace:
         self.workspace_dir = Path(workspace_dir)
         self.spec_dir = Path(spec_dir) if spec_dir else None
         self.session_id = session_id
-        self.allow_install = allow_install
         self.output_limit = output_limit
         self.container_name = f"pv-coding-{session_id[:16]}-{uuid4().hex[:8]}"
         self._started = False
@@ -267,11 +186,11 @@ class LocalDockerWorkspace:
         self.capabilities = SandboxCapabilities(
             backend="docker",
             available=True,
-            tier="Tier 0" if allow_install else "Tier 1",
+            tier="Tier 1",
             stack=profile.stack,
             image=image,
             network_mode="none",
-            bootstrap_allowed=allow_install,
+            bootstrap_allowed=False,
         )
 
     async def _ensure_started(self) -> None:
@@ -293,6 +212,9 @@ class LocalDockerWorkspace:
                 "--pids-limit", str(self.profile.pids_limit),
                 "--ulimit", "nofile=2048:2048",
                 "--ulimit", "core=0",
+                # go test и go run исполняют временные бинарники из GOTMPDIR.
+                *(["--tmpfs", "/go-tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
+                   "--env", "GOTMPDIR=/go-tmp"] if self.profile.stack == "go" else []),
                 "--tmpfs", f"/tmp:rw,nosuid,nodev,size={self.profile.tmpfs_mb}m,mode=1777",
                 "--tmpfs", "/cache:rw,nosuid,nodev,size=512m,mode=1777",
                 "--env", "HOME=/tmp",
@@ -341,12 +263,16 @@ class LocalDockerWorkspace:
             )
 
         async def _feed_and_read():
-            if stdin_data is not None and proc.stdin is not None:
-                proc.stdin.write(stdin_data)
-                await proc.stdin.drain()
-                proc.stdin.close()
             out_task = asyncio.create_task(read_capped(proc.stdout, self.output_limit))
             err_task = asyncio.create_task(read_capped(proc.stderr, self.output_limit))
+            if stdin_data is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_data)
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    proc.stdin.close()
             rc = await proc.wait()
             (out_b, _), (err_b, _) = await asyncio.gather(out_task, err_task)
             return rc, out_b.decode("utf-8", "replace"), err_b.decode("utf-8", "replace")
@@ -377,42 +303,6 @@ class LocalDockerWorkspace:
     async def exec_stdio(self, command: list[str], *, stdin_data: bytes, timeout_seconds: float = 120.0) -> ExecResult:
         return await self._exec(list(command), stdin_data=stdin_data, timeout_seconds=timeout_seconds)
 
-    async def bootstrap_dependencies(self, command: str, *, timeout_seconds: float = 180.0) -> ExecResult:
-        """Фаза 1 (опциональная): короткий одноразовый контейнер без секретов для установки зависимостей."""
-        started = time.monotonic()
-        if not self.allow_install:
-            return ExecResult(
-                exit_code=126,
-                stdout="",
-                stderr="NO_NETWORK: PROVERYALKA_SANDBOX_ALLOW_INSTALL is disabled; dependency install skipped.",
-                duration_ms=0,
-            )
-        name = f"pv-boot-{self.session_id[:12]}-{uuid4().hex[:8]}"
-        cmd = [
-            self.docker, "run", "--rm", "--name", name,
-            "--label", f"{CODING_LABEL}={self.session_id}",
-            "--label", f"{OWNER_LABEL}={self.owner_id}",
-            "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true",
-            "--memory", f"{self.profile.memory_mb}m",
-            "--pids-limit", str(self.profile.pids_limit),
-            "--user", SANDBOX_USER,
-            "--mount", f"type=bind,source={self.workspace_dir.resolve()},target=/workspace",
-            "--workdir", "/workspace",
-            "--entrypoint", "",
-            "--env", "HOME=/tmp",
-            self.image,
-            "sh", "-c", command,
-        ]
-        try:
-            code, out, err = await run_tool(cmd, timeout=timeout_seconds)
-            return ExecResult(exit_code=code, stdout=out, stderr=err, duration_ms=int((time.monotonic() - started) * 1000))
-        except (SandboxUnavailable, asyncio.TimeoutError) as err:
-            return ExecResult(
-                exit_code=124, stdout="", stderr=str(err),
-                duration_ms=int((time.monotonic() - started) * 1000), timed_out=isinstance(err, asyncio.TimeoutError),
-            )
-
     async def close(self) -> None:
         if not self._started:
             return
@@ -428,17 +318,15 @@ class LocalDockerSandboxProvider:
 
     name = "docker"
 
-    def __init__(self, *, docker_bin: str | None = None, allow_install: bool | None = None):
+    def __init__(self, *, docker_bin: str | None = None):
         self.docker = docker_bin or os.getenv("PROVERYALKA_DOCKER_BIN", "docker")
-        self.allow_install = (
-            allow_install if allow_install is not None
-            else os.getenv("PROVERYALKA_SANDBOX_ALLOW_INSTALL", "0") == "1"
-        )
         self.owner_id = uuid4().hex
 
     async def _resolve_image(self, profile: StackProfile) -> str | None:
+        if not profile.image():
+            return None
         candidates = [profile.image()]
-        if profile.stack in ("python", "generic"):
+        if profile.stack == "python":
             try:
                 from ..codegen.settings import CodegenSettings
                 codegen_img = CodegenSettings.from_env().image
@@ -470,22 +358,26 @@ class LocalDockerSandboxProvider:
                 image=None, network_mode="none", bootstrap_allowed=False,
                 reason=f"Docker daemon unavailable: {(err or out).strip()[:240]}",
             )
-        image = await self._resolve_image(profile)
+        try:
+            image = await self._resolve_image(profile)
+        except (SandboxUnavailable, asyncio.TimeoutError) as err:
+            return SandboxCapabilities(self.name, False, "Tier 4", profile.stack, None, "none", False, str(err))
         if not image:
-            fallback_hint = (FALLBACK_OFFICIAL_IMAGES.get(profile.stack) or ("",))[0]
+            reason = (f"Соберите образ командой python -m proveryalka.coding {profile.stack}"
+                      if profile.stack != "generic" else "Для выбранного стека нет готового профиля. Укажите PROVERYALKA_SANDBOX_IMAGE_GENERIC.")
             return SandboxCapabilities(
                 backend=self.name, available=False, tier="Tier 3", stack=profile.stack,
-                image=profile.image(), network_mode="none", bootstrap_allowed=self.allow_install,
-                reason=f"Stack image {profile.image()} (or {fallback_hint}) is not present locally; build/pull lazily.",
+                image=profile.image(), network_mode="none", bootstrap_allowed=False,
+                reason=reason,
             )
         return SandboxCapabilities(
             backend=self.name,
             available=True,
-            tier="Tier 0" if self.allow_install else "Tier 1",
+            tier="Tier 1",
             stack=profile.stack,
             image=image,
             network_mode="none",
-            bootstrap_allowed=self.allow_install,
+            bootstrap_allowed=False,
         )
 
     async def open_workspace(
@@ -508,61 +400,11 @@ class LocalDockerSandboxProvider:
             workspace_dir=workspace_dir,
             spec_dir=spec_dir,
             session_id=session_id,
-            allow_install=self.allow_install,
         )
-
-
-class CloudSandboxProvider:
-    """Интерфейс облачного BYK-бэкенда (Daytona / Modal) с честной деградацией при отсутствии ключей."""
-
-    def __init__(self, backend: str = "daytona"):
-        if backend not in ("daytona", "modal"):
-            raise ValueError(f"Unsupported cloud sandbox backend: {backend}")
-        self.name = backend
-
-    def _configured(self) -> tuple[bool, str | None]:
-        if self.name == "daytona":
-            if os.getenv("DAYTONA_API_KEY", "").strip():
-                return True, None
-            return False, "DAYTONA_API_KEY is not configured; set BYK Daytona key or switch to local Docker."
-        if os.getenv("MODAL_TOKEN_ID", "").strip() and os.getenv("MODAL_TOKEN_SECRET", "").strip():
-            return True, None
-        return False, "MODAL_TOKEN_ID / MODAL_TOKEN_SECRET are not configured; set BYK Modal credentials or switch to local Docker."
-
-    async def probe(self, stack: str) -> SandboxCapabilities:
-        profile = STACK_PROFILES.get(stack, STACK_PROFILES["generic"])
-        ok, reason = self._configured()
-        if not ok:
-            fallback_img = (FALLBACK_OFFICIAL_IMAGES.get(profile.stack) or (None,))[0]
-            return SandboxCapabilities(
-                backend=self.name, available=False, tier="Tier 4", stack=profile.stack,
-                image=fallback_img, network_mode="none",
-                bootstrap_allowed=False, reason=reason,
-            )
-        fallback_img = (FALLBACK_OFFICIAL_IMAGES.get(profile.stack) or (None,))[0]
-        return SandboxCapabilities(
-            backend=self.name, available=False, tier="Tier 4", stack=profile.stack,
-            image=fallback_img, network_mode="none",
-            bootstrap_allowed=True,
-            reason=f"Cloud provider '{self.name}' SDK adapter is configured as interface-only in Stage 2; enable adapter SDK or use docker.",
-        )
-
-    async def open_workspace(
-        self,
-        *,
-        workspace_dir: Path,
-        spec_dir: Path | None,
-        stack: str,
-        session_id: str,
-    ) -> WorkspaceSandbox:
-        caps = await self.probe(stack)
-        return UnavailableWorkspaceSandbox(workspace_dir, spec_dir, caps)
 
 
 def create_sandbox_provider(backend: str | None = None) -> SandboxProvider:
     chosen = (backend or os.getenv("PROVERYALKA_SANDBOX_BACKEND", "docker")).strip().lower() or "docker"
     if chosen == "docker":
         return LocalDockerSandboxProvider()
-    if chosen in ("daytona", "modal"):
-        return CloudSandboxProvider(chosen)
     raise ValueError(f"Unknown sandbox backend: {chosen}")

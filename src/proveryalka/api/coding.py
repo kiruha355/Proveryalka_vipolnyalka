@@ -3,15 +3,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import PurePath
 from typing import Optional
 
-from fastapi import APIRouter, Header, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Header, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import Field, SecretStr, StrictBool, StrictInt, StrictStr, field_validator
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
 
-from ..coding.runner import BYKModelConfig
+from ..coding.runner import BYKModelConfig, CodingAttachment
 from ..coding.service import TERMINAL_TURN, CodingService
 from ..contracts import Contract, ErrorResponse
+from ..images.ingest import FORMATS, ingest_image
+from ..services import ServiceError
+from ..sources.documents import extract_document
+
+MAX_ATTACHMENTS = 8
 
 
 class CodingSessionCreate(Contract):
@@ -92,16 +101,26 @@ def create_coding_router(coding: CodingService) -> APIRouter:
         )
 
     @router.get("/api/sessions/{session_id}/coding-sessions", responses=errors)
-    def list_coding_sessions(session_id: str):
-        return {"coding_sessions": coding.list_sessions(session_id)}
+    def list_coding_sessions(session_id: str, summary: bool = False):
+        return {"coding_sessions": coding.list_sessions(session_id, summary=summary)}
 
     @router.get("/api/coding-sessions/{coding_session_id}", responses=errors)
     def get_coding_session(coding_session_id: str):
         return coding.get_session(coding_session_id)
 
+    @router.get("/api/coding-sessions/{coding_session_id}/project.zip", response_class=Response, responses=errors)
+    def download_project(coding_session_id: str, expected_tree: Optional[str] = None):
+        return Response(coding.project_zip(coding_session_id, expected_tree=expected_tree), media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="project.zip"', "Cache-Control": "no-store",
+        })
+
     @router.get("/api/coding-sessions/{coding_session_id}/diff", responses=errors)
     def get_coding_diff(coding_session_id: str):
         return coding.get_diff(coding_session_id)
+
+    @router.get("/api/coding-sessions/{coding_session_id}/files", responses=errors)
+    def list_coding_files(coding_session_id: str):
+        return coding.list_workspace_files(coding_session_id)
 
     @router.get("/api/coding-sessions/{coding_session_id}/files/{path:path}", responses=errors)
     def get_coding_file(coding_session_id: str, path: str):
@@ -115,6 +134,65 @@ def create_coding_router(coding: CodingService) -> APIRouter:
             llm_config=body.llm_config,
             max_steps=body.max_steps,
             timeout_seconds=body.timeout_seconds,
+        )
+
+    @router.post("/api/coding-sessions/{coding_session_id}/turns-with-files", status_code=202,
+        responses={**errors, **{c: {"model": ErrorResponse} for c in (411, 413, 415)}},
+        openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+            "type": "object", "required": ["message", "files"], "additionalProperties": False,
+            "properties": {
+                "message": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "max_steps": {"type": "integer", "minimum": 4, "maximum": 80},
+                "files": {"type": "array", "minItems": 1, "maxItems": MAX_ATTACHMENTS,
+                          "items": {"type": "string", "format": "binary"}},
+            },
+        }}}}})
+    async def start_with_files(coding_session_id: str, request: Request):
+        # A regular /documents upload would also attach the file to the next requirements message.
+        # Decode the entire selection before creating a turn. No files enter the project or chat.
+        settings = request.app.state.settings
+        limits = request.app.state.images.limits
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            raise ServiceError(411, "LENGTH_REQUIRED", "Для загрузки нужен Content-Length.")
+        if int(length) > settings.max_document_bytes + limits.max_bytes + 128 * 1024:
+            raise ServiceError(413, "DOCUMENT_TOO_LARGE", "Общий размер вложений превышает лимит.")
+        try:
+            async with request.form(max_files=MAX_ATTACHMENTS, max_fields=2) as form:
+                message, steps = form.get("message"), form.get("max_steps", "30")
+                files = form.getlist("files")
+                if (set(form) - {"message", "max_steps", "files"} or not files
+                        or len(form.getlist("message")) != 1
+                        or not isinstance(message, str) or not message.strip() or len(message) > 20_000
+                        or not isinstance(steps, str) or not steps.isdecimal() or len(steps) > 2
+                        or not 4 <= int(steps) <= 80 or not all(isinstance(f, UploadFile) for f in files)):
+                    raise ServiceError(422, "INVALID_REQUEST", "Нужны текст задачи и вложения.")
+                attachments = []
+                chars, image_bytes = 0, 0
+                for file in files:
+                    if PurePath(file.filename or "").suffix.lower() in FORMATS:
+                        if os.getenv("PROVERYALKA_OPENAI_VISION") != "1":
+                            raise ServiceError(422, "PROVIDER_IMAGE_UNSUPPORTED", "Поддержка изображений не включена.")
+                        meta, png = await asyncio.to_thread(
+                            ingest_image, file.filename, await file.read(limits.max_bytes + 1), file.content_type, limits,
+                        )
+                        image_bytes += len(png)
+                        if image_bytes > limits.max_canonical_bytes:
+                            raise ServiceError(413, "IMAGE_TOO_LARGE", "Уменьшите суммарный размер изображений.")
+                        attachments.append(CodingAttachment(meta["filename"], png))
+                    else:
+                        text, meta = await asyncio.to_thread(
+                            extract_document, file.filename, await file.read(settings.max_document_bytes + 1),
+                            settings.max_document_bytes, settings.max_input_chars,
+                        )
+                        chars += len(text)
+                        if chars > settings.max_input_chars:
+                            raise ServiceError(422, "INPUT_LIMIT", "Уменьшите суммарный объём текста документов.")
+                        attachments.append(CodingAttachment(meta["filename"], text, meta["skipped"]))
+        except HTTPException as error:
+            raise ServiceError(422, "INVALID_REQUEST", "Не удалось прочитать вложения.") from error
+        return coding.start_turn(
+            coding_session_id, user_message=message, max_steps=int(steps), attachments=tuple(attachments),
         )
 
     @router.post("/api/coding-sessions/{coding_session_id}/turns/{turn_id}/cancel", status_code=202, responses=errors)

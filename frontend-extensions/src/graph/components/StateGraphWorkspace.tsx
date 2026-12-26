@@ -750,7 +750,7 @@ export function StateGraphWorkspace({
         className,
       )}
     >
-      <div className="pv-toolbar" role="toolbar" aria-label="Диаграмма">
+      <div className="pv-toolbar" role="toolbar" aria-label="Граф">
         {showVersionPicker && (
           <label className="pv-select">
             <span className="pv-visually-hidden">Версия модели</span>

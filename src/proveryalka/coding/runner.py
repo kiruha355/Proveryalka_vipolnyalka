@@ -3,18 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import os
-import ssl
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Protocol
-from urllib.parse import urlsplit
 
 from agents import ModelSettings, OpenAIChatCompletionsModel, OpenAIResponsesModel
 from dotenv import load_dotenv
-from openai import AsyncOpenAI, DefaultAsyncHttpx2Client
-from openai.types.shared import Reasoning
 from pydantic import Field, SecretStr, StrictInt, StrictStr
 
+from ..agent.llm_config import model_reasoning, openai_client
 from ..contracts import Contract
 from ..services import ServiceError
 from .ledger import VerificationLedger
@@ -32,32 +29,19 @@ class BYKModelConfig(Contract):
     max_tokens: StrictInt | None = Field(default=None, ge=256, le=65536)
 
 
-def _normalize_reasoning(base_url: str, model_name: str, effort: str | None) -> Reasoning | None:
-    if not effort:
-        return None
-    host = urlsplit(base_url).hostname
-    if host == "api-ai.mai.ru" and "deepseek-v4.1" in model_name.lower() and effort in ("medium", "minimal"):
-        effort = "low"
-    return Reasoning(effort=effort)
-
-
 def build_byk_model(config: BYKModelConfig | None = None):
     """Создаёт (agents.Model, ModelSettings, AsyncOpenAI, label) без сохранения ключа на диск."""
     load_dotenv(Path(__file__).resolve().parents[3] / ".env")
     cfg = config or BYKModelConfig()
 
-    if cfg.provider == "openai_compatible":
-        base_url = (cfg.base_url or os.getenv("OPENAI_BASE_URL", "")).strip()
-        api_key = cfg.api_key.get_secret_value().strip() if cfg.api_key else os.getenv("OPENAI_API_KEY", "").strip()
-        model_name = (cfg.model or os.getenv("OPENAI_MODEL", "deepseek-v4.1-flash")).strip()
-        api_mode = cfg.api_mode
-        effort = cfg.reasoning_effort
-    else:
-        base_url = (cfg.base_url or os.getenv("OPENAI_BASE_URL", "")).strip()
-        api_key = (cfg.api_key.get_secret_value().strip() if cfg.api_key else "") or os.getenv("OPENAI_API_KEY", "").strip()
-        model_name = (cfg.model or os.getenv("OPENAI_MODEL", "deepseek-v4.1-flash")).strip()
-        api_mode = cfg.api_mode or os.getenv("PROVERYALKA_CODING_API_MODE", "responses").strip() or "responses"
-        effort = cfg.reasoning_effort or os.getenv("OPENAI_REASONING_EFFORT", "").strip() or None
+    base_url = (cfg.base_url or os.getenv("OPENAI_BASE_URL", "")).strip()
+    api_key = (cfg.api_key.get_secret_value() if cfg.api_key else os.getenv("OPENAI_API_KEY", "")).strip()
+    model_name = (cfg.model or os.getenv("OPENAI_MODEL", "deepseek-v4.1-flash")).strip()
+    api_mode, effort = cfg.api_mode, cfg.reasoning_effort
+    if cfg.provider == "default_env":
+        if "api_mode" not in cfg.model_fields_set:
+            api_mode = os.getenv("PROVERYALKA_CODING_API_MODE", "").strip() or api_mode
+        effort = effort or os.getenv("OPENAI_REASONING_EFFORT", "").strip()
 
     if not base_url or not api_key:
         raise ServiceError(
@@ -66,33 +50,14 @@ def build_byk_model(config: BYKModelConfig | None = None):
             "Не заданы OPENAI_BASE_URL / OPENAI_API_KEY или BYK-настройки модели.",
         )
 
-    ca_bundle = os.getenv("PROVERYALKA_CA_BUNDLE") or os.getenv("SSL_CERT_FILE")
-    if ca_bundle and Path(ca_bundle).is_file():
-        verify_ssl: bool | ssl.SSLContext = ssl.create_default_context(cafile=ca_bundle)
-    else:
-        verify_ssl = urlsplit(base_url).hostname != "api-ai.mai.ru"
-
-    client = AsyncOpenAI(
-        base_url=base_url,
-        api_key=api_key,
-        timeout=180.0,
-        max_retries=1,
-        http_client=DefaultAsyncHttpx2Client(verify=verify_ssl),
+    client = openai_client(base_url, api_key)
+    chat = api_mode == "chat_completions"
+    model_class = OpenAIChatCompletionsModel if chat else OpenAIResponsesModel
+    model = model_class(model=model_name, openai_client=client)
+    settings = ModelSettings(
+        max_tokens=cfg.max_tokens,
+        reasoning=None if chat else model_reasoning(base_url, model_name, effort),
     )
-
-    if api_mode == "chat_completions":
-        model = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
-        settings = ModelSettings(max_tokens=cfg.max_tokens) if cfg.max_tokens is not None else ModelSettings()
-    else:
-        model = OpenAIResponsesModel(model=model_name, openai_client=client)
-        r = _normalize_reasoning(base_url, model_name, effort)
-        kwargs: dict[str, Any] = {}
-        if r is not None:
-            kwargs["reasoning"] = r
-        if cfg.max_tokens is not None:
-            kwargs["max_tokens"] = cfg.max_tokens
-        settings = ModelSettings(**kwargs)
-
     return model, settings, client, f"{api_mode}:{model_name}"
 
 
@@ -100,6 +65,21 @@ def build_byk_model(config: BYKModelConfig | None = None):
 class CodingEvent:
     event_type: str
     data: dict[str, Any]
+
+
+@dataclass
+class CodingAttachment:
+    """Decoded for one turn, including its repair. Only the label is saved in history."""
+    filename: str
+    content: str | bytes = field(repr=False)  # Extracted document text or canonical PNG.
+    skipped: list[dict[str, str]] = field(default_factory=list)
+
+    def summary(self):
+        return {
+            "filename": self.filename,
+            "kind": "image" if isinstance(self.content, bytes) else "document",
+            **({"skipped": self.skipped} if self.skipped else {}),
+        }
 
 
 @dataclass
@@ -113,6 +93,9 @@ class CodingTurnRequest:
     llm_config: BYKModelConfig | None = None
     max_steps: int = 30
     timeout_seconds: float = 480.0
+    attachments: tuple[CodingAttachment, ...] = ()
+    repository_findings: list[dict[str, Any]] = field(default_factory=list)
+    feedback: str = ""
 
 
 @dataclass
@@ -125,6 +108,25 @@ class CodingTurnResult:
 
 
 EventCallback = Callable[[CodingEvent], Awaitable[None]]
+
+
+async def run_until_stopped(operation, stop: asyncio.Event, timeout: float):
+    """Wait for the coder or Judge and finish cancellation before releasing the workspace."""
+    task = asyncio.create_task(operation)
+    cancelled = asyncio.create_task(stop.wait())
+    try:
+        done, _ = await asyncio.wait(
+            (task, cancelled), timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+        )
+        if stop.is_set():
+            raise asyncio.CancelledError
+        if task not in done:
+            raise asyncio.TimeoutError
+        return await task
+    finally:
+        cancelled.cancel()
+        task.cancel()
+        await asyncio.gather(task, cancelled, return_exceptions=True)
 
 
 class CodingRunner(Protocol):

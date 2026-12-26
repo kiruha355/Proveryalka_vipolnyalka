@@ -6,7 +6,7 @@ export interface ReviewFinding {
   text: string;
   element_id: string | null;
   source_ref: SourceRef;
-  location: { path: string; start_line: number; end_line: number } | null;
+  location: { path: string; start_line: number; end_line: number; snapshot_id?: string; commit_sha?: string } | null;
 }
 
 export interface ModelReview {
@@ -16,6 +16,8 @@ export interface ModelReview {
   mode: "review" | "impact";
   feature: string | null;
   source_id: string | null;
+  snapshot_id?: string | null;
+  commit_sha?: string | null;
   summary: string;
   findings: ReviewFinding[];
 }
@@ -30,6 +32,8 @@ type Request = (method: string, path: string, options?: { body?: unknown; key?: 
 
 const isReview = (value: unknown): value is ModelReview =>
   isObject(value) && typeof value.id === "string" && typeof value.version_id === "string" && typeof value.summary === "string"
+  && (value.snapshot_id == null || typeof value.snapshot_id === "string")
+  && (value.commit_sha == null || typeof value.commit_sha === "string")
   && (value.mode === "review" || value.mode === "impact")
   && Array.isArray(value.findings) && value.findings.every((item) => isObject(item) && typeof item.text === "string" && isObject(item.source_ref));
 

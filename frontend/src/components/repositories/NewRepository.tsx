@@ -38,12 +38,12 @@ export function NewRepository({ api, repositories, connections, disabled, onImpo
   }
 
   return <>
-    <button type="button" className="icon-button" disabled={disabled} onClick={() => setOpen(true)}
+    <button type="button" className="button button--ghost project-button" disabled={disabled} onClick={() => setOpen(true)}
       aria-label="Подключить репозиторий" title="Подключить репозиторий">
-      <Branch /><span>Репозиторий</span>
+      <Branch size={18} />Подключить репозиторий
     </button>
     {open && <RepositoryDialog title="Подключить репозиторий" onClose={() => setOpen(false)} busy={busy}>
-      <RepositoryImport connections={connections} submit={submit} onBusy={setBusy} />
+      <RepositoryImport branches={repositories.branches} connections={connections} submit={submit} onBusy={setBusy} />
     </RepositoryDialog>}
   </>;
 }

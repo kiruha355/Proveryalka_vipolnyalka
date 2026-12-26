@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 from .dto import (
     CheckBehavior,
     CompareWithCode,
+    CreateModelV2,
     GetModel,
     GetSpecBundleV2,
     GetTests,
@@ -27,6 +28,7 @@ from .policy import READ_ONLY_TOOLS, LocalAccessPolicy
 from .service import MCPService
 
 SCHEMAS = {
+    "create_model": CreateModelV2,
     "get_model": GetModel,
     "check_behavior": CheckBehavior,
     "get_tests": GetTests,
@@ -37,6 +39,8 @@ SCHEMAS = {
     "judge_diff": JudgeDiffV2,
 }
 DESCRIPTIONS = {
+    "create_model": "Store the finite behavior model you built from user requirements as an unapproved draft. "
+                    "Returns model_ref for check_behavior. Use parent for a new revision.",
     "get_model": "Read an explicit immutable model version; approval is reported without changing it.",
     "check_behavior": "Run the existing TLC service for an immutable model reference. Technical statuses stay inconclusive.",
     "get_tests": "Read actual tests of a stored generation pinned by model reference and code_hash; never generates tests implicitly.",
@@ -186,9 +190,12 @@ class MCPIntegration:
             else:
                 try:
                     request = SCHEMAS[params.name].model_validate(params.arguments or {})
-                except ValidationError:
+                except ValidationError as exc:
                     # Do not reflect untrusted inputs, source text or potential credentials in errors.
-                    result = self.service.result(None, "error", error={"code": "INVALID_ARGUMENTS", "message": "Arguments do not match tool schema"})
+                    error = {"code": "INVALID_ARGUMENTS", "message": "Arguments do not match tool schema"}
+                    if params.name == "create_model":
+                        error["fields"] = [{"path": e["loc"], "type": e["type"]} for e in exc.errors()[:5]]
+                    result = self.service.result(None, "error", error=error)
                 else:
                     result = await self.service.call(params.name, request)
             return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],

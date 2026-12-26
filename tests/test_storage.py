@@ -166,7 +166,7 @@ def test_parallel_pop_does_not_return_same_item_twice(store):
 
 def test_initialize_applies_codegen_and_source_migrations(store):
     with store.transaction() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 16
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"codegen_generations", "codegen_files", "codegen_test_runs", "codegen_candidate_comparisons"} <= tables
     assert {"image_sources", "image_analyses", "repository_snapshots", "repository_files", "repository_source_contexts"} <= tables
@@ -176,11 +176,11 @@ def test_initialize_applies_codegen_and_source_migrations(store):
 
 def test_migration_refuses_future_schema_without_modifying_it(store):
     with store.transaction(write=True) as connection:
-        connection.execute("PRAGMA user_version=16")
+        connection.execute("PRAGMA user_version=17")
     with pytest.raises(RuntimeError, match="newer"):
         store.initialize()
     with store.transaction() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 17
 
 
 @pytest.mark.parametrize("legacy", ["012_candidate_comparisons.sql", "013_analysis_context.sql"])
@@ -199,7 +199,7 @@ def test_split_migration_versions_upgrade_existing_databases(tmp_path, legacy):
     store.initialize()
     assert store.get_session("legacy")["id"] == "legacy"
     with store.transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 16
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert {"users", "version_reviews", "codegen_candidate_comparisons"} <= {
             row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")

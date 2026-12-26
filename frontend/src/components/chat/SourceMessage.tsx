@@ -2,8 +2,6 @@ import type { ReactNode } from "react";
 import type { DocumentSource } from "../../api/types";
 import { repositoryCommit } from "../repositories/RepositoryCitation";
 
-const LONG = 1500;
-
 /** A material the user sent: its name in the timeline, the text the agent received on demand. */
 export function SourceMessage({ text, document }: { text: string; document?: DocumentSource }): ReactNode {
   const commit = repositoryCommit(text);
@@ -25,9 +23,11 @@ export function SourceMessage({ text, document }: { text: string; document?: Doc
       <details className="source-message"><summary>Текст файла</summary><div>{text}</div></details>
     </>;
   }
-  if (text.length <= LONG) return text;
+  if (text.length <= 300) return text;
+  const start = text.slice(0, 142);
+  const excerpt = start.match(/^.{36,}[.!?](?=\s)/)?.[0] ?? start.replace(/\s+\S*$/, "").trimEnd() + "…";
   return <>
-    <span>{text.slice(0, 400).trimEnd()}…</span>
-    <details className="source-message"><summary>Весь текст</summary><div>{text}</div></details>
+    <span className="source-message__excerpt">{excerpt}</span>
+    <details className="source-message"><summary>Весь текст</summary><div className="msg__text">{text}</div></details>
   </>;
 }

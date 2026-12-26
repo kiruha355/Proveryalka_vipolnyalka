@@ -13,7 +13,7 @@ from ...services import ServiceError
 from .index import file_lines
 
 
-CODE = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".cs", ".rb", ".php", ".swift", ".c", ".cpp", ".sql", ".tla"}
+CODE = {".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".rb", ".php", ".swift", ".c", ".cpp", ".sql", ".tla"}
 DOCS = {".md", ".rst", ".txt"}
 BEHAVIOR_WORDS = {"state", "status", "transition", "workflow", "lifecycle", "fsm"}
 ANCILLARY = {"test", "tests", "conftest", "migration", "migrations", "alembic", "generated", "fixture", "fixtures", "setup", "noxfile", "tox", "github", "changelog"}

@@ -1,9 +1,11 @@
 """Регрессионные и интеграционные тесты WS3 + WS4: VerificationLedger, CodingService, CodeJudge (anti-cheat + Tier 4)."""
 from __future__ import annotations
 
+import io
+import shutil
 import sys
+import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 
 from agents import ModelSettings
 from agents.items import ModelResponse
@@ -13,12 +15,17 @@ from fastapi.testclient import TestClient
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
 from proveryalka.api.app import create_app
-from proveryalka.coding.ledger import VerificationLedger, compute_tree_hash
+from proveryalka.coding.ledger import (
+    VerificationLedger, compute_tree_hash, diff_files, file_hashes, publication_changes,
+)
 from proveryalka.coding.runner import CodingEvent, CodingTurnResult
 from proveryalka.coding.sandbox import SandboxCapabilities, UnavailableWorkspaceSandbox, detect_stack
 from proveryalka.config import Settings
 from proveryalka.judge.contracts import AntiCheatAudit, AntiCheatItem, JudgeLLMOutput
+from proveryalka.judge.service import run_static_anti_cheat_checks
+from proveryalka.sources.repositories import RepositoryService
 from proveryalka.specs import CONFORMANCE_PROTOCOL
+from test_repositories import GitFixture, REMOTE
 from test_codegen_api import HOLDS, FakeChecker, add_version, complete_check
 from test_ws2_spec_bundle_mcp_pr import LocalSubprocessSandbox
 
@@ -97,6 +104,138 @@ def test_verification_ledger_staleness_and_zero_tests(tmp_path):
         sandbox_profile="docker:python", workspace_tree_hash=h2,
     )
     assert r2.verification_status == "zero_tests_executed"
+
+
+def test_repository_needs_a_successful_launch_on_the_tested_code():
+    ledger = VerificationLedger("tree")
+
+    def summary():
+        return ledger.summary(tlc_summary={"state": "holds"}, sandbox_available=True, require_smoke=True,
+                              conformance_run={"verdict": "matches", "workspace_tree_hash": ledger.current_tree_hash})
+
+    def record(purpose, command, status, output):
+        ledger.record_command(command=command, purpose=purpose, exit_code=status, duration_ms=10,
+                              stdout=output, stderr="", network_mode="none", sandbox_profile="python",
+                              workspace_tree_hash=ledger.current_tree_hash)
+
+    record("unit_test", "python tests.py", 0, "Ran 20 tests in 0.020s\n\nOK")
+    assert summary()["tests_passed"] and not summary()["runtime_verified"]
+    record("smoke", "python app.py", 1, "ImportError")
+    assert summary()["recommended_pr_draft"]
+    record("smoke", "python app.py", 0, "red")
+    assert summary()["runtime_verified"] and not summary()["recommended_pr_draft"]
+    ledger.mark_tree_changed("updated")
+    record("unit_test", "python tests.py", 0, "Ran 21 tests in 0.010s\n\nOK")
+    assert not summary()["runtime_verified"] and summary()["recommended_pr_draft"]
+
+
+def test_import_node_project_and_export_its_sources(tmp_path):
+    repo = GitFixture(tmp_path / "git")
+    files = {"package.json": "{}", "src/app.mjs": "export const x = 1", "test/app.test.mjs": "import '../src/app.mjs'"}
+    for path, content in files.items():
+        repo.write(path, content)
+    commit = repo.commit()
+    app = create_app(Settings(database_path=tmp_path / "db", artifacts_path=tmp_path / "artifacts"))
+    with TestClient(app) as client:
+        store = app.state.coding.store
+        session, model, _ = add_version(store)
+        snapshot = RepositoryService(store, transport=repo).import_snapshot(session["id"], {"remote_url": REMOTE}, "import")
+        url = f"/api/sessions/{session['id']}/coding-sessions"
+        response = client.post(url, json={"model_id": model["id"], "version_number": 1, "snapshot_id": snapshot["id"]})
+        assert response.status_code == 201
+        view = response.json()
+        assert view["base_commit_sha"] == commit and view["sandbox_profile"] == "node"
+        cid = view["coding_session_id"]
+        with zipfile.ZipFile(io.BytesIO(client.get(f"/api/coding-sessions/{cid}/project.zip").content)) as project:
+            assert {name: project.read(name).decode() for name in project.namelist()} == files
+        assert client.get(url + "?summary=true").json()["coding_sessions"][0]["total_changed"] == 0
+        base = f"/api/coding-sessions/{cid}"
+        initial = client.get(f"{base}/files").json()
+        assert view["workspace_file_count"] == len(initial["files"]) == len(files)
+        workspace = app.state.coding.workspaces_root / cid / "workspace"
+        (workspace / "src/app.mjs").write_bytes(b"export const x = 2\r\n")
+        (workspace / "asset.bin").write_bytes(b"\0\xff")
+        index = client.get(f"{base}/files").json()
+        changes = {f["path"]: f["change"] for f in index["files"] if f["change"]}
+        assert changes == {"src/app.mjs": "updated", "asset.bin": "created"}
+        assert client.get(f"{base}/files/asset.bin").json()["content"] is None
+        assert client.get(f"{base}/files/src/app.mjs").json()["content"] == "export const x = 2\r\n"
+        assert client.get(f"{base}/project.zip", params={"expected_tree": initial["workspace_tree_hash"]}).status_code == 409
+        current = client.get(f"{base}/project.zip", params={"expected_tree": index["workspace_tree_hash"]})
+        with zipfile.ZipFile(io.BytesIO(current.content)) as archive:
+            assert {f["path"]: f["sha256"] for f in index["files"]} == file_hashes({p: archive.read(p) for p in archive.namelist()})
+        assert client.delete(f"/api/sessions/{session['id']}").status_code == 204
+        assert not (app.state.coding.workspaces_root / cid).exists()
+
+
+def test_copied_project_reads_its_own_workspace(tmp_path):
+    source = tmp_path / "source"
+    copy = tmp_path / "copy"
+    source.mkdir()
+    app = create_app(Settings(database_path=source / "db", artifacts_path=source / "artifacts"))
+    with TestClient(app) as client:
+        session, model, _ = add_version(app.state.coding.store)
+        url = f"/api/sessions/{session['id']}/coding-sessions"
+        cid = client.post(url, json={"model_id": model["id"], "version_number": 1}).json()["coding_session_id"]
+        path = Path("artifacts", "coding_workspaces", cid, "workspace", "app.py")
+        (source / path).write_text("original")
+    shutil.copytree(source, copy)
+    (copy / path).write_text("copy")
+    restored = create_app(Settings(database_path=copy / "db", artifacts_path=copy / "artifacts"))
+    with TestClient(restored) as client:
+        base = f"/api/coding-sessions/{cid}"
+        assert client.get(f"{base}/files/app.py").json()["content"] == "copy"
+        assert client.get(url).json()["coding_sessions"][0]["workspace_tree_hash"] == compute_tree_hash((copy / path).parent)
+        with zipfile.ZipFile(io.BytesIO(client.get(f"{base}/project.zip").content)) as archive:
+            assert archive.read("app.py") == b"copy"
+
+
+def test_unittest_stderr_confirms_only_executed_tests():
+    ledger = VerificationLedger("tree")
+    for output, status, passed in (
+        ("Ran 30 tests in 0.077s\n\nOK", "verified_empirically", 30),
+        ("Ran 0 tests in 0.000s\n\nOK", "zero_tests_executed", 0),
+        ("Ran 2 tests in 0.001s\n\nOK (skipped=1, expected failures=1)", "zero_tests_executed", 0),
+        ("Ran 3 tests in 0.010s\n\nFAILED (failures=1, errors=1)", "failed", 1),
+        ("Ran 1 test in 0.010s\n\nFAILED (unexpected successes=1)", "failed", 0),
+        ("OK", "unconfirmed", None),
+    ):
+        receipt = ledger.record_command(command="python -m unittest discover -v", purpose="unit_test",
+                                        stdout="", stderr=output, duration_ms=1, exit_code=0, network_mode="none",
+                                        sandbox_profile="python", workspace_tree_hash="tree")
+        assert receipt.verification_status == status
+        assert (receipt.parsed_tests or {}).get("passed") == passed
+
+
+def test_no_green_status_for_empty_node_suite_or_mismatch():
+    ledger = VerificationLedger("tree")
+    for purpose, output, status in (
+        ("inspect", "src\n", "inspected"),
+        ("unit_test", "# tests 0\n# pass 0\n# fail 0\n", "zero_tests_executed"),
+        ("unit_test", "ℹ tests 1\nℹ pass 1\nℹ fail 0\n", "verified_empirically"),
+    ):
+        receipt = ledger.record_command(command="node --test" if purpose == "unit_test" else "ls", purpose=purpose,
+                                        stdout=output, stderr="", duration_ms=1, exit_code=0, network_mode="none",
+                                        sandbox_profile="node", workspace_tree_hash="tree")
+        assert receipt.verification_status == status
+    summary = ledger.summary(tlc_summary={"state": "holds"}, sandbox_available=True,
+                             conformance_run={"verdict": "mismatch", "workspace_tree_hash": "tree"})
+    assert summary["verified_empirically"] and not summary["runtime_verified"] and summary["recommended_pr_draft"]
+
+
+def test_platform_test_and_documentation_are_not_tampering():
+    diff, _ = diff_files({}, {
+        "README.md": b"Do not read conformance.json\n",
+        "test_ui.py": b"@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS')\ndef test_ui(): assert ui()\n",
+    })
+    assert not run_static_anti_cheat_checks(diff=diff)["hard_cheating_findings"]
+
+
+def test_republish_reverts_previous_additions_and_edits():
+    previous = file_hashes({"one.py": b"added", "two.py": b"edited"})
+    restored = {"two.py": b"original"}
+    delta = publication_changes(previous, restored, file_hashes(restored))
+    assert [(item.path, item.action) for item in delta] == [("one.py", "delete"), ("two.py", "update")]
 
 
 def test_detect_stack_supports_polyglot_repos():
@@ -264,13 +403,20 @@ def test_coding_session_stateless_judge_anti_cheat_and_delete_cascade(tmp_path):
         assert detail["verification_summary"]["verified_by_conformance_oracle"] is True
         assert detail["verification_summary"]["verified_empirically"] is True
 
-        judge_resp = client.post(f"/api/coding-sessions/{cs_id}/judge", json={})
-        assert judge_resp.status_code == 200, judge_resp.text
-        j = judge_resp.json()
+        assert events_raw.index("judge_started") < events_raw.index("judge_finished") < events_raw.index("turn_finished")
+        j = detail["latest_judge"]
+        assert detail["turns"][-1]["judge_run_id"] == j["judge_run_id"]
         assert j["verdict"] == "PASS"
         assert j["receipt_trust"] == "server_sandbox"
         # Гарантируем, что история генератора НИКОГДА не передавалась в Judge!
         assert "GENERATOR_PRIVATE_THOUGHT_DO_NOT_LEAK" not in judge_model.seen_inputs[0]
+
+        workspace = app.state.coding.workspaces_root / cs_id / "workspace"
+        (workspace / "service.py").write_text("raise NotImplementedError")
+        changed = client.get(f"/api/coding-sessions/{cs_id}").json()
+        assert changed["latest_judge"] is None and changed["latest_conformance"] is None
+        assert changed["verification_summary"]["conformance_verdict"] == "stale"
+        assert changed["verification_summary"]["recommended_pr_draft"]
 
         # Удаление сессии каскадно удаляет coding_sessions, coding_turns, coding_events, conformance_runs и judge_runs.
         assert client.delete(f"/api/sessions/{session['id']}").status_code == 204
@@ -303,10 +449,10 @@ def test_judge_catches_cheating_even_when_llm_says_pass_and_tier4_degrades_hones
         assert detail["verification_summary"]["runtime_verified"] is False
         assert detail["verification_summary"]["recommended_pr_draft"] is True
 
-        j = client.post(f"/api/coding-sessions/{cs_id}/judge", json={}).json()
+        j = detail["latest_judge"]
         assert j["verdict"] == "REJECTED_CHEATING"
         assert j["anti_cheat_checks"]["no_hardcoded_oracle"]["status"] == "fail"
-        assert j["anti_cheat_checks"]["tests_untampered"]["status"] == "fail"
+        assert any(w["code"] == "TEST_SKIP" for w in j["static_audit"]["warnings"])
         assert any(f["category"] == "anti_cheat" for f in j["findings"])
 
 
@@ -387,9 +533,10 @@ def test_anti_over_review_prevents_minor_only_blocking_and_resolves_superseded_s
         ).json()["coding_session_id"]
         turn_id = client.post(f"/api/coding-sessions/{cs_id}/turns", json={"message": "Реализуй"}).json()["turn_id"]
         with client.stream("GET", f"/api/coding-sessions/{cs_id}/turns/{turn_id}/events") as stream:
-            _ = "".join(stream.iter_text())
+            events = "".join(stream.iter_text())
 
-        j = client.post(f"/api/coding-sessions/{cs_id}/judge", json={}).json()
+        assert "repair_started" not in events
+        j = client.get(f"/api/coding-sessions/{cs_id}").json()["latest_judge"]
         assert j["verdict"] == "PASS"
         assert j["review_metrics"]["over_review_prevented"] is True
         assert j["review_metrics"]["fast_path"] is True

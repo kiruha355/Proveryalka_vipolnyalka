@@ -214,9 +214,12 @@ def build_state(
         reference(answer, correction.quote)
     requirements = build_requirements(draft.analysis.requirements, old_requirements, sources, corrections, image_ranges or {})
     questions = update_questions(previous.questions if previous else [], draft, answer, question_id)
+    existing = len(questions)
     previous_image_sources = () if image_question_source else (image_ranges or {})
     questions = new_questions(questions, draft.questions, draft.analysis, image_question_source or sources[0].id,
                               previous_image_sources)
+    if len(questions) - existing > 2:
+        raise ValueError("За ход можно задать не более двух новых вопросов. Оставь только блокирующие.")
     pending = [question for question in questions if question.status == "open"]
     approvals, dismissed = resolve_properties(draft, previous, questions, answer)
     analysis = assemble_analysis(

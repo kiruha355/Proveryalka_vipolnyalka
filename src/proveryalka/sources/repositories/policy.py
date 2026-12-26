@@ -99,9 +99,9 @@ EXCLUDED_PARTS = frozenset({
     "sessions", "runtime", "artifacts", "target",
 })
 TEXT_SUFFIXES = frozenset({
-    ".py", ".js", ".jsx", ".ts", ".tsx", ".json", ".md", ".txt", ".rst", ".toml", ".yaml",
+    ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".json", ".md", ".txt", ".rst", ".toml", ".yaml",
     ".yml", ".xml", ".html", ".css", ".scss", ".sql", ".sh", ".go", ".rs", ".java", ".c",
-    ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".kt", ".vue", ".svelte", ".tla",
+    ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".kt", ".kts", ".gradle", ".csproj", ".sln", ".vue", ".svelte", ".tla",
 })
 SECRET = re.compile(
     r"-----BEGIN (?:[A-Z ]*PRIVATE KEY|OPENSSH PRIVATE KEY)-----"
@@ -124,6 +124,6 @@ def excluded_path(path):
             or name.endswith((".pem", ".key", ".p12", ".pfx", ".keystore", ".lock"))):
         return "sensitive_or_service_path"
     suffix = "." + name.rsplit(".", 1)[-1] if "." in name else ""
-    if suffix not in TEXT_SUFFIXES and name not in {"readme", "license", "dockerfile", "makefile"}:
+    if suffix not in TEXT_SUFFIXES and name not in {"readme", "license", "dockerfile", "makefile", "go.mod", "go.sum", "go.work", "gradlew", "mvnw"}:
         return "unsupported_type"
     return None

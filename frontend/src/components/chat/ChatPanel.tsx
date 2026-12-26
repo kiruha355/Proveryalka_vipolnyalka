@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useCore } from "../../app/core";
 import type { WorkspaceContextValue } from "../../app/workspace";
 import { describeCode } from "../../api/errors";
@@ -7,8 +7,8 @@ import { RUN_STATE } from "../../domain/status";
 import { loadLocal, updateLocal, type DraftImageAttachment } from "../../state/persist";
 import { ErrorNotice, QuietStatus } from "../Notice";
 import { Composer, type ComposerHandle } from "./Composer";
-import { AgentBlock, AnalysisEntry, CheckCard, clock, UserBubble, QuestionCard } from "./entries";
-import { Stop } from "../icons";
+import { AgentBlock, AnalysisEntry, CheckCard, clock, UserBubble, QuestionCard, assumptionReply } from "./entries";
+import { Stop, Doc, Code } from "../icons";
 import { MessageText } from "./MessageText";
 import { AgentTrace } from "./AgentTrace";
 import type { AgentRunView } from "../../state/types";
@@ -17,6 +17,7 @@ import { ImageSourceLink } from "../images/ImageCitation";
 import { SourceMessage } from "./SourceMessage";
 import { SkippedFiles } from "../SkippedFiles";
 import { SessionImages, useSessionImages } from "../images/SessionImages";
+import "./conversation.css";
 
 interface Props {
   context: WorkspaceContextValue;
@@ -26,9 +27,12 @@ interface Props {
   onReply(questionId: string | null): void;
   composerRef: React.RefObject<ComposerHandle | null>;
   repositoryAction?: ReactNode;
+  codeChat?: boolean;
+  onChatChange?(chat: "tz" | "code"): void;
+  codingHostRef?: React.Ref<HTMLDivElement>;
 }
 
-export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, onReply, composerRef, repositoryAction }: Props) {
+export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, onReply, composerRef, repositoryAction, codeChat, onChatChange, codingHostRef }: Props) {
   const core = useCore();
   const { workspace, history } = core;
   const { api, capabilities, session } = context;
@@ -43,7 +47,8 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   const replyQuestionIdRef = useRef(replyQuestionId);
   replyQuestionIdRef.current = replyQuestionId;
   const list = useRef<HTMLOListElement>(null);
-  const opened = useRef(false);
+  const followLatest = useRef(true);
+  const lastScroll = useRef(0);
   const active = workspace.activeAgentRun;
   const pending = history?.pending ?? null;
   const last = workspace.lastAgentRun;
@@ -54,11 +59,10 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     if (entry.source_id) analyzedDocuments.add(entry.source_id);
     if (entry.attachment_source_id) analyzedDocuments.add(entry.attachment_source_id);
   }
-  const [detachedDocIds, setDetachedDocIds] = useState<string[]>([]);
   const pendingDocuments = workspace.upload.documents.filter((document) => !analyzedDocuments.has(document.id));
-  const attachedDocument = !attachedImage && !fileContext
-    ? pendingDocuments.filter((document) => !detachedDocIds.includes(document.id)).at(-1) ?? null
-    : null;
+  const { selectedId } = workspace.upload;
+  const attachedDocument = attachedImage || fileContext || !allowDocuments ? null
+    : selectedId === undefined ? pendingDocuments.at(-1) : pendingDocuments.find(document => document.id === selectedId);
 
   const setDraftPersist = (value: string) => {
     draftRevRef.current += 1;
@@ -85,19 +89,33 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     target?.scrollIntoView({ block: "start" });
   };
 
-  // Keep the newest entry in view while the reader is at the bottom.
-  const count = (history?.entries.length ?? 0) + workspace.checks.length + (active ? active.events.length + 1 : 0);
-  useEffect(() => {
+  // Measure before more messages arrive. A long reply can be taller than the viewport.
+  const completed = workspace.checks.filter(check => check.results?.length || check.resultsError).length;
+  useLayoutEffect(() => {
     const el = list.current?.parentElement;
-    if (!el || count === 0) return;
-    // A reopened chat starts at its latest message.
-    if (!opened.current) {
-      opened.current = true;
+    if (!el) return;
+    const scroll = () => {
+      if (!followLatest.current || !el.clientHeight) return;
       el.scrollTop = el.scrollHeight;
-    } else if (el.scrollHeight - el.scrollTop - el.clientHeight < 160) el.scrollTop = el.scrollHeight;
-  }, [count]);
+      lastScroll.current = el.scrollTop;
+    };
+    scroll();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(scroll);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [history?.entries.length, workspace.checks.length, completed, workspace.agentRuns.length,
+    context.versions.length, active?.events.length, codeChat]);
 
   const answer = (question: Question, prefill: string | null) => {
+    if (question.assumption) {
+      const current = [assumptionReply(question, true), assumptionReply(question, false)].find(text => draft.includes(text));
+      if (current) {
+        setDraftPersist(draft.replace(current, () => prefill ?? "").trim());
+        composerRef.current?.focus();
+        return;
+      }
+    }
     // One message can answer several questions. It then names each of them and is not bound to a single one.
     const named = (item: Question) => draft.includes(item.text) || Boolean(item.assumption && draft.includes(item.assumption));
     const other = openQuestions.find((item) => item.id !== question.id && (item.id === replyQuestionId || named(item)));
@@ -129,6 +147,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   };
 
   const submit = () => {
+    if (workspace.upload.uploading) return;
     const text = draft.trim();
     const revision = draftRevRef.current;
     if (attachedImage) {
@@ -151,7 +170,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           revision,
         );
       } else {
-        void workspace.analyzeDocument(attachedDocument);
+        void workspace.analyzeDocument(attachedDocument, base?.id);
       }
       return;
     }
@@ -174,6 +193,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
 
   let blocked: string | null = null;
   if (!capabilities.agent) blocked = capabilities.adapter === "demo" ? "Записанные данные: агент не вызывается." : "Агент не настроен. Проверьте подключение.";
+  else if (!workspace.detail.data && selectedId) blocked = workspace.detail.error ? "Не удалось восстановить вложение." : "Загрузка вложения…";
   else if (active) blocked = "Агент ещё работает в этой сессии.";
   else if (workspace.send.outbox) blocked = "Повторите или отмените неотправленное сообщение.";
   else if (pending) blocked = "Повторите или отмените незавершённый разбор.";
@@ -186,12 +206,13 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     eventsTruncated: view.trace?.events_truncated, stream: view.stream, cancelRequested: view.cancelRequested,
   }} action={action}/>;
   // Chronological timeline of dialogue entries and checks.
-  const items: { at: string; node: ReactNode; key: string; after?: string }[] = [];
+  const items: { at: string; node: ReactNode; key: string; after?: string; completedVersionId?: string }[] = [];
   for (const entry of history?.entries ?? []) {
     if (entry.kind === "user") {
       const isPending = entry.status === "pending" && !active;
       const failure = isPending && last && last.text === entry.text && last.run && isTerminal(last.run.state) ? last.failure : null;
-      const material = <SourceMessage text={entry.text} document={workspace.upload.documents.find((item) => item.id === entry.sourceId)} />;
+      const material = <SourceMessage text={entry.text}
+        document={workspace.upload.documents.find((item) => item.id === entry.sourceId)} />;
       const content = entry.sourceId && capabilities.images
         ? <ImageSourceLink sourceId={entry.sourceId} fallback={material} />
         : material;
@@ -234,14 +255,26 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
         ),
       });
     } else if (entry.kind === "reply") {
+      const runs = workspace.agentRuns.filter(run => run.trace?.reply_entry_id === entry.key);
+      const proposal = runs.flatMap(run => run.proposed).at(-1);
+      const model = context.versions.find(version => version.id === proposal?.version_id);
+      const result = <MessageText text={entry.text} />;
       items.push({at: entry.createdAt, key: entry.key, node: <AgentBlock key={entry.key} time={clock(entry.createdAt)}>
-        {workspace.agentRuns.filter(run => run.trace?.reply_entry_id === entry.key).map(run => trace(run))}
-        <MessageText text={entry.text} />
+        {model && <button type="button" className="conversation-model" onClick={() => context.openLocation({
+          modelId: model.model_id, version: model.number, view: "model",
+          ...(model.id !== context.version?.id ? { check: undefined, property: undefined, step: undefined } : {}),
+        })}>Модель · версия {model.number}
+          <span>Действий {model.spec.transitions.length} · правил {model.spec.properties.length}</span>
+        </button>}
+        {model && entry.text.length > 240
+          ? <details className="conversation-disclosure"><summary>Ответ агента</summary>{result}</details>
+          : result}
         {fileLink(entry.fileContext)}
         {entry.questions.map(question => <QuestionCard key={question.id}
           question={history?.dialogue?.questions.find(q => q.id === question.id) ?? question}
           active={replyQuestionId === question.id} canAnswer={entry.isLatest && capabilities.agent && !active && !pending}
           onAnswer={answer}/>)}
+        {runs.map(run => trace(run))}
       </AgentBlock>});
     } else if (entry.kind === "assistant_text") {
       items.push({ at: entry.createdAt, key: entry.key, node: <AgentBlock key={entry.key} time={clock(entry.createdAt)}><MessageText text={entry.text} /></AgentBlock> });
@@ -265,6 +298,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
     if (!version) continue;
     items.push({
       at: check.startedAt ?? "", key: check.runId, after: check.afterEntryId,
+      completedVersionId: check.run?.state === "completed" && check.results?.length ? version.id : undefined,
       node: <CheckCard key={check.runId} check={check} version={version} context={context}
         modelName={(workspace.models.data?.length ?? 0) > 1 ? workspace.models.data?.find((g) => g.model.id === version.model_id)?.model.name : undefined}
         onCancel={() => void workspace.cancelCheck(check.runId)} />,
@@ -277,6 +311,23 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   ];
 
   const anchoredTimeline = timeline.flatMap(item => [item, ...items.filter(check => check.after === item.key)]);
+  const visibleTimeline: ReactNode[] = [];
+  for (let i = 0; i < anchoredTimeline.length; i++) {
+    const first = anchoredTimeline[i]!;
+    let end = i;
+    if (first.completedVersionId) {
+      while (anchoredTimeline[end + 1]?.completedVersionId === first.completedVersionId) end++;
+    }
+    if (end > i) {
+      visibleTimeline.push(<li key={`earlier-${first.key}`} className="conversation-history">
+        <details><summary>Предыдущие проверки · {end - i}</summary>
+          <ol className="timeline">{anchoredTimeline.slice(i, end).map(item => item.node)}</ol>
+        </details>
+      </li>);
+      i = end;
+    }
+    visibleTimeline.push(anchoredTimeline[i]!.node);
+  }
 
   const activeInHistory = active && (history?.entries.some(entry => entry.key === active.trace?.input_entry_id)
     || pending && pending.text === active.text);
@@ -284,11 +335,26 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
   return (
     <section className="chat" aria-labelledby="chat-title">
       <header className="chat__header">
-        <h1 id="chat-title" className="chat__title">{session.title}</h1>
+        <h1 id="chat-title" className="chat__title" title={session.title}>{session.title}</h1>
+        {repositoryAction}
       </header>
-
+      {onChatChange && <div className="chat-switch" role="group" aria-label="Получатель сообщения">
+        <button type="button" aria-pressed={!codeChat} onClick={() => onChatChange("tz")}>
+          <Doc size={16}/>Аналитик ТЗ
+        </button>
+        <button type="button" aria-pressed={codeChat} onClick={() => onChatChange("code")}>
+          <Code size={16}/>Кодинг-агент
+        </button>
+      </div>}
+      <div className="chat__thread chat__code" ref={codingHostRef} hidden={!codeChat} />
+      <div className="chat__thread" hidden={codeChat}>
       {session.recording_label && <p className="recording-caption">{session.recording_label} · новые вызовы не выполняются</p>}
-      <div className="chat__body" tabIndex={-1}>
+      <div className="chat__body" tabIndex={-1} onScroll={event => {
+        const el = event.currentTarget;
+        if (el.scrollHeight - el.scrollTop - el.clientHeight < 44) followLatest.current = true;
+        else if (el.scrollTop < lastScroll.current - 1) followLatest.current = false;
+        lastScroll.current = el.scrollTop;
+      }}>
         {workspace.agentTraceHistory.error !== null && <ErrorNotice error={workspace.agentTraceHistory.error} title="Ход работы не загружен"
           action={<button type="button" className="button button--small" onClick={workspace.reloadAgentRuns}>Повторить</button>}/>}
         {workspace.agentTraceHistory.nextCursor !== null && <button type="button" className="button button--small button--ghost agent-trace-history"
@@ -305,7 +371,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           </div>
         )}
         <ol className="timeline" ref={list} aria-label="История диалога">
-          {anchoredTimeline.map((item) => item.node)}
+          {visibleTimeline}
           {active && (
             <>
               {!activeInHistory && active.text && <UserBubble text={active.text} time={clock(active.startedAt)} />}
@@ -351,16 +417,19 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           <button type="button" className="button button--small" disabled={workspace.send.sending} onClick={() => void workspace.retryPending()}>Повторить разбор</button>
           <button type="button" className="button button--small button--ghost" disabled={workspace.send.sending} onClick={() => void workspace.discardPending()}>Отменить разбор</button>
         </div>}
+        {pendingDocuments.length > 1 && !attachedDocument && !attachedImage && !fileContext &&
+          <span className="small muted">Можно прикрепить один файл</span>}
         {pendingDocuments.map(document => {
           const isAttached = attachedDocument?.id === document.id;
-          return <div key={document.id} className="document-line">
-            <span>{document.filename}</span>
-            {isAttached && <span className="muted small">прикреплён к сообщению</span>}
-            {allowDocuments && <button type="button" className="button button--small" disabled={Boolean(blocked) || workspace.send.sending} onClick={() => void workspace.analyzeDocument(document)}>Разобрать документ</button>}
+          return <div key={document.id} className="document-line conversation-attachment">
+            <span>{document.filename}{isAttached && <small>прикреплён к сообщению</small>}</span>
             {allowDocuments && !attachedImage && !fileContext && (
-              isAttached
-                ? <button type="button" className="button button--small button--ghost" onClick={() => setDetachedDocIds((ids) => ids.includes(document.id) ? ids : [...ids, document.id])}>Открепить</button>
-                : <button type="button" className="button button--small button--ghost" onClick={() => setDetachedDocIds((ids) => ids.filter((id) => id !== document.id))}>Прикрепить</button>
+              <button type="button" className="button button--small button--ghost"
+                aria-label={`${isAttached ? "Открепить" : "Прикрепить"} ${document.filename}`}
+                disabled={workspace.send.sending || Boolean(workspace.upload.uploading)}
+                onClick={() => workspace.selectDocument(isAttached ? null : document.id)}>
+                {isAttached ? "Открепить" : "Прикрепить"}
+              </button>
             )}
             <SkippedFiles files={document.skipped} />
           </div>;
@@ -381,12 +450,12 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
           </div>
         )}
         <Composer ref={composerRef} value={draft} onChange={setDraftPersist} onSubmit={submit}
+          sendLabel={attachedDocument && !draft.trim() ? "Разобрать документ" : undefined}
           label="Сообщение агенту" placeholder={attachedImage ? "Добавьте описание к изображению или отправьте так…" : attachedDocument && allowDocuments ? "Добавьте комментарий к файлу или отправьте так…" : replyQuestion ? "Ваш ответ на выбранный вопрос…" : openQuestions.length > 0 ? "Ответьте на уточнение или добавьте правило…" : "Добавить правило или уточнение…"}
-          blockedReason={blocked} busy={workspace.send.sending} canSendEmpty={Boolean(attachedImage || (attachedDocument && allowDocuments))}
+          blockedReason={blocked} busy={workspace.send.sending} canSendEmpty={Boolean(attachedImage || attachedDocument) && !replyQuestion}
           reply={replyQuestion && capabilities.questionId ? { text: replyQuestion.text, onClear: () => onReply(null) } : null}
           attach={allowDocuments ? { busy: workspace.upload.uploading !== null, onFile: (file) => void workspace.uploadDocument(file) } : null}
           attachImage={images.upload}
-          tools={repositoryAction}
           footer={capabilities.images && <SessionImages api={api} sessionId={session.id} library={images}
             blocked={Boolean(blocked) || workspace.send.sending || Boolean(fileContext) || history?.dialogue?.status === "limit_reached"}
             onUse={(image, id, region) => {
@@ -396,6 +465,7 @@ export function ChatPanel({ fileContext, onClearFile, context, replyQuestionId, 
         {new URLSearchParams(window.location.search).get("scenario") === "order" && (
           <DemoAnswers onChoose={(text) => composerRef.current?.prefill(text)} />
         )}
+      </div>
       </div>
     </section>
   );

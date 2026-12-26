@@ -45,12 +45,28 @@ class RepositoryService:
     def initialize(self):
         self.repositories.initialize()
 
+    def branches(self, query):
+        policy = hosting_policy(query.remote_url, self.host_policy)
+        canonical, _, _ = remote_parts(query.remote_url, policy)
+        transport = self.transport or ArchiveTransport(policy, self.credential_provider)
+        if not hasattr(transport, "branches"):
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "Branch selection unavailable")
+        if not self._imports.acquire(blocking=False):
+            raise ServiceError(429, "REPOSITORY_BUSY", "Concurrent repository import limit reached")
+        try:
+            return transport.branches(canonical, query.credential_ref, query.page, Deadline(self.limits.seconds))
+        finally:
+            self._imports.release()
+
     def import_snapshot(self, session_id, body, key, parent_snapshot_id=None):
         body = RepositoryImport.model_validate(body)
         policy = hosting_policy(body.remote_url, self.host_policy)
         transport = self.transport or ArchiveTransport(policy, self.credential_provider)
         canonical, _, _ = remote_parts(body.remote_url, policy)
+        # Keep retries of imports made before branch selection idempotent.
         request = {**body.model_dump(), "remote_url": canonical, "parent_snapshot_id": parent_snapshot_id}
+        if body.expected_commit_sha is None:
+            request.pop("expected_commit_sha")
         # Validate membership and key before any network/credential-provider side effect.
         with self.store.transaction() as connection:
             self.store._session(connection, session_id)
@@ -73,9 +89,12 @@ class RepositoryService:
                 raise ServiceError(502, "REPOSITORY_INVALID_COMMIT", "Transport did not return a full commit SHA")
             if re.fullmatch(r"[a-f0-9]{40}", body.ref) and body.ref != archive.commit_sha:
                 raise ServiceError(409, "REPOSITORY_COMMIT_MISMATCH", "Transport commit differs from requested SHA")
+            if body.expected_commit_sha and archive.commit_sha != body.expected_commit_sha:
+                raise ServiceError(409, "REPOSITORY_BRANCH_CHANGED", "Branch moved after selection")
             files, contents, excluded = index_archive(archive, canonical, self.limits, deadline,
                                                        gitlab=policy.provider == "gitlab")
             snapshot = {"remote_url": canonical, "commit_sha": archive.commit_sha, "files": files,
+                        "branch": body.ref if body.expected_commit_sha else None,
                         "excluded": excluded, "parent_snapshot_id": parent_snapshot_id, "policy_version": POLICY_VERSION,
                         "manifest_sha256": manifest_hash(canonical, archive.commit_sha, files, excluded)}
             return self.repositories.save(session_id, request, key, snapshot, contents)

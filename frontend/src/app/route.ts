@@ -17,6 +17,8 @@ export interface Route {
   property?: string;
   step?: number;
   snapshotId?: string;
+  codingSessionId?: string;
+  chat?: "code" | "tz";
   error?: RouteError;
 }
 
@@ -150,6 +152,8 @@ export function parseRoute(hash: string): Route {
     property: str("p"),
     step: stepParam.value,
     snapshotId: str("repo"),
+    codingSessionId: str("coding"),
+    chat: params.get("chat") === "code" ? "code" : params.get("chat") === "tz" ? "tz" : undefined,
   };
 }
 
@@ -163,6 +167,8 @@ export function formatRoute(route: Route): string {
   if (route.property) params.set("p", route.property);
   if (route.step !== undefined) params.set("step", String(route.step));
   if (route.snapshotId) params.set("repo", route.snapshotId);
+  if (route.codingSessionId) params.set("coding", route.codingSessionId);
+  if (route.chat) params.set("chat", route.chat);
   const query = params.toString();
   return `#/s/${encodeURIComponent(route.sessionId)}${query ? `?${query}` : ""}`;
 }

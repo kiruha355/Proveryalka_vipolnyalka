@@ -83,10 +83,6 @@ def unfinished(state: DialogueState, previous: DialogueState | None, unclear_ima
     if state.pending_questions:
         known = {question.id for question in previous.questions} if previous else set()
         asked = [question.text for question in state.pending_questions if question.id not in known]
-        if len(asked) > 2:
-            return (f"Задано слишком много новых вопросов за один ход ({len(asked)}, допустимо не более двух). "
-                    "Объедини связанные пробелы в 1–2 главных блокирующих вопроса и убери второстепенные вопросы "
-                    "о неупомянутых ограничениях, начальном состоянии по умолчанию или деталях, которые проверит TLC.")
         if unclear_image or not asked or len(asked) < len(state.pending_questions) or state.analysis.model_issues or state.analysis.contradictions:
             return None
         return (f"Модель заполнена полностью и без ответа на вопросы: {' '.join(asked)} Оставь вопрос, только если источник "

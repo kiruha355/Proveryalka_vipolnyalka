@@ -41,10 +41,17 @@ class VersionReviews:
     def records(self, session_id, version_id):
         self.store.session_version(session_id, version_id)
         with self.store.transaction() as db:
-            return [json.loads(row[0]) for row in db.execute(
-                "SELECT record_json FROM version_reviews WHERE session_id=? AND version_id=? ORDER BY created_at DESC,id",
-                (session_id, version_id),
-            )]
+            # Older reports store only the materialized source ID. It uniquely identifies the
+            # reviewed snapshot, even for reports without any file citations.
+            rows = db.execute("""
+                SELECT r.record_json, s.id, s.commit_sha FROM version_reviews r
+                LEFT JOIN repository_source_contexts c
+                    ON c.session_id=r.session_id AND c.source_id=json_extract(r.record_json, '$.source_id')
+                LEFT JOIN repository_snapshots s ON s.id=c.snapshot_id AND s.session_id=r.session_id
+                WHERE r.session_id=? AND r.version_id=? ORDER BY r.created_at DESC,r.id
+            """, (session_id, version_id))
+            return [{**json.loads(record), "snapshot_id": snapshot_id, "commit_sha": commit}
+                    for record, snapshot_id, commit in rows]
 
     async def create(self, session_id, version_id, body, key):
         version = await run_in_threadpool(self.store.session_version, session_id, version_id)
@@ -101,6 +108,8 @@ class VersionReviews:
         return {
             "id": identifier("review"), "session_id": session_id, "version_id": version["id"],
             "spec_hash": version["spec_hash"], "created_at": now(), "mode": mode, "feature": body.feature,
+            "snapshot_id": context["snapshot_id"] if context else None,
+            "commit_sha": context["commit_sha"] if context else None,
             "source_id": context["source"]["id"] if context else None, "summary": draft.summary,
             "findings": findings, "model_calls": attempt,
         }

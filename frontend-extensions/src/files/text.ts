@@ -74,8 +74,21 @@ const TLA_KEYWORDS = new Set(
 
 /** Разметка строки TLA+ и её файла настроек: комментарии, строки, числа, служебные слова. */
 export function tokenizeTlaLine(line: string): Token[] {
-  const tokens: Token[] = [];
   const pattern = /(\\\*.*$|\(\*.*?\*\))|("(?:\\.|[^"\\])*"?)|(\b\d+\b)|([A-Za-z_][A-Za-z0-9_]*)/g;
+  return tokenizeLine(line, pattern, TLA_KEYWORDS);
+}
+
+const JS_KEYWORDS = new Set(
+  "import export from default const let var function class extends if else for of in while do switch case break continue return async await new try catch finally throw typeof instanceof this true false null undefined interface type as".split(" "),
+);
+
+function tokenizeJsLine(line: string): Token[] {
+  const pattern = /(\/\/.*$|\/\*.*?\*\/)|("(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|`(?:\\.|[^`\\])*`?)|(\b\d+(?:\.\d+)?\b)|([\w$]+)/g;
+  return tokenizeLine(line, pattern, JS_KEYWORDS);
+}
+
+function tokenizeLine(line: string, pattern: RegExp, keywords: Set<string>): Token[] {
+  const tokens: Token[] = [];
   let last = 0;
   for (const match of line.matchAll(pattern)) {
     const [text, comment, string, number] = match;
@@ -84,7 +97,7 @@ export function tokenizeTlaLine(line: string): Token[] {
     tokens.push({
       text,
       kind: comment ? "comment" : string ? "string" : number ? "number"
-        : TLA_KEYWORDS.has(text) ? "keyword" : "plain",
+        : keywords.has(text) ? "keyword" : "plain",
     });
     last = match.index + text.length;
   }
@@ -100,5 +113,6 @@ export function tokenizerOf(
 ): ((line: string) => Token[]) | null {
   if (path.endsWith(".py") || mediaType === "text/x-python")
     return tokenizePythonLine;
+  if (/\.(?:[cm]?[jt]sx?|json)$/.test(path)) return tokenizeJsLine;
   return /\.(tla|cfg)$/.test(path) ? tokenizeTlaLine : null;
 }

@@ -279,7 +279,7 @@ it("сохраняет комбинацию и режим после отказ�
   await userEvent.click(form.getByText("Другие настройки"));
   // Язык и платформа поддерживаются в одном варианте, выбирать нечего.
   expect(form.queryByRole("combobox", { name: "Язык" })).toBeNull();
-  const storage = form.getByRole("combobox", { name: "Где хранить данные" });
+  const storage = form.getByRole("combobox", { name: "Шаблон" });
   const prefix = form.getByRole("combobox", { name: "Префикс адресов API" });
   const mode = form.getByRole("radio", { name: "Правила модели и прикладной план агента" });
   await userEvent.selectOptions(storage, "sqlite");
@@ -324,9 +324,9 @@ it("открывает по ссылке более ранний код, воз�
   view.rerender(<ProjectFilesView provider={p} currentVersion={version} focus={{ ...focus, generationId: "missing" }} />);
   expect(await screen.findByRole("alert")).toHaveTextContent(/на который ведёт ссылка.*нет/);
   expect(screen.queryByRole("tree")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Скачать" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Скачать код ZIP" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Закрыть ссылку" }));
-  expect(await screen.findByRole("button", { name: "Скачать" })).toBeEnabled();
+  expect(await screen.findByRole("button", { name: "Скачать код ZIP" })).toBeEnabled();
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
@@ -559,7 +559,7 @@ it("без Docker раздела с тестами нет, код доступе
     },
   });
   render(<ProjectFilesView provider={p} currentVersion={version} />);
-  expect(await screen.findByRole("button", { name: "Скачать" })).toBeEnabled();
+  expect(await screen.findByRole("button", { name: "Скачать код ZIP" })).toBeEnabled();
   expect(screen.queryByText("Тесты кода и сравнение с репозиторием")).toBeNull();
   expect(screen.queryByText("Нет Docker")).toBeNull();
   expect(screen.queryByRole("treeitem", { name: /test/ })).toBeNull();
@@ -635,7 +635,7 @@ it("asks about the verified selected file without submitting or generating",asyn
   const p=createRecordedCodegenProvider();p.startTestRun=vi.fn();p.createGeneration=vi.fn();
   const ask=vi.fn();render(<ProjectFilesView provider={p} currentVersion={version} focus={{path:"app/rules.py"}} onAskFile={ask}/>);
   await screen.findByLabelText("Содержимое app/rules.py");
-  await userEvent.click(screen.getByRole("button",{name:"Спросить агента о файле"}));
+  await userEvent.click(screen.getByRole("button",{name:"Спросить аналитика о файле"}));
   expect(ask).toHaveBeenCalledWith(expect.objectContaining({generation_id:g.generation_id,version_id:g.version_id}),expect.objectContaining({path:"app/rules.py",sha256:g.files.find(f=>f.path==="app/rules.py")!.sha256}));
   expect(p.startTestRun).not.toHaveBeenCalled();expect(p.createGeneration).not.toHaveBeenCalled();
 });
@@ -664,14 +664,14 @@ describe("спецификация TLA+", () => {
     expect(code.querySelector(".pv-tok-comment")).toHaveTextContent("\\* Отменить заявку");
     await userEvent.click(screen.getByRole("treeitem", { name: "Spec.cfg" }));
     expect(await screen.findByLabelText("Содержимое Spec.cfg")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Python" }));
+    await userEvent.click(screen.getByRole("button", { name: "Из шаблона" }));
     expect(await screen.findByRole("form", { name: "Код на Python" })).toBeVisible();
   });
 
   it("ссылка на файл кода открывает Python", async () => {
     render(<ProjectFilesView provider={await withSpecification()} currentVersion={version} focus={{ path: "app/rules.py" }} />);
     expect(await screen.findByLabelText("Содержимое app/rules.py")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Python" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Из шаблона" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("сообщает об отказе и повторяет запрос", async () => {

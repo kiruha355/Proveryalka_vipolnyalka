@@ -1,0 +1,14 @@
+{
+  "mcp": {
+    "proveryalka": {
+      "type": "remote",
+      "url": "{env:PROVERYALKA_MCP_URL}",
+      "enabled": true,
+      "oauth": false,
+      "headers": {
+        "Authorization": "Bearer {env:PROVERYALKA_MCP_BEARER_TOKEN}"
+      },
+      "timeout": 180000
+    }
+  }
+}

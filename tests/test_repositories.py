@@ -128,6 +128,23 @@ def test_real_git_immutable_refresh_and_replay(service, repository):
     assert explicit["manifest_sha256"] == first["manifest_sha256"]
 
 
+def test_branch_selection_does_not_import_a_different_revision(service, repository):
+    api, session = service
+    revision = repository.git("rev-parse", "HEAD").decode().strip()
+    repository.git("checkout", "-qb", "feature/renewal")
+    selected = {"remote_url": REMOTE, "ref": "feature/renewal", "expected_commit_sha": revision}
+    old = api.import_snapshot(session, selected, "first")
+    repository.write("README.md", "updated\n")
+    current = repository.commit("updated")
+
+    assert_error("REPOSITORY_BRANCH_CHANGED", api.import_snapshot, session, selected, "stale")
+    assert api.repositories.list(session) == [old]
+    assert old["branch"] == "feature/renewal" and old["commit_sha"] == revision
+    assert api.import_snapshot(session, selected, "first") == old
+    updated = api.refresh(session, old["id"], {"ref": old["branch"], "expected_commit_sha": current}, "next")
+    assert updated["branch"] == old["branch"] and updated["commit_sha"] == current
+
+
 def test_selection_hash_ranges_provenance_and_no_extra_writes(service):
     api, session = service
     snapshot = imported(service)

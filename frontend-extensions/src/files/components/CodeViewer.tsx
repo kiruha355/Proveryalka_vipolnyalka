@@ -62,6 +62,9 @@ export function CodeViewer({
   const rangedRefs = entry.elements
     .filter((e) => e.start_line >= 1 && e.end_line >= e.start_line)
     .map((e) => ({ ...e, lines: { start: e.start_line, end: e.end_line } }));
+  const activeRule = rangedRefs.find(ref =>
+    ref.lines.start === highlight?.start && ref.lines.end === highlight?.end,
+  );
 
   return (
     <div className="pv-code">
@@ -73,12 +76,13 @@ export function CodeViewer({
         </p>
       )}
       {rangedRefs.length > 0 && (
-        <div className="pv-code__refs" aria-label="Связи с моделью">
+        <div className="pv-code__refs" role="group" aria-label="Связи с моделью">
           {rangedRefs.map((ref) => (
             <span key={`${ref.kind}:${ref.id}`} className="pv-rule">
               <button
                 type="button"
                 className="pv-rule__lines"
+                aria-current={activeRule === ref ? "true" : undefined}
                 title={`Показать ${rangeText(ref.lines)}`}
                 onClick={() => onHighlight(ref.lines)}
               >
@@ -122,7 +126,7 @@ export function CodeViewer({
                     {number}
                   </span>
                   <code className="pv-line__code">
-                    {tokenize
+                    {tokenize && line.length <= 2048
                       ? tokenize(line).map((token, tokenIndex) =>
                           token.kind === "plain" ? (
                             <Fragment key={tokenIndex}>{token.text}</Fragment>
@@ -136,7 +140,6 @@ export function CodeViewer({
                           ),
                         )
                       : line}
-                    {line === "" ? "​" : null}
                   </code>
                 </div>
               </Fragment>

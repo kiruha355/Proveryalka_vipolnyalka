@@ -3,6 +3,7 @@ from fastapi import APIRouter, Header, Query
 
 from ..contracts import ErrorResponse, Run
 from ..sources.repositories.dto import (
+    RepositoryBranches, RepositoryBranchQuery,
     RepositoryContext, RepositoryImport, RepositoryPlan, RepositoryRefresh, RepositoryScope, RepositorySelection, RepositorySnapshot,
 )
 
@@ -14,6 +15,13 @@ def create_repository_router(service, backend):
 
     router = APIRouter(prefix="/api/sessions/{session_id}/repositories", tags=["repositories"])
     errors = {status: {"model": ErrorResponse} for status in (403, 404, 409, 413, 422, 429, 502, 503, 504)}
+
+    # Discover revisions before creating a chat or downloading an archive.
+    routes = APIRouter()
+
+    @routes.post("/api/repositories/branches", tags=["repositories"], response_model=RepositoryBranches, responses=errors)
+    def list_repository_branches(body: RepositoryBranchQuery):
+        return service.branches(body)
 
     @router.post("", response_model=RepositorySnapshot, status_code=201, responses=errors)
     def import_snapshot(session_id: str, body: RepositoryImport,
@@ -63,4 +71,5 @@ def create_repository_router(service, backend):
         return service.analyze(session_id, snapshot_id, resolve_selection(session_id, snapshot_id, body), idempotency_key, backend)
 
     router.include_router(create_repository_browser_router(service, errors))
-    return router
+    routes.include_router(router)
+    return routes

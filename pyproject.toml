@@ -30,6 +30,7 @@ include = ["proveryalka*"]
 [tool.setuptools.package-data]
 "proveryalka.storage" = ["migrations/*.sql"]
 "proveryalka.codegen" = ["sandbox_image/*"]
+"proveryalka.coding" = ["sandbox_images/Dockerfile.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

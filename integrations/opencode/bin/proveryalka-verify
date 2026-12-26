@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Run the project's JSONL driver locally. The MCP server receives observations only."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+def observe(command, challenge):
+    requests = [{"op": "probe", "protocol": challenge["protocol"]}, {"op": "initial_state"}]
+    requests.extend({"op": "evaluate", **case} for case in challenge["cases"])
+    requests.extend({"op": "replay_trace", **trace} for trace in challenge["traces"])
+    proc = subprocess.run(
+        command, input="".join(json.dumps(item) + "\n" for item in requests),
+        text=True, stdout=subprocess.PIPE, timeout=120, check=True,
+        env={k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "TMPDIR") if k in os.environ},
+    )
+    replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    if len(replies) != len(requests) or not all(isinstance(item, dict) for item in replies):
+        raise ValueError("Expected one JSON object per request")
+    probe, initial, *results = replies
+    if probe.get("ok") is not True or probe.get("protocol") != challenge["protocol"] or initial.get("status") != "ok":
+        raise ValueError("Driver handshake or initial state failed")
+    outcomes = [r for r in results if "case_id" in r]
+    traces = [r for r in results if "trace_id" in r]
+    for items, expected, key in [(outcomes, challenge["cases"], "case_id"), (traces, challenge["traces"], "trace_id")]:
+        if sorted(r[key] for r in items) != sorted(r[key] for r in expected):
+            raise ValueError(f"Missing, duplicate or unexpected {key}")
+    return dict(action="challenge_submit", challenge_id=challenge["challenge_id"],
+                driver_language=probe.get("language", "unknown"), driver_entry=probe.get("target_entry", command[0]),
+                initial_state=initial["state"], outcomes=outcomes, traces=traces)
+
+
+async def verify(client, args):
+    async def call(tool, **kw):
+        response = await client.call_tool(tool, {"contract_version": "2.0", **kw})
+        if response.is_error:
+            raise ValueError(str((response.structured_content or {}).get("error") or "MCP call failed"))
+        return response.structured_content["data"]
+
+    bundle = await call("get_spec_bundle", model={"model_id": args.model, "version_number": args.version},
+                        sections=["manifest", "spec_md", "tla"] if args.export else ["manifest"])
+    summary = bundle["sections"]["manifest"]["tlc_summary"]
+    print(f"TLC · v{args.version} · {summary['state']} · {len(summary['properties'])} properties", flush=True)
+    if args.export:
+        target = Path(args.export)
+        target.mkdir(parents=True, exist_ok=False)
+        (target / "SPEC.md").write_text(bundle["sections"]["spec_md"], encoding="utf-8")
+        for item in bundle["sections"]["tla"]:
+            name = Path(item["path"]).name
+            if name.endswith((".tla", ".cfg")):
+                (target / name).write_text(item["content"], encoding="utf-8")
+        print(f"Exported specification to {target}")
+    if summary["state"] != "holds" or not summary["properties"]:
+        raise ValueError("TLC has not confirmed all properties")
+    if not args.driver:
+        return
+    ref = dict(model=bundle["model_ref"], conformance_sha256=bundle["conformance_sha256"])
+    challenge = await call("verify_conformance", **ref, request={"action": "challenge_create"})
+    print(f"MCP challenge_create · {len(challenge['cases'])} cases · {len(challenge['traces'])} traces", flush=True)
+    observations = await asyncio.to_thread(observe, args.driver, challenge)
+    result = await call("verify_conformance", **ref, request=observations)
+    run = result["conformance_run"]
+    counts = run["counts"]
+    print(f"MCP challenge_submit · {run['verdict']} · {counts['passed_cases']}/{counts['total_cases']}")
+    print(run["conformance_run_id"], run["trust_level"])
+    if run["verdict"] != "matches":
+        for case in run["differences"][:4]:
+            print(case.get("case_id", ""), json.dumps(case.get("state"), ensure_ascii=False))
+            print(case["message"])
+        return 1
+
+
+async def main():
+    parser = argparse.ArgumentParser(description=__doc__, usage=(
+        "%(prog)s --export DIR MODEL VERSION\n       %(prog)s MODEL VERSION DRIVER [ARGS ...]"
+    ))
+    parser.add_argument("--export", help="New directory for the exact server-generated TLA+ and SPEC.md")
+    parser.add_argument("model")
+    parser.add_argument("version", type=int)
+    parser.add_argument("driver", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.export and args.driver:
+        parser.error("--export takes only DIR MODEL VERSION, without a driver")
+    if not args.export and not args.driver:
+        parser.error("Provide --export DIR or a local driver command")
+    url = os.environ["PROVERYALKA_MCP_URL"]
+    headers = {"Authorization": "Bearer " + os.environ["PROVERYALKA_MCP_BEARER_TOKEN"]}
+    async with httpx2.AsyncClient(headers=headers, timeout=180) as http:
+        async with streamable_http_client(url, http_client=http) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                try:
+                    return await verify(client, args)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    return str(error)
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

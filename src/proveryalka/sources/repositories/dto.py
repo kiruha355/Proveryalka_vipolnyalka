@@ -5,15 +5,31 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
 from ...contracts import Contract, Source
 
 
-class RepositoryImport(Contract):
+class RepositoryBranchQuery(Contract):
     remote_url: StrictStr = Field(min_length=1, max_length=500)
-    ref: StrictStr = Field(default="HEAD", min_length=1, max_length=200)
     credential_ref: StrictStr | None = Field(default=None, min_length=1, max_length=100)
+    page: StrictInt = Field(default=1, ge=1, le=10000)
+
+
+class RepositoryBranch(Contract):
+    name: StrictStr = Field(min_length=1, max_length=1024)
+    commit_sha: StrictStr = Field(pattern=r"^[a-f0-9]{40}$")
+
+
+class RepositoryBranches(Contract):
+    default_branch: StrictStr | None
+    branches: list[RepositoryBranch]
+    has_more: bool
 
 
 class RepositoryRefresh(Contract):
-    ref: StrictStr = Field(default="HEAD", min_length=1, max_length=200)
+    ref: StrictStr = Field(default="HEAD", min_length=1, max_length=1024)
     credential_ref: StrictStr | None = Field(default=None, min_length=1, max_length=100)
+    expected_commit_sha: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
+
+
+class RepositoryImport(RepositoryRefresh):
+    remote_url: StrictStr = Field(min_length=1, max_length=500)
 
 
 class RepositoryFile(Contract):
@@ -29,6 +45,7 @@ class RepositorySnapshot(Contract):
     session_id: str
     remote_url: str
     commit_sha: str
+    branch: str | None = None
     manifest_sha256: str
     parent_snapshot_id: str | None
     created_at: str

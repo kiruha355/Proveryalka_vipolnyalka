@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { ProveryalkaApi } from "../../api/api";
-import { describeError, isAbort } from "../../api/errors";
+import { ApiError, describeError, isAbort } from "../../api/errors";
 import type { ArtifactEntry, ModelVersion, VerificationResult } from "../../api/types";
 import type { Loadable } from "../../state/types";
 import { QuietStatus } from "../Notice";
@@ -140,8 +140,6 @@ export function CheckArchitecture({
     return () => controller.abort();
   }, [api, canInlineLoad, effectiveFile, runId, tooLarge]);
 
-  if (!artifactsEnabled) return null;
-
   const downloadCurrent = async () => {
     if (!effectiveFile || !api.downloadArtifact || downloading) return;
     setDownloading(true);
@@ -176,6 +174,8 @@ export function CheckArchitecture({
   const lines = useMemo(() => (activeText !== null ? activeText.replace(/\r\n/g, "\n").split("\n") : []), [activeText]);
   const highlightTla = Boolean(effectiveFile && isTlaFile(effectiveFile));
 
+  if (!artifactsEnabled) return null;
+
   return (
     <section className="check-arch" aria-label="Код и журналы проверки">
       <header className="check-arch__head">
@@ -196,7 +196,11 @@ export function CheckArchitecture({
       <div className="check-arch__viewer">
         {artifacts.loading && files.length === 0 && <QuietStatus busy>Загрузка кода и журналов запуска</QuietStatus>}
         {artifacts.error !== null && files.length === 0 && (
-          <p className="muted small">Не удалось загрузить файлы запуска: {describeError(artifacts.error)}</p>
+          <p className="muted small">
+            {artifacts.error instanceof ApiError && artifacts.error.code === "ARTIFACT_NOT_FOUND"
+              ? "Журналы этого запуска недоступны. Результат проверки сохранён."
+              : describeError(artifacts.error)}
+          </p>
         )}
         {allTabs.length > 0 && effectiveFile && (
           <>

@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { createPortal } from "react-dom";
 import type { ApiCapabilities, ProveryalkaApi } from "../../api/api";
 import type { SessionWorkspace } from "../../state/useSessionWorkspace";
 import { RepositorySnapshots } from "./RepositorySnapshots";
 import { Branch } from "../icons";
 
-export function SessionRepositoryAction({ api, capabilities, sessionId, snapshotId, onSelect, workspace }: {
+export function SessionRepositoryAction({ api, capabilities, sessionId, snapshotId, onSelect, workspace, open, onOpenChange }: {
+  open: boolean;
+  onOpenChange(open: boolean): void;
   api: ProveryalkaApi;
   capabilities: ApiCapabilities;
   sessionId: string;
@@ -12,7 +14,6 @@ export function SessionRepositoryAction({ api, capabilities, sessionId, snapshot
   onSelect(id: string): void;
   workspace: SessionWorkspace;
 }) {
-  const [open, setOpen] = useState(Boolean(snapshotId));
   if (!capabilities.repositories || !api.repositories) return null;
   const blocked = !capabilities.agent ? "Агент не настроен."
     : workspace.activeAgentRun || workspace.send.sending ? "Дождитесь завершения текущего анализа."
@@ -23,11 +24,11 @@ export function SessionRepositoryAction({ api, capabilities, sessionId, snapshot
     : null;
   const runs = new Map(workspace.agentRuns.flatMap(view => view.run ? [[view.runId, view.run] as const] : []));
   return <>
-    <button type="button" className="icon-button" onClick={() => setOpen(true)} aria-label="Репозитории" title="Репозитории">
-      <Branch /><span>Репозитории</span>
+    <button type="button" className="button button--small button--ghost project-button" onClick={() => onOpenChange(true)} aria-label="Репозитории" title="Репозитории">
+      <Branch size={17} />Git
     </button>
-    {open && <RepositorySnapshots api={api.repositories} capabilities={capabilities} sessionId={sessionId}
-      snapshotId={snapshotId} onSelect={onSelect} onClose={() => setOpen(false)} blocked={blocked} runs={runs}
-      connections={capabilities.gitConnections ? api.gitConnections : undefined} onRun={workspace.registerAgentRun} />}
+    {open && createPortal(<RepositorySnapshots api={api.repositories} capabilities={capabilities} sessionId={sessionId}
+      snapshotId={snapshotId} onSelect={onSelect} onClose={() => onOpenChange(false)} blocked={blocked} runs={runs}
+      connections={capabilities.gitConnections ? api.gitConnections : undefined} onRun={workspace.registerAgentRun} />, document.body)}
   </>;
 }

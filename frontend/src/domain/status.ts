@@ -13,8 +13,8 @@ export interface StatusInfo {
 // Wording follows STATUS_TEXT in proveryalka.agent.verification.
 export const STATUS: Record<VerificationStatus, StatusInfo> = {
   PROPERTY_HOLDS: {
-    label: "Выполняется",
-    meaning: "Правило выполняется во всех состояниях, в которые может прийти процесс.",
+    label: "Подтверждено",
+    meaning: "Свойство подтверждено для этой модели.",
     tone: "holds",
     conclusive: true,
   },
@@ -58,6 +58,12 @@ export const NEXT_STEP: Partial<Record<VerificationStatus, string>> = {
 };
 
 const KIND_MEANING: Partial<Record<PropertyKind, Partial<Record<VerificationStatus, string>>>> = {
+  invariant: {
+    PROPERTY_HOLDS: "Правило соблюдено во всех достижимых состояниях модели.",
+  },
+  forbidden_state: {
+    PROPERTY_HOLDS: "Запрещённое состояние в этой модели недостижимо.",
+  },
   reachable: {
     PROPERTY_HOLDS: "Найдена последовательность действий, которая приводит к цели.",
     PROPERTY_VIOLATED: "Перебраны все состояния процесса, ни одно из них не соответствует цели.",
@@ -127,5 +133,5 @@ export function summarizeResults(results: VerificationResult[]): CheckSummary {
     const invalid = results.some((r) => r.status === "MODEL_INVALID");
     return { tone: invalid ? "invalid" : "incomplete", label: invalid ? "Проверены не все правила" : "Проверка не завершена" };
   }
-  return { tone: "holds", label: holds === 1 ? "Правило выполняется" : `Выполняются все ${holds}` };
+  return { tone: "holds", label: holds === 1 ? "Правило подтверждено" : `Подтверждено ${holds} из ${results.length}` };
 }

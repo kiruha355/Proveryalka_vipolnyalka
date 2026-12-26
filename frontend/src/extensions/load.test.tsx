@@ -93,7 +93,7 @@ it("opens the saved generation referenced by chat on the configured backend and 
   expect(screen.queryByLabelText("Содержимое app/rules.py")).toBeNull();
 
   view.rerender(<Files context={{ ...context, version: nextVersion }} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Python" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Из шаблона" }));
   expect(await screen.findByText(/ещё не проверялись/)).toBeVisible();
   expect(screen.queryByLabelText("Содержимое app/rules.py")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();

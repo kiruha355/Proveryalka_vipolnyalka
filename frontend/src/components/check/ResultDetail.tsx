@@ -68,6 +68,9 @@ interface Props {
 export function ResultDetail({ version, result, focus, requirements, narrative, onStep, onSelect }: Props) {
   const property = version.spec.properties.find((p) => p.id === result.property_id);
   const info = statusInfo(result.status);
+  // A successful run can have no trace-derived references. The property still has its own source links.
+  const related = result.related_requirements.length ? result.related_requirements
+    : result.version_id === version.id && result.spec_hash === version.spec_hash ? property?.requirement_ids ?? [] : [];
 
   return (
     <article className="result" aria-labelledby={`result-${result.property_id}`}>
@@ -126,11 +129,11 @@ export function ResultDetail({ version, result, focus, requirements, narrative, 
 
       <section className="result__section">
         <h4>Связанные требования</h4>
-        {result.related_requirements.length === 0 ? (
+        {related.length === 0 ? (
           <p className="muted">Связанных требований нет.</p>
         ) : (
           <ul className="req-list">
-            {result.related_requirements.map((id) => {
+            {related.map((id) => {
               const requirement = requirements?.byId.get(id);
               const singleQuote = requirement?.source_refs.length === 1 && requirement.source_refs[0]?.quote === requirement.text
                 ? requirement.source_refs[0] : undefined;

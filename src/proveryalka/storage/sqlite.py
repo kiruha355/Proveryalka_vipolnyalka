@@ -17,6 +17,7 @@ MIGRATIONS = (
     "008_repository_snapshots.sql", "009_auth.sql", "010_ownership.sql",
     "011_git_connections.sql", "012_candidate_comparisons.sql", "013_analysis_context.sql",
     "014_document_formats.sql", "015_spec_bundles_and_coding.sql",
+    "016_conformance_observations.sql",
 )
 
 
@@ -150,7 +151,7 @@ class SQLiteStore(VersionStore, RunStore):
             return self._idempotent(connection, scope, key, {"session": body, "document": document}, action)
 
     def delete_session(self, session_id, finishing_runs=()):
-        """Удаляет чат со всем содержимым и возвращает проверки, чьи файлы остались на диске."""
+        """Удаляет чат и возвращает ID проверок и рабочих каталогов для очистки после commit."""
         params = {"session_id": session_id, "finishing_runs": encode(finishing_runs)}
         with self.transaction(write=True) as connection:
             self._session(connection, session_id)
@@ -164,17 +165,21 @@ class SQLiteStore(VersionStore, RunStore):
                 SELECT 1 FROM image_analyses JOIN image_sources ON image_sources.id=image_analyses.source_id
                     WHERE session_id=:session_id AND state='running'
                 UNION ALL
-                SELECT 1 FROM coding_turns WHERE session_id=:session_id AND status IN ('queued', 'running')
+                SELECT 1 FROM coding_sessions WHERE session_id=:session_id AND status!='ready'
                 LIMIT 1
             """, params).fetchone():
                 raise ServiceError(409, "SESSION_DELETE_BUSY", "Wait for work in the chat to finish before deleting it")
 
+            workspaces = [r[0] for r in connection.execute(
+                "SELECT coding_session_id FROM coding_sessions WHERE session_id=:session_id", params,
+            )]
             checks = [row["run_id"] for row in connection.execute(
                 "SELECT run_id FROM runs WHERE session_id=:session_id AND kind='check'", params,
             )]
             connection.execute("""
                 DELETE FROM idempotency
                 WHERE (scope GLOB 'session:create*' AND json_extract(response_json, '$.id')=:session_id)
+                   OR (scope GLOB 'draft:*' AND json_extract(response_json, '$.session_id')=:session_id)
                    OR (scope GLOB 'session:document*' AND json_extract(response_json, '$.session.id')=:session_id)
                    OR instr(':' || scope || ':', ':' || :session_id || ':') > 0
                    OR EXISTS (SELECT 1 FROM models WHERE session_id=:session_id
@@ -207,7 +212,7 @@ class SQLiteStore(VersionStore, RunStore):
             connection.execute("DELETE FROM model_versions WHERE model_id IN (SELECT id FROM models WHERE session_id=:session_id)", params)
             connection.execute("DELETE FROM models WHERE session_id=:session_id", params)
             connection.execute("DELETE FROM sessions WHERE id=:session_id", params)
-            return checks
+            return checks, workspaces
 
     def list_sessions(self, limit=50, offset=0):
         if not 1 <= limit <= 200 or offset < 0:
@@ -257,22 +262,24 @@ class SQLiteStore(VersionStore, RunStore):
         with self.transaction(write=True) as connection:
             self._session(connection, session_id)
 
-            def action():
-                result = {"id": identifier("src"), "session_id": session_id, "kind": "text", "text": body["text"]}
-                connection.execute(
-                    "INSERT INTO sources(id,session_id,kind,text,created_at) VALUES (:id,:session_id,:kind,:text,:created_at)",
-                    {**result, "created_at": now()},
-                )
-                number = connection.execute("SELECT next_requirement FROM sessions WHERE id=?", (session_id,)).fetchone()[0]
-                for text in body["requirements"]:
-                    connection.execute("INSERT INTO requirements VALUES (?,?,?,?,?)", (
-                        identifier("req"), session_id, result["id"], number, text,
-                    ))
-                    number += 1
-                connection.execute("UPDATE sessions SET next_requirement=? WHERE id=?", (number, session_id))
-                return result
+            return self._idempotent(connection, f"source:create:{session_id}", key, body,
+                                    lambda: self._insert_source(connection, session_id, body))
 
-            return self._idempotent(connection, f"source:create:{session_id}", key, body, action)
+    @staticmethod
+    def _insert_source(connection, session_id, body):
+        result = {"id": identifier("src"), "session_id": session_id, "kind": "text", "text": body["text"]}
+        connection.execute(
+            "INSERT INTO sources(id,session_id,kind,text,created_at) VALUES (:id,:session_id,:kind,:text,:created_at)",
+            {**result, "created_at": now()},
+        )
+        number = connection.execute("SELECT next_requirement FROM sessions WHERE id=?", (session_id,)).fetchone()[0]
+        for text in body["requirements"]:
+            connection.execute("INSERT INTO requirements VALUES (?,?,?,?,?)", (
+                identifier("req"), session_id, result["id"], number, text,
+            ))
+            number += 1
+        connection.execute("UPDATE sessions SET next_requirement=? WHERE id=?", (number, session_id))
+        return result
 
     @staticmethod
     def _insert_document(connection, session_id, document, text):

@@ -6,6 +6,7 @@ import type {
   VerificationResult,
 } from "../contracts/model";
 import type { LooseBehavioralModel } from "../dsl/normalize";
+import type { AgentFilesApi } from "../files/contract";
 
 /** Версия в типах ядра: origin/approved_by свойств необязательны (сервер их всегда отдаёт). */
 export type HostModelVersion = Omit<ModelVersion, "spec"> & {
@@ -50,10 +51,12 @@ export interface HostTraceFocus {
 
 export interface HostCapabilities {
   adapter: "http" | "demo";
+  coding?: boolean;
 }
 
 export interface HostApi {
   readonly id: string;
+  readonly coding?: AgentFilesApi;
   /** Нет в 42e9a8b; запрошено в extensions-module-contract.md. */
   createVersion?(
     modelId: string,
@@ -67,6 +70,8 @@ export interface HostWorkspaceContext {
   api: HostApi;
   capabilities: HostCapabilities;
   session?: { id: string };
+  codingSessionId?: string;
+  selectCodingSession?(id: string): void;
   versions: HostModelVersion[];
   version: HostModelVersion | null;
   checks: HostCheckRunView[];

@@ -6,7 +6,7 @@ import { HttpApi } from "./api/http";
 import type { ReadyInfo, Session } from "./api/types";
 import { configureFilesForAdapter } from "./extensions/load";
 import { AuthGate, type WorkspaceAccount } from "./app/AuthGate";
-import { parseRoute, useRoute } from "./app/route";
+import { parseRoute, useRoute, type Route } from "./app/route";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { NewChat } from "./components/NewChat";
@@ -183,6 +183,10 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
   const sidebarOpen = narrow ? overlayOpen : prefs.sidebarOpen;
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
   const [deleted, setDeleted] = useState<string[]>([]);
+  const lastPlace = useRef(new Map<string, Route>());
+  useEffect(() => {
+    if (route.sessionId && !route.error) lastPlace.current.set(route.sessionId, route);
+  }, [route]);
   const newChatButton = useRef<HTMLButtonElement>(null);
   const [gitConnectionsOpen, setGitConnectionsOpen] = useState(false);
   const [gitConnectionsBusy, setGitConnectionsBusy] = useState(false);
@@ -210,6 +214,7 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
     }
   };
   const onSessionDeleted = (id: string) => {
+    lastPlace.current.delete(id);
     clearLocal(api, id);
     if (parseRoute(window.location.hash).sessionId === id) navigate({ sessionId: null }, { replace: true });
     setDeleted((current) => [...current, id]);
@@ -283,7 +288,7 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
     <div ref={sidebarPane.container} style={sidebarPane.style} className={`app${sidebarOpen ? " app--sidebar" : ""}${prefs.adapter === "demo" ? " app--demo" : ""}`}>
       <Sidebar open={sidebarOpen} onToggle={() => (narrow ? setOverlayOpen((v) => !v) : onToggleSidebar())}
         sessions={sessions} currentId={route.error ? null : route.sessionId} onRetry={reloadSessions}
-        onSelect={(id) => { setOverlayOpen(false); navigate({ sessionId: id }); }}
+        onSelect={(id) => { setOverlayOpen(false); navigate(lastPlace.current.get(id) ?? { sessionId: id }); }}
         onDelete={caps?.deleteSessions && api.deleteSession ? setDeleteTarget : undefined} newChatRef={newChatButton}
         onNew={() => { setOverlayOpen(false); navigate({ sessionId: null }); }}
         onGitConnections={caps?.gitConnections && api.gitConnections ? () => setGitConnectionsOpen(true) : undefined}
@@ -292,7 +297,7 @@ function Workspace({ api, prefs, baseUrl, account, resume, ready, onConnection, 
       {sidebarOpen && <PaneSeparator pane={sidebarPane} label="Ширина списка сессий"/>}
       <main className="main">{main}</main>
       {deleteTarget && (
-        <DeleteSessionDialog title={deleteTarget.title} onDelete={() => deleteSession(deleteTarget.id)}
+        <DeleteSessionDialog title={deleteTarget.title} sessionId={deleteTarget.id} coding={caps?.coding ? api.coding : undefined} onDelete={() => deleteSession(deleteTarget.id)}
           onDeleted={() => onSessionDeleted(deleteTarget.id)} onDismiss={() => setDeleteTarget(null)} />
       )}
       {gitConnectionsOpen && caps?.gitConnections && api.gitConnections && (

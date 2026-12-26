@@ -8,6 +8,7 @@ import anyio
 from pydantic import ValidationError
 
 from ..behavior import BehavioralModel
+from ..behavior.validation import ModelPathError
 from ..services import ServiceError
 from ..specs import ConformanceService, SpecBundleService
 from ..storage.codegen import verification_snapshot
@@ -81,6 +82,8 @@ class MCPService:
             if user is None:
                 raise ServiceError(401, "AUTH_REQUIRED", "Authentication required")
             token_policy = self._auth_token_policy(user)
+            if name == "create_model" and not token_policy["tools"]:
+                raise ServiceError(403, "ACCESS_DENIED", "Creating drafts requires an explicit token grant")
             if token_policy["tools"] is not None and name not in token_policy["tools"]:
                 raise ServiceError(403, "ACCESS_DENIED", "Tool not granted for this token")
             if model_id is not None:
@@ -93,14 +96,19 @@ class MCPService:
                         m_row = c.execute("SELECT session_id FROM models WHERE id=?", (model_id,)).fetchone()
                     if m_row is None or m_row["session_id"] != token_policy["session_id"]:
                         raise ServiceError(403, "ACCESS_DENIED", "Model outside token session scope")
+            if name == "create_model" and not model_id and token_policy["scope_kind"] == "models":
+                raise ServiceError(403, "ACCESS_DENIED", "A model grant cannot create a new model")
             return {"owner_id": user["id"], **token_policy}
+        if name == "create_model" and not model_id and self.policy.model_scope != "all":
+            raise ServiceError(403, "ACCESS_DENIED", "New models require model_scope=all")
         if model_id is not None and not self.policy.allows_model(model_id):
             raise ServiceError(403, "ACCESS_DENIED", "Tool or model is outside the local allowlist")
         return None
 
     async def call(self, name, request):
         ref = None
-        model_id = request.model.model_id if hasattr(request, "model") else None
+        selector = request.parent if name == "create_model" else getattr(request, "model", None)
+        model_id = selector.model_id if selector else None
         try:
             auth_scope = self._authorize_model(name, model_id)
         except ServiceError as err:
@@ -111,6 +119,8 @@ class MCPService:
         self.active += 1
         try:
             with anyio.fail_after(self.policy.request_seconds):
+                if name == "create_model":
+                    return await self.create_model_v2(request, auth_scope)
                 if name == "list_models":
                     return await self.list_models_v2(request, auth_scope)
 
@@ -152,6 +162,28 @@ class MCPService:
             return self.result(ref, "error", error={"code": "INTERNAL_ERROR", "message": "Tool failed; no semantic result"})
         finally:
             self.active -= 1
+
+    async def create_model_v2(self, request, auth_scope):
+        store = getattr(self.backend, "store", None)
+        if store is None:
+            raise ServiceError(503, "COMPONENT_UNAVAILABLE", "Persistent store is unavailable")
+        scope = auth_scope or {}
+        try:
+            saved = await asyncio.to_thread(
+                store.save_model_draft, request.model_dump(exclude={"request_id"}), request.request_id,
+                owner_id=scope.get("owner_id"),
+                session_id=scope["session_id"] if scope.get("scope_kind") == "session" else None,
+            )
+        except ValidationError as exc:
+            problem = exc.errors()[0].get("ctx", {}).get("error")
+            message = str(problem)[:300] if isinstance(problem, ModelPathError) else "Invalid behavioral model"
+            raise ServiceError(422, "MODEL_INVALID", message) from exc
+        session_id = saved.pop("session_id")
+        return self.result(ModelRef(**saved), data={
+            "schema_version": "2.0", "session_id": session_id, "approved": False,
+            "transitions": [t.id for t in request.transitions],
+            "properties": [p.id for p in request.properties],
+        })
 
     async def list_models_v2(self, request, auth_scope):
         store = getattr(self.backend, "store", None)

@@ -8,7 +8,6 @@ from ..services import ServiceError
 from ..checker import TLCChecker
 from .artifacts import ArtifactAPI
 from ..sources.documents import extract_document
-from ..storage.session import StoredSession
 from ..storage.sqlite import SQLiteBackend
 from ..verification.checker import spec_hash, validate_report
 from ..verification.contracts import VerificationReport, VerificationRequest
@@ -436,8 +435,14 @@ class ApplicationBackend(SQLiteBackend):
         if operation == "delete_session":
             if arguments["session_id"] in self.review_sessions:
                 raise ServiceError(409, "SESSION_DELETE_BUSY", "Wait for the review to finish before deleting the chat")
-            for run_id in self.store.delete_session(finishing_runs=tuple(self.tasks.copy()), **arguments):
+            from ..codegen.sandbox import remove_job
+            checks, workspaces = self.store.delete_session(finishing_runs=tuple(self.tasks.copy()), **arguments)
+            for run_id in checks:
                 self.artifacts.remove_artifacts(run_id)
+            for name in workspaces:
+                directory = self.settings.artifacts_path / "coding_workspaces" / name
+                if directory.name == name and name.startswith("cs_") and directory.is_dir() and not directory.is_symlink():
+                    remove_job(directory)
             return None
         if operation in ("send_message", "create_check", "create_explanation", "retry_pending") and self.closing:
             raise ServiceError(503, "SHUTTING_DOWN", "Server is shutting down")

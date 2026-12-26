@@ -103,7 +103,7 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
   routeRef.current = route;
   const automaticReportLocation = useRef<string | null>(null);
   const [pane, setPane] = useState<"chat" | "workspace">(() =>
-    route.view || route.check || route.modelId || route.version !== undefined ? "workspace" : "chat",
+    route.check || route.modelId || route.version !== undefined ? "workspace" : "chat",
   );
   const [element, setElement] = useState<ElementRef | null>(null);
   const [requestedFile, setRequestedFile] = useState<FileContextRef | null>(null);
@@ -118,6 +118,9 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
   const [selectedByVersion, setSelectedByVersion] = useState<Record<string, string[]>>({});
   const [limits, setLimits] = useState<CheckLimits>(DEFAULT_LIMITS);
   const composer = useRef<ComposerHandle>(null);
+  const [repositoryOpen, setRepositoryOpen] = useState(() => Boolean(route.snapshotId && !route.modelId && !route.check));
+  const [codingChatHost, setCodingChatHost] = useState<HTMLDivElement | null>(null);
+  const openRepository = useCallback(() => setRepositoryOpen(true), []);
 
   const go = useCallback((patch: Partial<Route>, preservePane = false) => {
     const current = routeRef.current;
@@ -126,10 +129,19 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
       if (browser.error || formatRoute(browser) !== formatRoute(current)) return;
     }
     const next: Route = { ...current, ...patch, sessionId, error: undefined };
+    // A project link can open the coding conversation. Browsing files and checks keeps the chosen recipient.
+    if (!next.chat && (current.view === "coding" || next.view === "coding")) {
+      next.chat = current.view === "coding" ? "code" : "tz";
+    }
+    if (next.version !== current.version || next.modelId !== current.modelId) next.codingSessionId = undefined;
     automaticReportLocation.current = preservePane ? formatRoute({ ...next, snapshotId: undefined }) : null;
     routeRef.current = next;
-    navigate(next, { replace: true });
+    const changedView = patch.view && current.view && patch.view !== current.view;
+    navigate(next, { replace: preservePane || !changedView });
   }, [navigate, sessionId]);
+  const selectCodingSession = useCallback((id: string) => {
+    if (id !== routeRef.current.codingSessionId) go({ codingSessionId: id }, true);
+  }, [go]);
 
   const workspace = useSessionWorkspace({
     api, capabilities, sessionId, resume,
@@ -171,6 +183,12 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
     return resolveVersionState(route, workspace.models, workspace.versions);
   }, [route, workspace.models, workspace.versions, linkedVersion, missingLinkedVersion]);
   const version = versionState.version;
+  const hasCoding = Boolean(version && capabilities.coding && api.coding);
+  const codeChat = hasCoding && (route.chat ? route.chat === "code" : route.view === "coding");
+  const showChat = useCallback((chat: "code" | "tz") => {
+    go({ chat, ...(chat === "code" && routeRef.current.view !== "files" ? { view: "coding" } : {}) }, true);
+    setPane("chat");
+  }, [go]);
   const fallbackVersion = useMemo(() => defaultVersion(groups), [groups]);
 
   useEffect(() => {
@@ -229,6 +247,22 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
     if (!session) return null;
     return {
       api, capabilities, session,
+      snapshotId: route.snapshotId,
+      codingSessionId: route.codingSessionId,
+      selectCodingSession,
+      openCodingProject: capabilities.coding && api.coding ? async (snapshotId) => {
+        const current = routeRef.current;
+        const previous = current.codingSessionId;
+        const signal = lifetime.current.signal;
+        // A saved link can point to a coding session without naming its repository.
+        const project = previous ? await api.coding!.getSession(previous, signal) : null;
+        if (signal.aborted || current !== routeRef.current) return;
+        go({ snapshotId, view: "coding", chat: "code", codingSessionId: project?.snapshot_id === snapshotId ? previous : undefined });
+        setPane("workspace");
+      } : undefined,
+      openRepository: api.repositories && capabilities.repositories ? openRepository : undefined,
+      codingChatHost: codeChat ? codingChatHost : null,
+      openCodingChat: () => showChat("code"),
       versions: workspace.versions,
       version,
       requirements,
@@ -274,7 +308,7 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
         go({ modelId: target.model_id, version: target.number, check: undefined, property: undefined, step: undefined });
       },
       discussFile: capabilities.agent && capabilities.fileDialogue ? (ref) => {
-        fileReply(ref); setReply(null); setPane("chat");
+        fileReply(ref); setReply(null); showChat("tz");
         requestAnimationFrame(()=>composer.current?.prefill(`Объясни файл ${ref.path} из генерации ${ref.generation_id}, версия ${ref.version_number ?? ref.version_id}. Как в нём реализованы правила этой модели? Ничего не изменяй.`));
       } : undefined,
       openGeneratedFile: (ref) => {
@@ -303,7 +337,8 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
         setPane("workspace");
       },
     };
-  }, [api, capabilities, session, workspace.versions, version, requirements, checks, trace, element, route.check, route.property, route.step, go]);
+  }, [api, capabilities, session, workspace.versions, version, requirements, checks, trace, element, route.check, route.property, route.step, go,
+    route.snapshotId, route.codingSessionId, selectCodingSession, openRepository, codeChat, codingChatHost, showChat]);
 
   const core = useMemo<CoreActions>(() => ({
     workspace,
@@ -321,15 +356,15 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
     },
     composeMessage: (text) => {
       setReply(null);
-      setPane("chat");
+      showChat("tz");
       requestAnimationFrame(() => composer.current?.prefill(text));
     },
     replyTo: (questionId) => {
       setReply(capabilities.questionId ? questionId : null);
-      setPane("chat");
+      showChat("tz");
       requestAnimationFrame(() => composer.current?.focus());
     },
-  }), [workspace, selectedProperties, version, limits, go, capabilities.questionId]);
+  }), [workspace, selectedProperties, version, limits, go, showChat, capabilities.questionId]);
 
   if (!context) {
     return (
@@ -367,7 +402,7 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
           sessionId={sessionId} linkedSourceIds={workspace.detail.data?.linked_source_ids}>
         <div ref={chatPane.container} style={chatPane.style} className={`session session--${pane}`}>
           <div className="pane-switch" role="group" aria-label="Панель">
-            <button type="button" aria-pressed={pane === "chat"} onClick={() => setPane("chat")}>Чат</button>
+            <button type="button" aria-pressed={pane === "chat"} onClick={() => setPane("chat")}>{codeChat ? "Чат о коде" : "Чат"}</button>
             <button type="button" aria-pressed={pane === "workspace"} onClick={() => {
               setPane("workspace");
               if (!route.view && !route.check) {
@@ -377,10 +412,12 @@ export function SessionView({ api, capabilities, sessionId, resume, listed, rout
                   ?? views[0];
                 if (fallback) go({ view: fallback.id });
               }
-            }}>Модель и проверка</button>
+            }}>{route.view === "coding" ? "Код и проверки" : "Модель и проверка"}</button>
           </div>
           <ChatPanel fileContext={fileContext} onClearFile={()=>fileReply(null)} context={context} replyQuestionId={reply} onReply={setReply} composerRef={composer}
+            onChatChange={hasCoding ? showChat : undefined} codeChat={codeChat} codingHostRef={setCodingChatHost}
             repositoryAction={<SessionRepositoryAction api={api} capabilities={capabilities} sessionId={sessionId} snapshotId={route.snapshotId}
+              open={repositoryOpen} onOpenChange={setRepositoryOpen}
               onSelect={snapshotId => go({ snapshotId })} workspace={workspace} />} />
           <PaneSeparator pane={chatPane} label="Ширина чата"/>
           <WorkspacePanel

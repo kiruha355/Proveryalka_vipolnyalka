@@ -1,19 +1,19 @@
 import type { ReactNode } from "react";
 import type { WorkspaceContextValue } from "../../app/workspace";
-import type { DialogueState, ModelVersion, Question } from "../../api/types";
+import type { DialogueState, ModelVersion, Question, VerificationResult } from "../../api/types";
 import { isTerminal } from "../../api/types";
 import { DIALOGUE_STATUS } from "../../domain/dialogue";
 import { indexRequirements } from "../../domain/requirements";
-import { RUN_STATE, summarizeResults, traceRole } from "../../domain/status";
+import { RUN_STATE, statusInfo, summarizeResults, traceRole } from "../../domain/status";
 import { buildSteps, focusIndex, guardFacts } from "../../domain/trace";
+import { formatValue, variablesOf } from "../../domain/expression";
+import { readableCondition } from "../../domain/readable";
 import { sameJson } from "../../domain/versionDiff";
 import type { CheckRunView } from "../../state/types";
 import { boundResults } from "../views/CheckView";
 import { QuestionStatusTag } from "../views/RequirementsView";
-import { Expr, Val, VariableName } from "../Expr";
-import { StatusBadge } from "../StatusBadge";
 import { ErrorNotice } from "../Notice";
-import { Doc, Shield, Stop } from "../icons";
+import { Alert, Check, ChevronRight, Stop } from "../icons";
 
 export function UserBubble({ text, time, children }: { text: ReactNode; time?: string | null; children?: ReactNode }) {
   return (
@@ -27,12 +27,11 @@ export function UserBubble({ text, time, children }: { text: ReactNode; time?: s
   );
 }
 
-export function AgentBlock({ children, icon = "doc", time, label = "Агент" }: { children: ReactNode; icon?: "doc" | "check"; time?: string | null; label?: string }) {
+export function AgentBlock({ children, report, time, author = "Агент" }: { children: ReactNode; report?: boolean; time?: string | null; author?: string }) {
   return (
-    <li className="msg msg--agent">
-      <span className="msg__avatar" aria-hidden="true">{icon === "check" ? <Shield size={16} /> : <Doc size={16} />}</span>
+    <li className={`msg msg--agent${report ? " msg--report" : ""}`}>
       <div className="msg__card">
-        <span className="visually-hidden">{label}:</span>
+        {!report && <span className="conversation-author">{author}</span>}
         {children}
         {time && <span className="msg__time">{time}</span>}
       </div>
@@ -53,6 +52,10 @@ interface QuestionProps {
   onAnswer(question: Question, prefill: string | null): void;
 }
 
+export function assumptionReply(question: Question, confirmed: boolean) {
+  return `${confirmed ? "Да, верно" : "Нет, это неверно"}: ${question.assumption}`;
+}
+
 export function QuestionCard({ question, active, canAnswer, onAnswer }: QuestionProps) {
   const open = question.status === "open";
   return (
@@ -67,8 +70,8 @@ export function QuestionCard({ question, active, canAnswer, onAnswer }: Question
       {open && canAnswer && (
         question.kind === "assumption" && question.assumption ? (
           <div className="answer-chips" role="group" aria-label="Ответ на предположение">
-            <button type="button" className="answer-chip" onClick={() => onAnswer(question, `Да, верно: ${question.assumption}`)}>Подтверждаю</button>
-            <button type="button" className="answer-chip" onClick={() => onAnswer(question, `Нет, это неверно: ${question.assumption}`)}>Это неверно</button>
+            <button type="button" className="answer-chip" onClick={() => onAnswer(question, assumptionReply(question, true))}>Подтверждаю</button>
+            <button type="button" className="answer-chip" onClick={() => onAnswer(question, assumptionReply(question, false))}>Это неверно</button>
             <button type="button" className="answer-chip answer-chip--plain" onClick={() => onAnswer(question, null)}>Ответить своими словами</button>
           </div>
         ) : (
@@ -144,53 +147,90 @@ interface CheckCardProps {
   onCancel(): void;
 }
 
-/** A check summary in the chat. Wording is assembled from the trace; no LLM text. */
+const plurals = new Intl.PluralRules("ru-RU");
+function counted(n: number, one: string, few: string, many: string) {
+  const form = plurals.select(n);
+  return `${n} ${form === "one" ? one : form === "few" ? few : many}`;
+}
+
+function coverage(result: VerificationResult) {
+  if (result.status !== "PROPERTY_HOLDS") return statusInfo(result.status).label;
+  if (result.trace.length > 0) {
+    const n = result.trace.length - 1;
+    return n === 0 ? "Цель достигнута в начале" : `Путь за ${counted(n, "шаг", "шага", "шагов")}`;
+  }
+  const n = result.statistics.distinct_states;
+  return n ? counted(n, "состояние", "состояния", "состояний") : "Подтверждено";
+}
+
+/** A counterexample belongs to the historical model even after the active version changes. */
+function Counterexample({ version, result }: { version: ModelVersion; result: VerificationResult }) {
+  const property = version.spec.properties.find(p => p.id === result.property_id);
+  const name = (id: string) => version.spec.variables.find(v => v.id === id)?.name ?? id;
+  const steps = buildSteps(result, version.spec, property);
+  const index = focusIndex(steps, property, traceRole(result, property?.kind)) ?? steps.length - 1;
+  const end = steps[index]!;
+  const relevant = variablesOf(property?.predicate);
+  const changes = end.changes.filter(c => relevant.has(c.variable)).map(c =>
+    `${name(c.variable)} ${formatValue(c.before)} → ${formatValue(c.after)}`);
+  const transition = end.transition?.name ?? end.transitionId ?? "без названия";
+  return <>
+    <p className="msg__lead">{property?.name ?? result.property_id}</p>
+    <span className="msg__facts">
+      {index === 0 ? "Нарушение в начальном состоянии" : `Шаг ${index} · ${transition}`}
+    </span>
+    {changes.length > 0 && <p className="conversation-delta">{changes.join(" · ")}</p>}
+    {index > 0 && <details className="conversation-disclosure">
+      <summary>Как возникло нарушение</summary>
+      <ol className="conversation-steps">
+        {steps.slice(1, index + 1).map(s => <li key={s.number}>{s.transition?.name ?? s.transitionId}</li>)}
+      </ol>
+      {end.transition && <div className="conversation-reason">
+        <span>Условие действия «{transition}»</span>
+        <strong>{readableCondition(end.transition.guard, name)}</strong>
+        {guardFacts(steps, index).map(f => <span key={f.variable}>
+          {name(f.variable)} — {formatValue(f.value)}
+          {f.keptBy.length > 0 && <> после «{f.keptBy.map(s => s.transition?.name ?? s.transitionId).join("», «")}»</>}
+        </span>)}
+      </div>}
+    </details>}
+  </>;
+}
+
+/** Chat links always restore the report and the matching version together. */
 export function CheckCard({ check, version, modelName, context, onCancel }: CheckCardProps) {
   const running = check.run ? !isTerminal(check.run.state) : check.results === null && check.resultsError === null;
-  const results = version ? boundResults(check, version.id, version.spec_hash).own : [];
+  const bound = version ? boundResults(check, version.id, version.spec_hash) : { own: [], foreign: 0 };
+  const results = bound.own;
   const summary = summarizeResults(results);
-  const violated = results.find((r) => r.status === "PROPERTY_VIOLATED" && r.trace.length > 0);
-  const show = (propertyId: string) => {
-    context.openLocation({
-      modelId: version?.model_id,
-      version: version?.number,
-      check: check.runId,
-      property: propertyId,
-      step: undefined,
-      view: "check",
-    });
-  };
-
-  let scenario: ReactNode = null;
-  if (violated && version) {
-    const property = version.spec.properties.find((p) => p.id === violated.property_id);
-    const steps = buildSteps(violated, version.spec, property);
-    const target = focusIndex(steps, property, traceRole(violated, property?.kind));
-    const facts = target !== null ? guardFacts(steps, target) : [];
-    const end = target !== null ? steps[target] : undefined;
-    scenario = (
-      <>
-        <p>Найден путь, нарушающий «{property?.name ?? violated.property_id}»:</p>
-        <ol className="scenario">
-          {steps.slice(1, (target ?? steps.length - 1) + 1).map((s) => <li key={s.number}>{s.transition?.name ?? s.transitionId}</li>)}
-        </ol>
-        {steps.length === 1 && <p>Нарушение уже в начальном состоянии.</p>}
-        {end?.transition && facts.map((f) => (
-          <p key={f.variable} className="callout">
-            «{end.transition!.name}» разрешён условием <Expr value={end.transition!.guard} />, а <VariableName id={f.variable} />: <Val value={f.value} />
-            {f.keptBy.length > 0 ? <> остаётся после «{f.keptBy.map((s) => s.transition?.name ?? s.transitionId).join("», «")}»</> : null}.
-          </p>
-        ))}
-      </>
-    );
-  }
-
+  const violated = results.find(r => r.status === "PROPERTY_VIOLATED" && r.trace.length > 0);
+  const first = violated ?? results.find(r => r.status !== "PROPERTY_HOLDS") ?? results[0];
+  const passed = results.filter(r => r.status === "PROPERTY_HOLDS").length;
+  const title = `Проверка ${modelName ? "«" + modelName + "» · " : ""}версии ${version?.number ?? "—"}`;
+  const show = (propertyId: string) => context.openLocation({
+    modelId: version?.model_id, version: version?.number, check: check.runId,
+    property: propertyId, step: undefined, view: "check",
+  });
+  const resultRows = <ul className="conversation-properties">
+    {results.map(r => <li key={r.property_id}>
+      <button type="button" className="conversation-result" data-tone={statusInfo(r.status).tone} onClick={() => show(r.property_id)}>
+        {r.status === "PROPERTY_HOLDS" ? <Check size={16}/> : <Alert size={16}/>}
+        <span>{version?.spec.properties.find(p => p.id === r.property_id)?.name ?? r.property_id}
+          <small>{coverage(r)}</small>
+        </span>
+        <ChevronRight size={16}/>
+      </button>
+    </li>)}
+  </ul>;
+  const failed = check.failure || check.run?.state === "failed" || check.run?.state === "cancelled";
   return (
-    <AgentBlock icon="check" label="Проверка" time={clock(check.startedAt)}>
-      <p className="msg__lead">
-        Проверка {modelName ? `«${modelName}» · ` : ""}{version ? `версии ${version.number}` : ""}
-        {!running && results.length > 0 && <span className={`chip chip--${summary.tone} chip--inline`}>{summary.label}</span>}
-      </p>
+    <AgentBlock report time={clock(check.startedAt)}>
+      <div className="conversation-verdict">
+        <span>{title}</span>
+        {first && !running && !failed && <strong data-tone={summary.tone}>
+          {passed === results.length ? `Подтверждено ${passed} из ${results.length}` : summary.label}
+        </strong>}
+      </div>
       {running && (
         <p className="quiet" role="status">
           <span className="spinner" aria-hidden="true" />
@@ -203,25 +243,24 @@ export function CheckCard({ check, version, modelName, context, onCancel }: Chec
         </p>
       )}
       {running && check.cancelError != null && <ErrorNotice error={check.cancelError} title="Не удалось остановить проверку" />}
-      {check.failure && <p className="small">{check.failure.code === "CANCELLED" ? "Остановлено, результата нет." : `Не выполнена: ${check.failure.code}`}</p>}
-      {scenario}
-      {!violated && results.length > 0 && (
-        <ul className="mini-results">
-          {results.map((r) => (
-            <li key={r.property_id}>
-              <span>{version?.spec.properties.find((p) => p.id === r.property_id)?.name ?? r.property_id}</span>
-              <StatusBadge status={r.status} size="sm" />
-            </li>
-          ))}
-        </ul>
-      )}
-      {results.length > 0 && (
+      {failed && <p className="small">{check.failure?.code === "CANCELLED" || check.run?.state === "cancelled" ?
+        "Проверка остановлена" : check.failure?.message || "Проверка не выполнена"}</p>}
+      {check.resultsError != null && <ErrorNotice error={check.resultsError} title="Отчёт не загружен" />}
+      {!first && !running && !failed && check.resultsError == null && !bound.foreign &&
+        <p className="quiet">{check.resultsLoading ? "Загрузка результатов…" : "Нет результатов для этой версии"}</p>}
+      {bound.foreign > 0 && <p className="warn-text">Часть данных относится к другой версии и скрыта.</p>}
+      {results.some(r => r.mode === "test") && <p className="warn-text">Тестовые данные без запуска TLC.</p>}
+      {first && !running && <>
+        {violated && version && <Counterexample result={violated} version={version}/>}
+        {violated || results.length > 4
+          ? <details className="conversation-disclosure"><summary>Все правила · {results.length}</summary>{resultRows}</details>
+          : resultRows}
         <div className="msg__links">
-          <button type="button" className="text-link" onClick={() => show((violated ?? results[0]!).property_id)}>
-            {violated ? "Показать сценарий" : "Открыть результаты"}
+          <button type="button" className="text-link" onClick={() => show(first.property_id)}>
+            {violated ? "Показать сценарий" : "Открыть результаты"} <ChevronRight size={16}/>
           </button>
         </div>
-      )}
+      </>}
     </AgentBlock>
   );
 }
